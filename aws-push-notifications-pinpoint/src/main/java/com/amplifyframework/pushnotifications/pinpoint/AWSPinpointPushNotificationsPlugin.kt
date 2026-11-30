@@ -16,11 +16,8 @@
 package com.amplifyframework.pushnotifications.pinpoint
 
 import android.content.Context
-import android.content.SharedPreferences
-import androidx.core.content.edit
 import aws.sdk.kotlin.runtime.http.operation.customUserAgentMetadata
 import aws.sdk.kotlin.services.pinpoint.PinpointClient
-import aws.sdk.kotlin.services.pinpoint.model.ChannelType
 import aws.smithy.kotlin.runtime.client.RequestInterceptorContext
 import aws.smithy.kotlin.runtime.http.interceptors.HttpInterceptor
 import com.amplifyframework.AmplifyException
@@ -32,57 +29,37 @@ import com.amplifyframework.core.Amplify
 import com.amplifyframework.core.Consumer
 import com.amplifyframework.core.category.CategoryType
 import com.amplifyframework.core.configuration.AmplifyOutputsData
-import com.amplifyframework.foundation.store.AmplifyKeyValueRepository
-import com.amplifyframework.foundation.store.KeyValueRepository
 import com.amplifyframework.notifications.pushnotifications.NotificationPayload
 import com.amplifyframework.notifications.pushnotifications.PushNotificationResult
 import com.amplifyframework.notifications.pushnotifications.PushNotificationsException
 import com.amplifyframework.notifications.pushnotifications.PushNotificationsPlugin
-import com.amplifyframework.pinpoint.core.AnalyticsClient
-import com.amplifyframework.pinpoint.core.TargetingClient
-import com.amplifyframework.pinpoint.core.data.AndroidAppDetails
-import com.amplifyframework.pinpoint.core.data.AndroidDeviceDetails
-import com.amplifyframework.pinpoint.core.database.PinpointDatabase
-import com.amplifyframework.pinpoint.core.util.getUniqueId
+import com.amplifyframework.pinpoint.core.PinpointEndOfSupport
 import com.amplifyframework.util.setHttpEngine
-import com.google.firebase.messaging.FirebaseMessaging
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 import org.json.JSONObject
 
-@Deprecated("AWS will end support for Amazon Pinpoint on October 30, 2026.")
+/**
+ * The plugin implementation for Amazon Pinpoint in the Push Notifications category.
+ *
+ * AWS ended support for the Amazon Pinpoint engagement features, including endpoints and analytics, on
+ * October 30, 2026. The Pinpoint APIs used to identify users, register devices and record notification events now
+ * reject requests, so [identifyUser], [registerDevice], [recordNotificationReceived] and [recordNotificationOpened]
+ * fail with a [PushNotificationsException]. Push notifications sent with AWS End User Messaging still arrive, and
+ * [handleNotificationReceived] still displays them.
+ */
+@Deprecated("AWS ended support for Amazon Pinpoint on October 30, 2026.")
 class AWSPinpointPushNotificationsPlugin : PushNotificationsPlugin<PinpointClient>() {
 
     companion object {
         private val LOG = Amplify.Logging.logger(CategoryType.NOTIFICATIONS, "amplify:aws-push-notifications-pinpoint")
         private const val AWS_PINPOINT_PUSHNOTIFICATIONS_PLUGIN_KEY = "awsPinpointPushNotificationsPlugin"
-
-        private const val DATABASE_NAME = "awspushnotifications.db"
-        private const val DEFAULT_AUTO_FLUSH_INTERVAL = 30000L
-        private const val DEFAULT_TRACK_LIFECYCLE_EVENTS = true
-        private const val AWS_PINPOINT_PUSHNOTIFICATIONS_PREFERENCES_SUFFIX = "515d6767-01b7-49e5-8273-c8d11b0f331d"
-        private const val AWS_PINPOINT_PUSHNOTIFICATIONS_DEVICE_TOKEN_LEGACY_KEY = "AWSPINPOINT.GCMTOKEN"
     }
 
-    private lateinit var preferences: SharedPreferences
-
-    private lateinit var store: KeyValueRepository
-
     private lateinit var configuration: AWSPinpointPushNotificationsConfiguration
-
-    private lateinit var context: Context
 
     private lateinit var pushNotificationsUtils: PushNotificationsUtils
 
     private lateinit var pinpointClient: PinpointClient
-
-    private lateinit var targetingClient: TargetingClient
-
-    private lateinit var analyticsClient: AnalyticsClient
-
-    private var eventSourceAttributes = ConcurrentHashMap<String, String>()
-
-    private var deviceRegistered = false
 
     @Throws(AmplifyException::class)
     override fun configure(pluginConfiguration: JSONObject?, context: Context) {
@@ -103,46 +80,12 @@ class AWSPinpointPushNotificationsPlugin : PushNotificationsPlugin<PinpointClien
     }
 
     private fun configure(context: Context, configuration: AWSPinpointPushNotificationsConfiguration) {
-        LOG.warn(
-            """
-            AWS will end support for Amazon Pinpoint on October 30, 2026.
-            The guidance is to use AWS End User Messaging for push notifications and SMS,
-            Amazon Simple Email Service for sending emails, Amazon Connect for campaigns, journeys, endpoints, 
-            and engagement analytics. Pinpoint recommends Amazon Kinesis for event collection and mobile analytics.
-            
-            See https://docs.aws.amazon.com/pinpoint/latest/userguide/migrate.html for more details.
-            """.trimIndent()
-        )
+        LOG.warn(PinpointEndOfSupport.CONFIGURATION_WARNING)
 
-        this.context = context
         this.configuration = configuration
         pushNotificationsUtils = PushNotificationsUtils(context)
-
-        val androidAppDetails = AndroidAppDetails(context, configuration.appId)
-        val androidDeviceDetails = AndroidDeviceDetails(context)
-
-        createAndMigrateStore()
+        // Kept as the escape hatch: Pinpoint APIs outside the engagement features, such as SendMessages, still work.
         pinpointClient = createPinpointClient()
-        targetingClient = createTargetingClient(androidAppDetails, androidDeviceDetails)
-        analyticsClient = createAnalyticsClient(androidAppDetails, androidDeviceDetails)
-        fetchFCMDeviceToken()
-    }
-
-    private fun createAndMigrateStore() {
-        preferences = context.getSharedPreferences(
-            configuration.appId + AWS_PINPOINT_PUSHNOTIFICATIONS_PREFERENCES_SUFFIX,
-            Context.MODE_PRIVATE
-        )
-        store = AmplifyKeyValueRepository(
-            context,
-            configuration.appId + AWS_PINPOINT_PUSHNOTIFICATIONS_PREFERENCES_SUFFIX
-        )
-
-        val deviceToken = preferences.getString(AWS_PINPOINT_PUSHNOTIFICATIONS_DEVICE_TOKEN_LEGACY_KEY, null)
-        deviceToken?.let {
-            store.put(TargetingClient.AWS_PINPOINT_PUSHNOTIFICATIONS_DEVICE_TOKEN_KEY, it)
-            preferences.edit { remove(AWS_PINPOINT_PUSHNOTIFICATIONS_DEVICE_TOKEN_LEGACY_KEY).apply() }
-        }
     }
 
     private fun createPinpointClient() = PinpointClient {
@@ -157,163 +100,35 @@ class AWSPinpointPushNotificationsPlugin : PushNotificationsPlugin<PinpointClien
         }
     }
 
-    private fun createTargetingClient(
-        androidAppDetails: AndroidAppDetails,
-        androidDeviceDetails: AndroidDeviceDetails
-    ): TargetingClient = TargetingClient(
-        context,
-        pinpointClient,
-        store,
-        preferences,
-        androidAppDetails,
-        androidDeviceDetails
-    )
-
-    private fun createAnalyticsClient(
-        androidAppDetails: AndroidAppDetails,
-        androidDeviceDetails: AndroidDeviceDetails
-    ): AnalyticsClient {
-        val pinpointDatabase = PinpointDatabase(context, DATABASE_NAME)
-        return AnalyticsClient(
-            context,
-            DEFAULT_AUTO_FLUSH_INTERVAL,
-            DEFAULT_TRACK_LIFECYCLE_EVENTS,
-            pinpointClient,
-            targetingClient,
-            pinpointDatabase,
-            preferences.getUniqueId(),
-            androidAppDetails,
-            androidDeviceDetails,
-            null // notifications does not need session client
-        )
-    }
-
-    private fun fetchFCMDeviceToken() {
-        FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
-            try {
-                if (!task.isSuccessful) {
-                    LOG.error("Fetching FCM registration token failed: ${task.exception}")
-                } else {
-                    val token = task.result
-                    registerDevice(token, {
-                        LOG.info("Registering push notifications token: $token")
-                    }) {
-                        throw it
-                    }
-                }
-            } catch (exception: Exception) {
-                LOG.error(
-                    "Fetching token failed",
-                    exception
-                )
-            }
-        }
-    }
-
     override fun identifyUser(userId: String, onSuccess: Action, onError: Consumer<PushNotificationsException>) =
-        doIdentifyUser(userId, null, onSuccess, onError)
+        onError.accept(unsupported("Identifying users"))
 
     override fun identifyUser(
         userId: String,
         profile: UserProfile,
         onSuccess: Action,
         onError: Consumer<PushNotificationsException>
-    ) = doIdentifyUser(userId, profile, onSuccess, onError)
+    ) = onError.accept(unsupported("Identifying users"))
 
-    private fun doIdentifyUser(
-        userId: String,
-        profile: UserProfile?,
-        onSuccess: Action,
-        onError: Consumer<PushNotificationsException>
-    ) {
-        try {
-            targetingClient.identifyUser(userId, profile)
-            onSuccess.call()
-        } catch (exception: Exception) {
-            onError.accept(
-                PushNotificationsException(
-                    "Failed to identify user with the service.",
-                    AmplifyException.REPORT_BUG_TO_AWS_SUGGESTION,
-                    exception
-                )
-            )
-        }
-    }
-
-    override fun registerDevice(token: String, onSuccess: Action, onError: Consumer<PushNotificationsException>) {
-        try {
-            store.put(TargetingClient.AWS_PINPOINT_PUSHNOTIFICATIONS_DEVICE_TOKEN_KEY, token)
-            // targetingClient needs to send the address, optOut etc. to Pinpoint so we can receive campaigns/journeys
-            val endpointProfile = targetingClient.currentEndpoint().apply {
-                channelType = ChannelType.Gcm
-            }
-
-            targetingClient.updateEndpointProfile(endpointProfile)
-            deviceRegistered = true
-            onSuccess.call()
-        } catch (exception: Exception) {
-            onError.accept(
-                PushNotificationsException(
-                    "Failed to register FCM device token with the service.",
-                    AmplifyException.REPORT_BUG_TO_AWS_SUGGESTION,
-                    exception
-                )
-            )
-        }
-    }
+    override fun registerDevice(token: String, onSuccess: Action, onError: Consumer<PushNotificationsException>) =
+        onError.accept(unsupported("Registering devices with Amazon Pinpoint"))
 
     override fun recordNotificationReceived(
         payload: NotificationPayload,
         onSuccess: Action,
         onError: Consumer<PushNotificationsException>
-    ) {
-        try {
-            val pinpointPayload = PinpointNotificationPayload.fromNotificationPayload(payload)
-                ?: throw Exception("message does not contain pinpoint push notification payload")
-
-            val isAppInForeground = pushNotificationsUtils.isAppInForeground()
-            val attributes = mapOf("isAppInForeground" to isAppInForeground.toString())
-            val eventSourceType = EventSourceType.getEventSourceType(pinpointPayload)
-            val eventName = eventSourceType.getEventTypeReceived(isAppInForeground)
-            val eventSourceAttributes = eventSourceType.attributeParser.parseAttributes(pinpointPayload)
-            tryUpdateEventSourceGlobally(eventSourceAttributes)
-            tryAnalyticsRecordEvent(eventName, attributes)
-            onSuccess.call()
-        } catch (exception: Exception) {
-            onError.accept(
-                PushNotificationsException(
-                    "Failed to record notification received event.",
-                    AmplifyException.REPORT_BUG_TO_AWS_SUGGESTION,
-                    exception
-                )
-            )
-        }
-    }
+    ) = onError.accept(unsupported("Recording notification events"))
 
     override fun recordNotificationOpened(
         payload: NotificationPayload,
         onSuccess: Action,
         onError: Consumer<PushNotificationsException>
-    ) {
-        try {
-            val pinpointPayload = PinpointNotificationPayload.fromNotificationPayload(payload)
-                ?: throw Exception("message does not contain pinpoint push notification payload")
+    ) = onError.accept(unsupported("Recording notification events"))
 
-            val eventSourceType = EventSourceType.getEventSourceType(pinpointPayload)
-            val eventSourceAttributes = eventSourceType.attributeParser.parseAttributes(pinpointPayload)
-            tryUpdateEventSourceGlobally(eventSourceAttributes)
-            tryAnalyticsRecordEvent(eventSourceType.eventTypeOpened)
-            onSuccess.call()
-        } catch (exception: Exception) {
-            onError.accept(
-                PushNotificationsException(
-                    "Failed to record notification opened event.",
-                    AmplifyException.REPORT_BUG_TO_AWS_SUGGESTION,
-                    exception
-                )
-            )
-        }
-    }
+    private fun unsupported(operation: String) = PushNotificationsException(
+        PinpointEndOfSupport.unsupportedMessage(operation),
+        PinpointEndOfSupport.PUSH_NOTIFICATIONS_RECOVERY_SUGGESTION
+    )
 
     override fun shouldHandleNotification(payload: NotificationPayload) =
         PinpointNotificationPayload.isPinpointNotificationPayload(payload)
@@ -327,16 +142,12 @@ class AWSPinpointPushNotificationsPlugin : PushNotificationsPlugin<PinpointClien
             val pinpointPayload = PinpointNotificationPayload.fromNotificationPayload(payload)
                 ?: throw Exception("message does not contain pinpoint push notification payload")
 
-            val isAppInForeground = pushNotificationsUtils.isAppInForeground()
             val eventSourceType = EventSourceType.getEventSourceType(pinpointPayload)
             val eventSourceAttributes = eventSourceType.attributeParser.parseAttributes(pinpointPayload)
-            tryUpdateEventSourceGlobally(eventSourceAttributes)
-
-            val eventName = eventSourceType.getEventTypeReceived(isAppInForeground)
             val result = when {
-                isAppInForeground -> PushNotificationResult.AppInForeground
+                pushNotificationsUtils.isAppInForeground() -> PushNotificationResult.AppInForeground
                 pinpointPayload.silentPush -> PushNotificationResult.Silent
-                canShowNotification(pinpointPayload) -> {
+                pushNotificationsUtils.areNotificationsEnabled() -> {
                     val notificationId = getNotificationRequestId(eventSourceAttributes, eventSourceType)
                     pushNotificationsUtils.showNotification(
                         notificationId,
@@ -347,12 +158,6 @@ class AWSPinpointPushNotificationsPlugin : PushNotificationsPlugin<PinpointClien
                 }
                 else -> PushNotificationResult.OptedOut
             }
-            // adding isAppInForeground and isOptedOut attributes to events for backwards compatibility with aws-sdk-android
-            val attributes = mapOf(
-                "isAppInForeground" to isAppInForeground.toString(),
-                "isOptedOut" to (result is PushNotificationResult.OptedOut).toString()
-            )
-            tryAnalyticsRecordEvent(eventName, attributes)
             onSuccess.accept(result)
         } catch (exception: Exception) {
             onError.accept(
@@ -384,53 +189,9 @@ class AWSPinpointPushNotificationsPlugin : PushNotificationsPlugin<PinpointClien
         }
     }
 
-    /**
-     * Removes the attributes currently stored in eventSourceAttributes
-     * from the globalAttributes collection. This is called
-     * when we want to switch which event source (campaign, journey, or other future
-     * pinpoint construct) pinpoint events are attributed to.
-     */
-    private fun clearEventSourceAttributes() {
-        for (key in eventSourceAttributes.keys()) {
-            analyticsClient.removeGlobalAttribute(key)
-        }
-    }
-
-    /**
-     * Replaces the current event source attributes (if any)
-     * with a new set of event source attributes
-     * @param attributes map of attribute values
-     */
-    private fun tryUpdateEventSourceGlobally(attributes: Map<String, String>) {
-        // Remove attributes from previous update call
-        clearEventSourceAttributes()
-        for ((key, value) in attributes) {
-            analyticsClient.addGlobalAttribute(key, value)
-
-            // Hold on to attributes so we can remove them later
-            eventSourceAttributes[key] = value
-        }
-    }
-
-    private fun tryAnalyticsRecordEvent(eventName: String, attributes: Map<String, String> = mapOf()) {
-        try {
-            val event = analyticsClient.createEvent(eventName, attributes.toMutableMap())
-            analyticsClient.recordEvent(event)
-            analyticsClient.flushEvents()
-        } catch (exception: Exception) {
-            throw Exception("Failed to record push notifications event $eventName.")
-        }
-    }
-
     override fun getPluginKey() = AWS_PINPOINT_PUSHNOTIFICATIONS_PLUGIN_KEY
 
     override fun getEscapeHatch() = pinpointClient
 
     override fun getVersion() = BuildConfig.VERSION_NAME
-
-    private fun canShowNotification(payload: PinpointNotificationPayload): Boolean {
-        val notificationsEnabled = pushNotificationsUtils.areNotificationsEnabled()
-        val silentPush = payload.silentPush
-        return notificationsEnabled && !silentPush && deviceRegistered
-    }
 }

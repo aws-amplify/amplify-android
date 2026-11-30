@@ -34,11 +34,9 @@ class FCMPushNotificationService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        Amplify.Notifications.Push.registerDevice(token, {
-            LOG.info("Device token registered successfully.")
-        }, {
-            LOG.error("Device token registration failed.", it)
-        })
+        // Amazon Pinpoint no longer accepts device registrations, so the token is not sent anywhere. Apps that send
+        // push notifications with AWS End User Messaging must store the token themselves.
+        LOG.debug("Received a new FCM device token. Amazon Pinpoint no longer accepts device registrations.")
     }
 
     override fun handleIntent(intent: Intent?) {

@@ -17,6 +17,7 @@ package com.amplifyframework.analytics.pinpoint
 import android.content.Context
 import aws.sdk.kotlin.services.pinpoint.PinpointClient
 import com.amplifyframework.analytics.AnalyticsEventBehavior
+import com.amplifyframework.analytics.AnalyticsException
 import com.amplifyframework.analytics.AnalyticsPlugin
 import com.amplifyframework.analytics.AnalyticsProperties
 import com.amplifyframework.analytics.UserProfile
@@ -25,12 +26,19 @@ import com.amplifyframework.auth.CognitoCredentialsProvider
 import com.amplifyframework.core.Amplify
 import com.amplifyframework.core.category.CategoryType
 import com.amplifyframework.core.configuration.AmplifyOutputsData
+import com.amplifyframework.pinpoint.core.PinpointEndOfSupport
+import com.amplifyframework.util.setHttpEngine
 import org.json.JSONObject
 
 /**
  * The plugin implementation for Amazon Pinpoint in Analytics category.
+ *
+ * AWS ended support for the Amazon Pinpoint engagement features, including endpoints and analytics, on
+ * October 30, 2026. The Pinpoint APIs this plugin relied on now reject requests, so [identifyUser], [recordEvent],
+ * [flushEvents], [registerGlobalProperties] and [unregisterGlobalProperties] throw an [AnalyticsException].
+ * [enable] and [disable] do nothing.
  */
-@Deprecated("AWS will end support for Amazon Pinpoint on October 30, 2026.")
+@Deprecated("AWS ended support for Amazon Pinpoint on October 30, 2026.")
 class AWSPinpointAnalyticsPlugin @JvmOverloads constructor(
     private val userOptions: Options? = null
 ) : AnalyticsPlugin<PinpointClient>() {
@@ -39,40 +47,37 @@ class AWSPinpointAnalyticsPlugin @JvmOverloads constructor(
 
     private val pluginKey = "awsPinpointAnalyticsPlugin"
     private val analyticsConfigKey = "pinpointAnalytics"
-    private lateinit var awsPinpointAnalyticsPluginBehavior: AWSPinpointAnalyticsPluginBehavior
-    private lateinit var pinpointManager: PinpointManager
+    private lateinit var pinpointClient: PinpointClient
 
-    override fun identifyUser(userId: String, profile: UserProfile?) {
-        awsPinpointAnalyticsPluginBehavior.identifyUser(userId, profile)
-    }
+    @Throws(AnalyticsException::class)
+    override fun identifyUser(userId: String, profile: UserProfile?): Unit = throw unsupported("Identifying users")
 
-    override fun disable() {
-        awsPinpointAnalyticsPluginBehavior.disable()
-    }
+    override fun disable() = Unit
 
-    override fun enable() {
-        awsPinpointAnalyticsPluginBehavior.enable()
-    }
+    override fun enable() = Unit
 
-    override fun recordEvent(eventName: String) {
-        awsPinpointAnalyticsPluginBehavior.recordEvent(eventName)
-    }
+    @Throws(AnalyticsException::class)
+    override fun recordEvent(eventName: String): Unit = throw unsupported("Recording analytics events")
 
-    override fun recordEvent(analyticsEvent: AnalyticsEventBehavior) {
-        awsPinpointAnalyticsPluginBehavior.recordEvent(analyticsEvent)
-    }
+    @Throws(AnalyticsException::class)
+    override fun recordEvent(analyticsEvent: AnalyticsEventBehavior): Unit =
+        throw unsupported("Recording analytics events")
 
-    override fun registerGlobalProperties(properties: AnalyticsProperties) {
-        awsPinpointAnalyticsPluginBehavior.registerGlobalProperties(properties)
-    }
+    @Throws(AnalyticsException::class)
+    override fun registerGlobalProperties(properties: AnalyticsProperties): Unit =
+        throw unsupported("Registering global analytics properties")
 
-    override fun unregisterGlobalProperties(vararg propertyNames: String?) {
-        awsPinpointAnalyticsPluginBehavior.unregisterGlobalProperties(*propertyNames)
-    }
+    @Throws(AnalyticsException::class)
+    override fun unregisterGlobalProperties(vararg propertyNames: String?): Unit =
+        throw unsupported("Unregistering global analytics properties")
 
-    override fun flushEvents() {
-        awsPinpointAnalyticsPluginBehavior.flushEvents()
-    }
+    @Throws(AnalyticsException::class)
+    override fun flushEvents(): Unit = throw unsupported("Flushing analytics events")
+
+    private fun unsupported(operation: String) = AnalyticsException(
+        PinpointEndOfSupport.unsupportedMessage(operation),
+        PinpointEndOfSupport.ANALYTICS_RECOVERY_SUGGESTION
+    )
 
     override fun getPluginKey(): String = pluginKey
 
@@ -107,41 +112,28 @@ class AWSPinpointAnalyticsPlugin @JvmOverloads constructor(
             }
         }
         val awsAnalyticsConfig = configBuilder.build()
-        configure(awsAnalyticsConfig, context)
+        configure(awsAnalyticsConfig)
     }
 
     @InternalAmplifyApi
     override fun configure(configuration: AmplifyOutputsData, context: Context) {
         val options = this.userOptions ?: Options.defaults()
         val analyticsConfig = AWSPinpointAnalyticsPluginConfiguration.from(configuration, options)
-        configure(analyticsConfig, context)
+        configure(analyticsConfig)
     }
 
-    private fun configure(configuration: AWSPinpointAnalyticsPluginConfiguration, context: Context) {
-        logger.warn(
-            """
-            AWS will end support for Amazon Pinpoint on October 30, 2026.
-            The guidance is to use AWS End User Messaging for push notifications and SMS,
-            Amazon Simple Email Service for sending emails, Amazon Connect for campaigns, journeys, endpoints, 
-            and engagement analytics. Pinpoint recommends Amazon Kinesis for event collection and mobile analytics.
-            
-            See https://docs.aws.amazon.com/pinpoint/latest/userguide/migrate.html for more details.
-            """.trimIndent()
-        )
+    private fun configure(configuration: AWSPinpointAnalyticsPluginConfiguration) {
+        logger.warn(PinpointEndOfSupport.CONFIGURATION_WARNING)
 
-        pinpointManager = PinpointManager(
-            context,
-            configuration,
-            CognitoCredentialsProvider()
-        )
-
-        awsPinpointAnalyticsPluginBehavior = AWSPinpointAnalyticsPluginBehavior(
-            pinpointManager.analyticsClient,
-            pinpointManager.targetingClient
-        )
+        // Kept as the escape hatch: Pinpoint APIs outside the engagement features, such as SendMessages, still work.
+        pinpointClient = PinpointClient {
+            setHttpEngine()
+            credentialsProvider = CognitoCredentialsProvider()
+            region = configuration.region
+        }
     }
 
-    override fun getEscapeHatch(): PinpointClient = pinpointManager.pinpointClient
+    override fun getEscapeHatch(): PinpointClient = pinpointClient
 
     override fun getVersion(): String = BuildConfig.VERSION_NAME
 
