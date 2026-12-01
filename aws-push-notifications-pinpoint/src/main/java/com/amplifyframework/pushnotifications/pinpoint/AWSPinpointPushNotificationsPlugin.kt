@@ -48,11 +48,18 @@ import org.json.JSONObject
  * [handleNotificationReceived] still displays them.
  */
 @Deprecated("AWS ended support for Amazon Pinpoint on October 30, 2026.")
-class AWSPinpointPushNotificationsPlugin : PushNotificationsPlugin<PinpointClient>() {
+class AWSPinpointPushNotificationsPlugin internal constructor(
+    private val createPushNotificationsUtils: (Context) -> PushNotificationsUtils
+) : PushNotificationsPlugin<PinpointClient>() {
+
+    constructor() : this({ context -> PushNotificationsUtils(context) })
 
     companion object {
         private val LOG = Amplify.Logging.logger(CategoryType.NOTIFICATIONS, "amplify:aws-push-notifications-pinpoint")
         private const val AWS_PINPOINT_PUSHNOTIFICATIONS_PLUGIN_KEY = "awsPinpointPushNotificationsPlugin"
+
+        // Where the plugin queued notification events before support ended
+        internal const val LEGACY_DATABASE_NAME = "awspushnotifications.db"
     }
 
     private lateinit var configuration: AWSPinpointPushNotificationsConfiguration
@@ -81,9 +88,10 @@ class AWSPinpointPushNotificationsPlugin : PushNotificationsPlugin<PinpointClien
 
     private fun configure(context: Context, configuration: AWSPinpointPushNotificationsConfiguration) {
         LOG.warn(PinpointEndOfSupport.CONFIGURATION_WARNING)
+        PinpointEndOfSupport.deleteDatabase(context, LEGACY_DATABASE_NAME)
 
         this.configuration = configuration
-        pushNotificationsUtils = PushNotificationsUtils(context)
+        pushNotificationsUtils = createPushNotificationsUtils(context)
         // Kept as the escape hatch: Pinpoint APIs outside the engagement features, such as SendMessages, still work.
         pinpointClient = createPinpointClient()
     }

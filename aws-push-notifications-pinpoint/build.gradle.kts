@@ -46,6 +46,7 @@ dependencies {
     implementation(libs.kotlin.serializationJson)
 
     testImplementation(libs.bundles.test.unit)
+    testImplementation(libs.bundles.test.unit.android)
     testImplementation(project(":testutils"))
 
     androidTestImplementation(project(":aws-auth-cognito"))

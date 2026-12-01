@@ -15,6 +15,7 @@
 
 package com.amplifyframework.pinpoint.core
 
+import android.content.Context
 import com.amplifyframework.annotations.InternalAmplifyApi
 
 /**
@@ -50,4 +51,17 @@ object PinpointEndOfSupport {
     const val PUSH_NOTIFICATIONS_RECOVERY_SUGGESTION =
         "Send push notifications to the device's FCM token with the SendMessages API of AWS End User Messaging, " +
             "and store user profiles in Amazon Connect Customer Profiles. See $MIGRATION_GUIDE_URL"
+
+    /**
+     * Deletes a database that a Pinpoint plugin used to queue events and endpoint updates. Once the service started
+     * rejecting those requests the rows were never sent or removed, and no code reads them anymore.
+     * @param context The application context
+     * @param name The database file name
+     */
+    fun deleteDatabase(context: Context, name: String) {
+        // Checking first keeps this to one file check on every launch after the database is gone
+        if (context.getDatabasePath(name).exists()) {
+            context.deleteDatabase(name)
+        }
+    }
 }

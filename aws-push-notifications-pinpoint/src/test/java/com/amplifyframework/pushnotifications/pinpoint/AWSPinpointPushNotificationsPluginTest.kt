@@ -15,23 +15,38 @@
 
 package com.amplifyframework.pushnotifications.pinpoint
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import com.amplifyframework.analytics.UserProfile
 import com.amplifyframework.core.Action
 import com.amplifyframework.core.Consumer
 import com.amplifyframework.notifications.pushnotifications.NotificationContentProvider
 import com.amplifyframework.notifications.pushnotifications.NotificationPayload
+import com.amplifyframework.notifications.pushnotifications.PushNotificationResult
 import com.amplifyframework.notifications.pushnotifications.PushNotificationsException
 import com.amplifyframework.pinpoint.core.PinpointEndOfSupport
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
+import io.mockk.every
+import io.mockk.justRun
 import io.mockk.mockk
 import io.mockk.verify
+import org.json.JSONObject
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 @Suppress("DEPRECATION")
+@RunWith(RobolectricTestRunner::class)
 class AWSPinpointPushNotificationsPluginTest {
-    private val plugin = AWSPinpointPushNotificationsPlugin()
+    private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val pushNotificationsUtils = mockk<PushNotificationsUtils> {
+        every { isAppInForeground() } returns false
+        every { areNotificationsEnabled() } returns true
+        justRun { showNotification(any(), any(), any()) }
+    }
+    private val plugin = AWSPinpointPushNotificationsPlugin { pushNotificationsUtils }
     private val payload = NotificationPayload(NotificationContentProvider.FCM(mapOf("key" to "value")))
     private val onSuccess = mockk<Action>(relaxed = true)
 
@@ -60,6 +75,45 @@ class AWSPinpointPushNotificationsPluginTest {
     fun `recordNotificationOpened fails`() {
         assertEndOfSupport { onError -> plugin.recordNotificationOpened(payload, onSuccess, onError) }
     }
+
+    @Test
+    fun `handleNotificationReceived posts a notification without registering the device`() {
+        configure()
+        val pinpointPayload = NotificationPayload(
+            NotificationContentProvider.FCM(
+                mapOf(
+                    PushNotificationsConstants.PINPOINT_NOTIFICATION_TITLE to "title",
+                    PushNotificationsConstants.PINPOINT_NOTIFICATION_BODY to "body",
+                    PushNotificationsConstants.PINPOINT_CAMPAIGN_CAMPAIGN_ID to "campaign",
+                    PushNotificationsConstants.PINPOINT_CAMPAIGN_CAMPAIGN_ACTIVITY_ID to "activity"
+                )
+            )
+        )
+        var result: PushNotificationResult? = null
+
+        plugin.handleNotificationReceived(pinpointPayload, { result = it }, { throw it })
+
+        result shouldBe PushNotificationResult.NotificationPosted
+        verify {
+            pushNotificationsUtils.showNotification(
+                "campaign:activity".hashCode(),
+                withArg { it.title shouldBe "title" },
+                AWSPinpointPushNotificationsActivity::class.java
+            )
+        }
+    }
+
+    @Test
+    fun `configure deletes the legacy event database`() {
+        val name = AWSPinpointPushNotificationsPlugin.LEGACY_DATABASE_NAME
+        context.openOrCreateDatabase(name, 0, null).close()
+
+        configure()
+
+        context.getDatabasePath(name).exists() shouldBe false
+    }
+
+    private fun configure() = plugin.configure(JSONObject().put("appId", "appId").put("region", "us-east-1"), context)
 
     private fun assertEndOfSupport(block: (Consumer<PushNotificationsException>) -> Unit) {
         var error: PushNotificationsException? = null

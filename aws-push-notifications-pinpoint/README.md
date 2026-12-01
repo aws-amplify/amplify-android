@@ -12,4 +12,7 @@ implementation project(':aws-push-notifications-pinpoint')
 Amplify.addPlugin(AWSPinpointPushNotificationsPlugin())
 ```
 
-4. Run the app and send test message from pinpoint console. Refer https://docs.aws.amazon.com/pinpoint/latest/userguide/messages-mobile.html
+4. Run the app and get its FCM registration token, for example from `FirebaseMessaging.getInstance().token`. The plugin
+   no longer registers the token with Amazon Pinpoint, which ended support on October 30, 2026.
+5. Send a test message to the token with the `SendMessages` API of AWS End User Messaging. Refer
+   https://docs.aws.amazon.com/pinpoint/latest/userguide/migrate.html
