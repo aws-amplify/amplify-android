@@ -15,7 +15,6 @@
 
 plugins {
     alias(libs.plugins.amplify.android.library)
-    alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.amplify.publishing)
 }
 
@@ -34,11 +33,9 @@ dependencies {
     implementation(libs.androidx.appcompat)
     api(platform(libs.aws.bom))
     api(libs.aws.pinpoint)
-    implementation(libs.kotlin.serializationJson)
 
     testImplementation(libs.bundles.test.unit)
     testImplementation(libs.bundles.test.unit.android)
-    testImplementation(libs.bundles.test.mockito)
     testImplementation(libs.test.androidx.junit)
     testImplementation(project(":testutils"))
 }

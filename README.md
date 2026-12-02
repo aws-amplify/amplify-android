@@ -26,13 +26,13 @@ Guide](https://docs.amplify.aws/gen2/start/quickstart/).
 |-----------------------------------------------------------------------------------------------------------------------|--------------|-----------------------------------------------------------------------------------------------|------|------|
 | **[Authentication](https://docs.amplify.aws/android/build-a-backend/auth/set-up-auth/)**                              | Cognito      | Building blocks to create auth experiences                                                    | ✅   | ✅   |
 | **[Storage](https://docs.amplify.aws/android/build-a-backend/storage/set-up-storage/)**                               | S3           | Manages content in public, protected, private storage buckets                                 | ✅   | ✅   |
-| **[Analytics](https://docs.amplify.aws/android/build-a-backend/add-aws-services/analytics/set-up-analytics/)**        | Pinpoint     | Collect Analytics data for your app including tracking user sessions                          | ✅   | ✅   |
+| **[Analytics](https://docs.amplify.aws/android/build-a-backend/add-aws-services/analytics/set-up-analytics/)**        | Pinpoint     | Deprecated: Amazon Pinpoint analytics ended on October 30, 2026. Use [Kinesis](aws-kinesis)   | ✅   | ✅   |
 | **[Geo](https://docs.amplify.aws/android/build-a-backend/add-aws-services/geo/set-up-geo/)**                          | Location     | Add maps to your app with APIs and map UI components                                          | ✅   | ✅   |
 | **[Data (API GraphQL)](https://docs.amplify.aws/android/build-a-backend/data/set-up-data/)**                          | AppSync, DynamoDB | Real-time API and data storage                                                           | ✅   | ✅   |
 | **[DataStore](https://docs.amplify.aws/lib/datastore/getting-started/q/platform/android)**                            | AppSync      | Programming model for shared and distributed data, with simple online/offline synchronization |      | ✅   |
 | **[API (REST)](https://docs.amplify.aws/lib/restapi/getting-started/q/platform/android)**                             | API Gateway  | Sigv4 signing and AWS auth for API Gateway and other REST endpoints                           |      | ✅   |
 | **[Predictions](https://docs.amplify.aws/lib/predictions/getting-started/q/platform/android)**                        | Various*     | Connect your app with machine learning services like NLP, computer vision, TTS, and more.     |      | ✅   |
-| **[Push Notifications](https://docs.amplify.aws/lib/push-notifications/getting-started/q/platform/android)**          | Pinpoint     | Segment users, trigger push notifications, and record metrics                                 |      | ✅   |
+| **[Push Notifications](https://docs.amplify.aws/lib/push-notifications/getting-started/q/platform/android)**          | Pinpoint     | Deprecated: Amazon Pinpoint endpoints ended on October 30, 2026. Displays received pushes    |      | ✅   |
 
 \* Predictions utilizes a range of Amazon's Machine Learning services,
 including: Amazon Comprehend, Amazon Polly, Amazon Rekognition, Amazon

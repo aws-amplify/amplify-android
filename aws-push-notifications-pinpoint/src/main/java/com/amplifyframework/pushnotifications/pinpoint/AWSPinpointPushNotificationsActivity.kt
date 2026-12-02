@@ -36,13 +36,6 @@ internal class AWSPinpointPushNotificationsActivity : Activity() {
         try {
             val payload = NotificationPayload.fromIntent(intent)
             val intent = payload?.let { getIntentAction(it) }
-            if (payload != null) {
-                Amplify.Notifications.Push.recordNotificationOpened(payload, {
-                    LOG.info("Notification opened event recorded successfully.")
-                }, {
-                    LOG.error("Record notification opened event failed.", it)
-                })
-            }
             if (intent != null) {
                 startActivity(intent)
             }
