@@ -35,8 +35,13 @@ jobs:
   # as a soft-fail (observability-only) step.
   unit-tests:
     runs-on: ubuntu-latest
-    env:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+    permissions:
+      contents: read
+      # See the workflow-level `checks: write` note (test-report annotations).
+      checks: write
+      # Lets the Codecov upload authenticate with a GitHub OIDC token instead of
+      # a long-lived CODECOV_TOKEN secret.
+      id-token: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,15 +77,16 @@ jobs:
           annotate_only: true
 
       # Soft-fail: Codecov upload is observability only and must never fail this
-      # required job. Skipped on fork PRs where the token is absent.
+      # required job. Authenticates with OIDC, so no Codecov token is stored.
+      # Skipped on fork and Dependabot PRs, which get no OIDC token.
       - name: Upload coverage to Codecov
-        if: ${{ !cancelled() && env.CODECOV_TOKEN != '' }}
+        if: ${{ !cancelled() && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           name: report
           files: build/reports/kover/report.xml
-          token: ${{ env.CODECOV_TOKEN }}
+          use_oidc: true
 
       - name: Upload test reports
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
