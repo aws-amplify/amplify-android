@@ -321,7 +321,9 @@ public final class com/amplifyframework/predictions/aws/service/AWSPredictionsSe
 public final class com/amplifyframework/predictions/aws/service/AmazonPollyPresigningClient : aws/sdk/kotlin/services/polly/PollyClient {
 	public fun <init> (Laws/sdk/kotlin/services/polly/PollyClient;)V
 	public fun close ()V
+	public fun createVoice (Laws/sdk/kotlin/services/polly/model/CreateVoiceRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun deleteLexicon (Laws/sdk/kotlin/services/polly/model/DeleteLexiconRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun deleteVoice (Laws/sdk/kotlin/services/polly/model/DeleteVoiceRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun describeVoices (Laws/sdk/kotlin/services/polly/model/DescribeVoicesRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun getConfig ()Laws/sdk/kotlin/services/polly/PollyClient$Config;
 	public synthetic fun getConfig ()Laws/smithy/kotlin/runtime/client/SdkClientConfig;
@@ -329,11 +331,16 @@ public final class com/amplifyframework/predictions/aws/service/AmazonPollyPresi
 	public final fun getPresignedSynthesizeSpeechUrl (Laws/sdk/kotlin/services/polly/model/SynthesizeSpeechRequest;)Ljava/net/URL;
 	public final fun getPresignedSynthesizeSpeechUrl (Laws/sdk/kotlin/services/polly/model/SynthesizeSpeechRequest;Lcom/amplifyframework/predictions/aws/service/PresignedSynthesizeSpeechUrlOptions;)Ljava/net/URL;
 	public fun getSpeechSynthesisTask (Laws/sdk/kotlin/services/polly/model/GetSpeechSynthesisTaskRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun getVoice (Laws/sdk/kotlin/services/polly/model/GetVoiceRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun listLexicons (Laws/sdk/kotlin/services/polly/model/ListLexiconsRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun listSpeechSynthesisTasks (Laws/sdk/kotlin/services/polly/model/ListSpeechSynthesisTasksRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun listTagsForResource (Laws/sdk/kotlin/services/polly/model/ListTagsForResourceRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun putLexicon (Laws/sdk/kotlin/services/polly/model/PutLexiconRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun startSpeechSynthesisStream (Laws/sdk/kotlin/services/polly/model/StartSpeechSynthesisStreamRequest;Lkotlin/jvm/functions/Function2;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun startSpeechSynthesisTask (Laws/sdk/kotlin/services/polly/model/StartSpeechSynthesisTaskRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun synthesizeSpeech (Laws/sdk/kotlin/services/polly/model/SynthesizeSpeechRequest;Lkotlin/jvm/functions/Function2;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun tagResource (Laws/sdk/kotlin/services/polly/model/TagResourceRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun untagResource (Laws/sdk/kotlin/services/polly/model/UntagResourceRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 }
 
 public final class com/amplifyframework/predictions/aws/service/PresignedSynthesizeSpeechUrlOptions {
