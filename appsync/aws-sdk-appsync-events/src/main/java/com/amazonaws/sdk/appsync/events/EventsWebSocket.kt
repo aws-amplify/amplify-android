@@ -25,6 +25,7 @@ import com.amazonaws.sdk.appsync.events.data.toEventsException
 import com.amazonaws.sdk.appsync.events.utils.ConnectionTimeoutTimer
 import com.amazonaws.sdk.appsync.events.utils.HeaderKeys
 import com.amazonaws.sdk.appsync.events.utils.HeaderValues
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -92,8 +93,15 @@ internal class EventsWebSocket(
         val authRequest = createAuthConnectRequest(preAuthRequest, authorizerHeaders)
         // Open websocket
         webSocket = okHttpClient.newWebSocket(authRequest, this@EventsWebSocket)
-        // Handle connection response and update status
-        when (val connectionResponse = deferredConnectResponse.await()) {
+        // Handle connection response and update status. If we are cancelled while waiting for the response (e.g.
+        // the client disconnects mid-handshake), cancel the socket so it is not left open with nothing holding it.
+        val connectionResponse = try {
+            deferredConnectResponse.await()
+        } catch (e: CancellationException) {
+            webSocket.cancel()
+            throw e
+        }
+        when (connectionResponse) {
             is WebSocketMessage.Closed -> {
                 webSocket.cancel()
                 throw ConnectException(connectionResponse.reason.throwable)
