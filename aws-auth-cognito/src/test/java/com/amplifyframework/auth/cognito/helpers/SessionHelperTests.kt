@@ -18,10 +18,12 @@ package com.amplifyframework.auth.cognito.helpers
 import com.amplifyframework.statemachine.codegen.data.AWSCredentials
 import com.amplifyframework.statemachine.codegen.data.CognitoUserPoolTokens
 import io.kotest.matchers.shouldBe
-import java.time.Instant
-import java.time.temporal.ChronoUnit
 import java.util.Base64
 import kotlin.test.assertFalse
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import org.junit.Test
 
 class SessionHelperTests {
@@ -62,7 +64,7 @@ class SessionHelperTests {
                     accessKeyId = dummyToken,
                     secretAccessKey = dummyToken,
                     sessionToken = dummyToken,
-                    expiration = Instant.now().plus(30, ChronoUnit.MINUTES).toEpochMilli()
+                    expiration = (Clock.System.now() + 30.minutes).toEpochMilliseconds()
                 )
             )
         )
@@ -76,7 +78,7 @@ class SessionHelperTests {
                     accessKeyId = dummyToken,
                     secretAccessKey = dummyToken,
                     sessionToken = dummyToken,
-                    expiration = Instant.now().minus(1, ChronoUnit.MINUTES).epochSecond
+                    expiration = (Clock.System.now() - 1.minutes).epochSeconds
                 )
             )
         )
@@ -84,36 +86,36 @@ class SessionHelperTests {
 
     @Test
     fun `Session expiring after the expiry buffer should pass isValidSession check`() {
-        SessionHelper.isValidSession(credentialsExpiringAt(now.plusSeconds(180)), now) shouldBe true
+        SessionHelper.isValidSession(credentialsExpiringAt(now + 180.seconds), now) shouldBe true
     }
 
     @Test
     fun `Session expiring within the expiry buffer should fail isValidSession check`() {
-        SessionHelper.isValidSession(credentialsExpiringAt(now.plusSeconds(60)), now) shouldBe false
+        SessionHelper.isValidSession(credentialsExpiringAt(now + 60.seconds), now) shouldBe false
     }
 
     @Test
     fun `Session expiring exactly at the end of the expiry buffer should fail isValidSession check`() {
-        SessionHelper.isValidSession(credentialsExpiringAt(now.plusSeconds(120)), now) shouldBe false
+        SessionHelper.isValidSession(credentialsExpiringAt(now + 120.seconds), now) shouldBe false
     }
 
     @Test
     fun `Tokens expiring after the expiry buffer should pass isValidTokens check`() {
-        val tokens = tokensExpiringAt(idToken = now.plusSeconds(180), accessToken = now.plusSeconds(180))
+        val tokens = tokensExpiringAt(idToken = now + 180.seconds, accessToken = now + 180.seconds)
 
         SessionHelper.isValidTokens(tokens, now) shouldBe true
     }
 
     @Test
     fun `Tokens should fail isValidTokens check when the id token expires within the expiry buffer`() {
-        val tokens = tokensExpiringAt(idToken = now.plusSeconds(60), accessToken = now.plusSeconds(180))
+        val tokens = tokensExpiringAt(idToken = now + 60.seconds, accessToken = now + 180.seconds)
 
         SessionHelper.isValidTokens(tokens, now) shouldBe false
     }
 
     @Test
     fun `Tokens should fail isValidTokens check when the access token expires within the expiry buffer`() {
-        val tokens = tokensExpiringAt(idToken = now.plusSeconds(180), accessToken = now.plusSeconds(60))
+        val tokens = tokensExpiringAt(idToken = now + 180.seconds, accessToken = now + 60.seconds)
 
         SessionHelper.isValidTokens(tokens, now) shouldBe false
     }
@@ -130,12 +132,12 @@ class SessionHelperTests {
         accessKeyId = dummyToken,
         secretAccessKey = dummyToken,
         sessionToken = dummyToken,
-        expiration = expiration.epochSecond
+        expiration = expiration.epochSeconds
     )
 
     private fun tokensExpiringAt(idToken: Instant, accessToken: Instant) = CognitoUserPoolTokens(
-        idToken = jwtWithPayload("""{"exp":${idToken.epochSecond}}"""),
-        accessToken = jwtWithPayload("""{"exp":${accessToken.epochSecond}}"""),
+        idToken = jwtWithPayload("""{"exp":${idToken.epochSeconds}}"""),
+        accessToken = jwtWithPayload("""{"exp":${accessToken.epochSeconds}}"""),
         refreshToken = null,
         expiration = 0
     )

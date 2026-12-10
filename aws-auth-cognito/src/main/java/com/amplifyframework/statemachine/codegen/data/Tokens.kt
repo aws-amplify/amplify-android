@@ -18,8 +18,8 @@ package com.amplifyframework.statemachine.codegen.data
 import android.util.Base64
 import com.amplifyframework.auth.exceptions.UnknownException
 import com.amplifyframework.statemachine.util.mask
-import java.time.Instant
 import kotlin.text.Charsets.UTF_8
+import kotlin.time.Instant
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -104,7 +104,7 @@ internal class IdToken(override val tokenValue: String) : Jwt() {
         }.getOrDefault(emptyList())
 
     val expiration: Instant? by lazy {
-        getClaim(Claim.Expiration)?.let { Instant.ofEpochSecond(it.toLong()) }
+        getClaim(Claim.Expiration)?.let { Instant.fromEpochSeconds(it.toLong()) }
     }
 }
 
@@ -118,7 +118,7 @@ internal class AccessToken(override val tokenValue: String) : Jwt() {
     val username: String?
         get() = getClaim(Claim.Username)
     val expiration: Instant? by lazy {
-        getClaim(Claim.Expiration)?.let { Instant.ofEpochSecond(it.toLong()) }
+        getClaim(Claim.Expiration)?.let { Instant.fromEpochSeconds(it.toLong()) }
     }
 }
 
