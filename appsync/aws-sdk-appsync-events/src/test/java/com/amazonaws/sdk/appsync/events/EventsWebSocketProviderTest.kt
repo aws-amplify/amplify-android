@@ -14,7 +14,9 @@
  */
 package com.amazonaws.sdk.appsync.events
 
+import com.amazonaws.sdk.appsync.events.data.UserClosedConnectionException
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.matchers.types.shouldBeSameInstanceAs
 import io.kotest.matchers.types.shouldNotBeSameInstanceAs
 import io.mockk.coEvery
@@ -194,14 +196,20 @@ class EventsWebSocketProviderTest {
         every { anyConstructed<EventsWebSocket>().isClosed } returns false
         coEvery { anyConstructed<EventsWebSocket>().connect() } coAnswers { firstConnectGate.await() }
 
-        val firstAttempt = async { provider.getConnectedWebSocket() }
+        val firstAttempt = async { runCatching { provider.getConnectedWebSocket() } }
+        runCurrent()
+        val joinedAttempt = async { runCatching { provider.getConnectedWebSocket() } }
         runCurrent()
 
-        // Closing the provider cancels the in-progress attempt.
+        // Closing the provider cancels the in-progress attempt. Callers awaiting it are not themselves cancelled;
+        // they are told the connection was closed by the user.
         provider.close()
         firstConnectGate.complete(Unit)
         advanceUntilIdle()
-        firstAttempt.isCancelled shouldBe true
+        firstAttempt.isCancelled shouldBe false
+        joinedAttempt.isCancelled shouldBe false
+        firstAttempt.await().exceptionOrNull().shouldBeInstanceOf<UserClosedConnectionException>()
+        joinedAttempt.await().exceptionOrNull().shouldBeInstanceOf<UserClosedConnectionException>()
 
         // A subsequent call succeeds on a fresh scope.
         coEvery { anyConstructed<EventsWebSocket>().connect() } answers {}

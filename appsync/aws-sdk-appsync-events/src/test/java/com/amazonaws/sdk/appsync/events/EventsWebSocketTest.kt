@@ -32,6 +32,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -123,6 +125,22 @@ internal class EventsWebSocketTest {
         }
 
         verify { websocket.cancel() }
+    }
+
+    @Test
+    fun `cancelling connect while awaiting connection ack cancels the socket`() = runTest {
+        val eventsWebSocket = createEventsWebSocket()
+        // The server never acks, so connect() suspends after the socket has been opened.
+        every { okHttpClient.newWebSocket(any(), any()) } returns websocket
+
+        val connectJob = launch { eventsWebSocket.connect() }
+        runCurrent()
+        verify { okHttpClient.newWebSocket(any(), any()) }
+
+        connectJob.cancel()
+        advanceUntilIdle()
+
+        verify(exactly = 1) { websocket.cancel() }
     }
 
     @Test

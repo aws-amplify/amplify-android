@@ -17,7 +17,9 @@ package com.amazonaws.sdk.appsync.events
 
 import com.amazonaws.sdk.appsync.core.AppSyncAuthorizer
 import com.amazonaws.sdk.appsync.core.LoggerProvider
+import com.amazonaws.sdk.appsync.events.data.UserClosedConnectionException
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -25,6 +27,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -58,7 +62,7 @@ internal class EventsWebSocketProvider(
         openConnectionResultOrNull()?.let { return it }
 
         // If an attempt is already in flight, join it without taking the lock or blocking it.
-        connectionInProgressReference.get()?.takeUnless { it.isCompleted }?.let { return it.await() }
+        connectionInProgressReference.get()?.takeUnless { it.isCompleted }?.let { return awaitAttempt(it) }
 
         // Otherwise resolve which attempt to await under the lock, then await it outside the lock so the
         // network connect does not hold the mutex against other callers.
@@ -68,7 +72,19 @@ internal class EventsWebSocketProvider(
             connectionInProgressReference.get()?.takeUnless { it.isCompleted } ?: startConnection()
         }
 
-        return deferredConnection.await()
+        return awaitAttempt(deferredConnection)
+    }
+
+    /**
+     * Awaits [attempt]. If the attempt was cancelled by [close] (i.e. the client disconnected) while this caller is
+     * still active, report it as a user-initiated close rather than letting the [CancellationException] escape,
+     * which would otherwise silently cancel the caller.
+     */
+    private suspend fun awaitAttempt(attempt: Deferred<Result<EventsWebSocket>>): Result<EventsWebSocket> = try {
+        attempt.await()
+    } catch (e: CancellationException) {
+        currentCoroutineContext().ensureActive() // rethrow if this caller was itself cancelled
+        Result.failure(UserClosedConnectionException())
     }
 
     private fun startConnection(): Deferred<Result<EventsWebSocket>> {
