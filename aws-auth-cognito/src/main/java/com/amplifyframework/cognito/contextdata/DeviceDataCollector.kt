@@ -13,7 +13,7 @@
  * permissions and limitations under the License.
  */
 
-package com.amplifyframework.auth.cognito.asf
+package com.amplifyframework.cognito.contextdata
 
 import android.content.Context
 import android.provider.Settings
@@ -25,7 +25,7 @@ import kotlin.math.abs
 /**
  * Collects information that identifies the device.
  */
-internal class DeviceDataCollector(private val deviceId: String) : DataCollector {
+internal class DeviceDataCollector(private val deviceId: String?) : DataCollector {
     companion object {
         private const val PLATFORM_VALUE = "ANDROID"
 
@@ -61,6 +61,8 @@ internal class DeviceDataCollector(private val deviceId: String) : DataCollector
         const val DEVICE_LANGUAGE = "DeviceLanguage"
     }
 
+    // This is the settings key, "android_id", not the device's Android ID. The AWS SDK for Android sent the
+    // same value, so it is kept until reading the real ID is a deliberate, reviewed change.
     private val thirdPartyDeviceAgent = Settings.Secure.ANDROID_ID
 
     private val language = Locale.getDefault().toString()
