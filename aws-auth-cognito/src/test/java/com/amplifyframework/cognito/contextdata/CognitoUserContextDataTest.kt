@@ -16,12 +16,14 @@
 package com.amplifyframework.cognito.contextdata
 
 import android.content.Context
+import androidx.core.content.edit
 import androidx.test.core.app.ApplicationProvider
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.cognito.contextdata.DeviceDataCollector.Companion.DEVICE_AGENT
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldMatch
 import io.kotest.matchers.string.shouldNotBeEmpty
 import java.util.Base64
 import javax.crypto.Mac
@@ -91,12 +93,35 @@ class CognitoUserContextDataTest {
     }
 
     @Test
-    fun `encodedData sends no device ID for a null or empty one`() = runTest {
+    fun `encodedData sends a kept device ID for a null or empty one`() = runTest {
         val withNull = decodeContextData(contextData().encodedData("alice", null).shouldNotBeNull())
         val withEmpty = decodeContextData(contextData().encodedData("alice", "").shouldNotBeNull())
 
-        withNull.contextData.has(DEVICE_AGENT) shouldBe false
-        withEmpty.contextData.has(DEVICE_AGENT) shouldBe false
+        val id = withNull.contextData.getString(DEVICE_AGENT)
+        id shouldMatch Regex("[0-9a-f-]{36}:1000")
+        withEmpty.contextData.getString(DEVICE_AGENT) shouldBe id
+    }
+
+    @Test
+    fun `encodedData keeps the device ID the AWS SDK for Android stored`() = runTest {
+        val legacy = context.getSharedPreferences("AWS.Cognito.ContextData", Context.MODE_PRIVATE)
+        legacy.edit { putString("CognitoDeviceId", "legacy-id:1") }
+
+        val first = decodeContextData(contextData().encodedData("alice").shouldNotBeNull())
+        legacy.edit { clear() }
+        val second = decodeContextData(contextData().encodedData("alice").shouldNotBeNull())
+
+        first.contextData.getString(DEVICE_AGENT) shouldBe "legacy-id:1"
+        second.contextData.getString(DEVICE_AGENT) shouldBe "legacy-id:1"
+    }
+
+    @Test
+    fun `encodedData leaves the AWS SDK for Android's device ID in place`() = runTest {
+        val legacy = context.getSharedPreferences("AWS.Cognito.ContextData", Context.MODE_PRIVATE)
+
+        contextData().encodedData("alice")
+
+        legacy.contains("CognitoDeviceId") shouldBe false
     }
 
     @Test
@@ -106,7 +131,7 @@ class CognitoUserContextDataTest {
     }
 
     @Test
-    fun `public constructor makes data on the default dispatcher`() = runTest {
+    fun `public constructor makes data`() = runTest {
         val contextData = CognitoUserContextData(context, POOL_ID, CLIENT_ID)
 
         val decoded = decodeContextData(contextData.encodedData("alice").shouldNotBeNull())
