@@ -85,6 +85,18 @@ class SessionHelperTests {
     }
 
     @Test
+    fun `Session without an expiration should fail isValidSession check`() {
+        val credentials = AWSCredentials(
+            accessKeyId = dummyToken,
+            secretAccessKey = dummyToken,
+            sessionToken = dummyToken,
+            expiration = null
+        )
+
+        SessionHelper.isValidSession(credentials, now) shouldBe false
+    }
+
+    @Test
     fun `Session expiring after the expiry buffer should pass isValidSession check`() {
         SessionHelper.isValidSession(credentialsExpiringAt(now + 180.seconds), now) shouldBe true
     }
