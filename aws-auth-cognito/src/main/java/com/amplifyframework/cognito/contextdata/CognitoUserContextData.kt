@@ -44,17 +44,18 @@ class CognitoUserContextData internal constructor(
     val userPoolId: String,
     val userPoolClientId: String,
     private val dispatcher: CoroutineDispatcher,
-    clock: () -> Long
+    private val clock: () -> Long
 ) {
     constructor(context: Context, userPoolId: String, userPoolClientId: String) : this(
         context = context,
         userPoolId = userPoolId,
         userPoolClientId = userPoolClientId,
-        dispatcher = Dispatchers.Default,
+        dispatcher = Dispatchers.IO,
         clock = System::currentTimeMillis
     )
 
-    private val provider = UserContextDataProvider(context.applicationContext, userPoolId, userPoolClientId, clock)
+    private val context = context.applicationContext
+    private val provider = UserContextDataProvider(this.context, userPoolId, userPoolClientId, clock)
 
     /**
      * Returns the encoded user context data for one request to the user pool.
@@ -81,13 +82,16 @@ class CognitoUserContextData internal constructor(
      *
      * @param username The username the request sends. `null` sends `"unknown"`.
      * @param deviceId An ID that stays the same for this device, such as a UUID your app keeps for the user pool.
-     * `null` or an empty ID sends no device ID.
+     * `null` or an empty ID sends the ID this class keeps for the app: on first use it copies the one the AWS SDK for
+     * Android's `UserContextDataProvider` kept, so the device keeps its ID when you move off that SDK, or else makes
+     * one. `AWSCognitoAuthPlugin` keeps its own ID, which may differ from this one.
      * @return The encoded data, or `null` if [userPoolId] or [userPoolClientId] is blank or the data couldn't be made.
      */
     suspend fun encodedData(username: String?, deviceId: String? = null): String? {
         if (userPoolId.isBlank() || userPoolClientId.isBlank()) return null
         return withContext(dispatcher) {
-            provider.getEncodedContextData(username ?: UNKNOWN_USERNAME, deviceId?.ifEmpty { null })
+            val id = deviceId?.ifEmpty { null } ?: StoredDeviceId.get(context, clock)
+            provider.getEncodedContextData(username ?: UNKNOWN_USERNAME, id)
         }
     }
 
@@ -118,7 +122,7 @@ class CognitoUserContextData internal constructor(
      *
      * @param deviceId Returns an ID that stays the same for this device, such as a UUID your app keeps for the user
      * pool, given the username the request names (`null` if it names none). Without it, or when it returns `null` or
-     * an empty ID, no device ID is sent.
+     * an empty ID, the ID [encodedData] keeps is sent.
      */
     @JvmOverloads
     fun interceptor(deviceId: (suspend (username: String?) -> String?)? = null): HttpInterceptor =
