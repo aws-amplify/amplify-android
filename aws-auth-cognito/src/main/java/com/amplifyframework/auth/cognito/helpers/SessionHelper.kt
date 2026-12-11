@@ -17,40 +17,39 @@ package com.amplifyframework.auth.cognito.helpers
 
 import com.amplifyframework.statemachine.codegen.data.AWSCredentials
 import com.amplifyframework.statemachine.codegen.data.CognitoUserPoolTokens
-import java.time.Instant
-import java.time.temporal.ChronoUnit
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 
 internal object SessionHelper {
     /**
-     * Returns true if the access and id tokens have not expired.
-     * @return boolean to indicate if the access and id tokens are expired.
+     * Credentials expiring within this window are treated as already expired, so a request made with them
+     * doesn't fail because they expired in transit. Matches amplify-swift's `expiryBufferInSeconds`.
      */
-    fun isValidTokens(userPoolTokens: CognitoUserPoolTokens): Boolean {
-        val currentTimeStamp = Instant.now()
-        return when {
-            userPoolTokens.idToken == null -> false
-            userPoolTokens.accessToken == null -> false
-            else ->
-                currentTimeStamp < userPoolTokens.idToken.expiration &&
-                    currentTimeStamp < userPoolTokens.accessToken.expiration
-        }
+    private val EXPIRY_BUFFER = 2.minutes
+
+    /**
+     * Returns true if the access and id tokens do not expire within [EXPIRY_BUFFER] of [now].
+     * @return boolean to indicate if the access and id tokens are valid.
+     */
+    fun isValidTokens(userPoolTokens: CognitoUserPoolTokens, now: Instant = Clock.System.now()): Boolean {
+        val idTokenExpiration = userPoolTokens.idToken?.expiration ?: return false
+        val accessTokenExpiration = userPoolTokens.accessToken?.expiration ?: return false
+        val threshold = now + EXPIRY_BUFFER
+        return threshold < idTokenExpiration && threshold < accessTokenExpiration
     }
 
     /**
-     * Returns true if the AWS credentials have not expired.
-     * @return boolean to indicate if the AWS credentials are expired.
+     * Returns true if the AWS credentials do not expire within [EXPIRY_BUFFER] of [now].
+     * @return boolean to indicate if the AWS credentials are valid.
      */
-    fun isValidSession(awsCredentials: AWSCredentials): Boolean {
-        val currentTimeStamp = Instant.now()
-        val credentialsExpirationInSecond = awsCredentials.expiration?.let { Instant.ofEpochSecond(it) }
+    fun isValidSession(awsCredentials: AWSCredentials, now: Instant = Clock.System.now()): Boolean {
+        val expiration = awsCredentials.expiration?.let { Instant.fromEpochSeconds(it) } ?: return false
 
-        // Check if current timestamp is BEFORE expiration && next year is AFTER expiration
-        // The latter check is to fix v1 > v2 migration issues as found in:
-        // https://github.com/aws-amplify/amplify-android/issues/2789
-        return (
-            currentTimeStamp < credentialsExpirationInSecond &&
-                currentTimeStamp.plus(365, ChronoUnit.DAYS) > credentialsExpirationInSecond
-            )
+        // The upper bound rejects expirations a year or more away, which are v1 timestamps in
+        // milliseconds rather than seconds: https://github.com/aws-amplify/amplify-android/issues/2789
+        return now + EXPIRY_BUFFER < expiration && now + 365.days > expiration
     }
 }
 
