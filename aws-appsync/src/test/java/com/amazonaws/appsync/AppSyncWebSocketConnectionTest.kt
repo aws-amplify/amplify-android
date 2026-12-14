@@ -38,12 +38,8 @@ import org.robolectric.RobolectricTestRunner
 /**
  * Tests [AppSyncWebSocket] over a **real** WebSocket connection to a local server.
  *
- * The distinction from [AppSyncWebSocketTest] is what is exercised, not what is asserted.
- * [AppSyncWebSocketTest] invokes the [WebSocketListener] callbacks itself, so no socket is ever
- * opened and no HTTP upgrade is ever performed — which means it cannot see the upgrade request the
- * client actually sends. These tests complete a genuine HTTP upgrade and receive genuine
- * server-pushed frames, so they cover the two things that mocking hides: the contents of the
- * upgrade request, and whether an unprompted server frame is received at all.
+ * [AppSyncWebSocketTest] scripts callbacks and inspects the request passed to OkHttp. These tests
+ * verify the server receives that request and pushes frames over a real connection.
  *
  * `AppSyncWebSocket` builds a `wss://` URL in production. The local server speaks plain HTTP, so
  * these tests construct the socket directly with a `ws://` URL rather than going through
@@ -100,12 +96,8 @@ class AppSyncWebSocketConnectionTest {
     }
 
     /**
-     * Runs a test body on real threads.
-     *
-     * `runTest` is wrong here: its virtual clock advances as soon as every coroutine is idle, and a
-     * coroutine awaiting real network I/O looks idle — so the handshake timeout would fire while the
-     * socket was still connecting. Typed to Unit so a test body cannot accidentally return a value,
-     * which JUnit rejects.
+     * Uses real threads because `runTest` advances virtual time while network I/O is pending.
+     * The Unit return type prevents invalid JUnit test results.
      */
     private fun runSocketTest(body: suspend () -> Unit) = runBlocking { body() }
 
@@ -123,8 +115,6 @@ class AppSyncWebSocketConnectionTest {
 
     @Test
     fun `the handshake completes over a real socket`() = runSocketTest {
-        // The ack here is genuinely pushed by the server over the wire, unprompted by any read on the
-        // client's side. Nothing but a real connection demonstrates that path works.
         enqueueServer()
 
         val socket = webSocket()
@@ -137,9 +127,9 @@ class AppSyncWebSocketConnectionTest {
 
     @Test
     fun `the upgrade request carries the host entry the service authorizes against`() = runSocketTest {
-        // The regression this exists for: a missing `host` entry made every non-IAM auth mode fail at
-        // connection time. It is invisible to a mocked client, because nothing there ever inspects the
-        // request that would have gone out.
+        // A missing `host` entry made every non-IAM auth mode fail at connection time. The mocked
+        // request assertion missed this regression because it did not check `host`; this server
+        // verifies the value received over the wire.
         enqueueServer()
 
         val socket = webSocket()
@@ -238,6 +228,20 @@ class AppSyncWebSocketConnectionTest {
         // A clean close carries no cause. Awaiting settled state rather than a flow message is what
         // makes this safe to observe however late it happens.
         socket.closure.await() shouldBe null
+        socket.isClosed shouldBe true
+    }
+
+    @Test
+    fun `an abnormal close initiated by the server settles terminal state with a cause`() = runSocketTest {
+        enqueueServer()
+
+        val socket = webSocket()
+        socket.connect(handshakeTimeout = HANDSHAKE_TIMEOUT)
+
+        serverSocket.await().close(1011, "internal error")
+
+        val cause = socket.closure.await().shouldBeInstanceOf<AppSyncConnectionException>()
+        cause.message shouldContain "1011"
         socket.isClosed shouldBe true
     }
 

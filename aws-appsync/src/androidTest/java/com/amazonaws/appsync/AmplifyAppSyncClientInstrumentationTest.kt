@@ -51,12 +51,9 @@ import org.junit.runner.RunWith
 /**
  * Integration tests for [AmplifyAppSyncClient] against a real, deployed AppSync GraphQL API.
  *
- * Nothing here is mocked, deliberately. What these cover is what only a live endpoint can settle: the
- * WebSocket upgrade AppSync actually accepts, the connection and per-subscription authorization
- * objects it actually validates, and a genuine server-originated data frame. A mocked transport can
- * confirm the client's own bookkeeping but not that the service agrees with it — a connection
- * authorization object missing its `host` entry, for instance, satisfies every unit test and is
- * rejected by every non-IAM auth mode on the real service.
+ * These tests verify that a deployed endpoint accepts the WebSocket upgrade, connection and
+ * subscription authorization, and a server-originated frame. Callback-driven tests cannot prove
+ * service compatibility.
  *
  * ## Setup
  *
@@ -151,11 +148,8 @@ class AmplifyAppSyncClientInstrumentationTest : DeviceFarmTestBase() {
     }
 
     /**
-     * Subscribes, then mutates, and asserts the subscriber observes the mutation.
-     *
-     * The broadest thing in the suite: reaching the final assertion requires the WebSocket upgrade to
-     * be accepted, the connection authorization object to be validated, the `start`/`start_ack` round
-     * trip to complete, and the service to originate a frame of its own accord.
+     * Reaching the final assertion verifies the WebSocket upgrade, connection authorization,
+     * `start`/`start_ack` exchange, and a server-originated frame.
      */
     private suspend fun subscriptionObservesMutation(client: AmplifyAppSyncClient) = coroutineScope {
         val content = uniqueContent()

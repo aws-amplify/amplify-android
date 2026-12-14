@@ -17,13 +17,7 @@ package com.amazonaws.appsync.testutils
 import android.content.Context
 import org.json.JSONObject
 
-/**
- * The deployed API's coordinates, read from the `amplify_outputs` raw resource.
- *
- * @param endpoint The GraphQL endpoint URL.
- * @param region The API's AWS region.
- * @param apiKey The API key, absent when the deployed API does not issue one.
- */
+/** Test API coordinates loaded from `amplify_outputs`; [apiKey] is null when unavailable. */
 internal data class AppSyncTestConfig(val endpoint: String, val region: String, val apiKey: String?)
 
 /**
@@ -32,11 +26,8 @@ internal data class AppSyncTestConfig(val endpoint: String, val region: String, 
 internal data class AppSyncTestCredentials(val username: String, val password: String)
 
 /**
- * Reads the deployed API's coordinates, or returns null when the resource is absent or does not
- * describe a GraphQL API.
- *
- * Returning null rather than throwing is what lets the tests skip: the resource is gitignored, so it
- * is missing on any machine that has not provisioned a backend, including CI.
+ * Returns deployed API coordinates, or null so tests can skip when `amplify_outputs` is absent or
+ * lacks a GraphQL API.
  */
 internal fun readAppSyncConfig(context: Context): AppSyncTestConfig? {
     val outputs = readRawJson(context, "amplify_outputs") ?: return null
@@ -50,9 +41,7 @@ internal fun readAppSyncConfig(context: Context): AppSyncTestConfig? {
     )
 }
 
-/**
- * Reads the last user in the `credentials` resource, or null when the resource is absent.
- */
+/** Returns the last complete user in `credentials`, or null when the resource is absent or invalid. */
 internal fun readAppSyncCredentials(context: Context): AppSyncTestCredentials? {
     val root = readRawJson(context, "credentials") ?: return null
     val users = root.optJSONArray("credentials") ?: return null
@@ -66,10 +55,6 @@ internal fun readAppSyncCredentials(context: Context): AppSyncTestCredentials? {
 private fun readRawJson(context: Context, name: String): JSONObject? {
     val id = context.resources.getIdentifier(name, "raw", context.packageName)
     if (id == 0) return null
-    return try {
-        val text = context.resources.openRawResource(id).bufferedReader().use { it.readText() }
-        JSONObject(text)
-    } catch (error: Exception) {
-        null
-    }
+    val text = context.resources.openRawResource(id).bufferedReader().use { it.readText() }
+    return JSONObject(text)
 }

@@ -37,10 +37,8 @@ import org.robolectric.RobolectricTestRunner
  * Tests [AppSyncWebSocket] by driving its [WebSocketListener] callbacks directly against a mocked
  * OkHttp socket.
  *
- * No socket is opened here, which is what lets these tests script exact callback orderings a real
- * server would not reliably produce. It also means they cannot see the upgrade request the client
- * actually sends, or whether a server-pushed frame arrives at all — [AppSyncWebSocketConnectionTest]
- * covers those over a real connection.
+ * No socket is opened, allowing deterministic callback ordering. [AppSyncWebSocketConnectionTest]
+ * verifies the server receives the upgrade request and can push frames over a real connection.
  *
  * The handshake ordering is what these mostly pin. `connection_ack` is delivered *synchronously* from
  * inside `newWebSocket`, i.e. before the caller reaches its `await` — a harsher ordering than a real

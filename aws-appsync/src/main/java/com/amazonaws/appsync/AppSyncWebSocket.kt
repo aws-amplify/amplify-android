@@ -243,6 +243,11 @@ internal class AppSyncWebSocket(
         // half-open, onClosed never arrives, and closure is only noticed when the keep-alive watchdog
         // fires — leaving every subscription on this connection waiting minutes for a close the service
         // already sent.
+        if (pendingCloseCause == null && code != NORMAL_CLOSURE) {
+            pendingCloseCause = AppSyncConnectionException(
+                message = "The subscription connection closed with code $code: $reason"
+            )
+        }
         webSocket.close(NORMAL_CLOSURE, null)
     }
 
