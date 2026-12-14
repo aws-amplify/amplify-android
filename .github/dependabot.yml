@@ -63,6 +63,13 @@ updates:
         update-types:
           - "version-update:semver-major"
           - "version-update:semver-minor"
+      # mockk 1.14.13 makes BaseAdvice.isMock read a ThreadLocal, which recurses into the mockk agent
+      # once a JDK class on that path is instrumented, killing the test worker and hanging the
+      # unit-tests job until it times out. Fixed upstream by https://github.com/mockk/mockk/pull/1669
+      # (https://github.com/mockk/mockk/issues/1666). Remove this once a release with the fix ships.
+      - dependency-name: "io.mockk:*"
+        versions:
+          - "1.14.13"
   # Check for updates to the fastlane gems used by the release scripts
   - package-ecosystem: "bundler"
     directory: "/scripts"
