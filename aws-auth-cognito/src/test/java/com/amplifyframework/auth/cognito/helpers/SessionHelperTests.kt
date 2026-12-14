@@ -17,16 +17,21 @@ package com.amplifyframework.auth.cognito.helpers
 
 import com.amplifyframework.statemachine.codegen.data.AWSCredentials
 import com.amplifyframework.statemachine.codegen.data.CognitoUserPoolTokens
-import java.time.Instant
-import java.time.temporal.ChronoUnit
+import io.kotest.matchers.shouldBe
+import java.util.Base64
 import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import org.junit.Test
 
 class SessionHelperTests {
 
     private val dummyToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VybmFtZSI6IkpvaG4gRG9lIiwiZXhwIjoxNTE2Mj" +
         "M5MDIyfQ.e4RpZTfAb3oXkfq3IwHtR_8Zhn0U1JDV7McZPlBXyhw"
+
+    private val now = Instant.parse("2026-01-01T00:00:00Z")
 
     private val dummyUserPoolTokens = CognitoUserPoolTokens(
         idToken = dummyToken,
@@ -59,7 +64,7 @@ class SessionHelperTests {
                     accessKeyId = dummyToken,
                     secretAccessKey = dummyToken,
                     sessionToken = dummyToken,
-                    expiration = Instant.now().plus(30, ChronoUnit.MINUTES).toEpochMilli()
+                    expiration = (Clock.System.now() + 30.minutes).toEpochMilliseconds()
                 )
             )
         )
@@ -73,23 +78,84 @@ class SessionHelperTests {
                     accessKeyId = dummyToken,
                     secretAccessKey = dummyToken,
                     sessionToken = dummyToken,
-                    expiration = Instant.now().minus(1, ChronoUnit.MINUTES).epochSecond
+                    expiration = (Clock.System.now() - 1.minutes).epochSeconds
                 )
             )
         )
     }
 
     @Test
-    fun `Session with an expiration in the future should pass isValidSession check`() {
-        assertTrue(
-            SessionHelper.isValidSession(
-                AWSCredentials(
-                    accessKeyId = dummyToken,
-                    secretAccessKey = dummyToken,
-                    sessionToken = dummyToken,
-                    expiration = Instant.now().plus(1, ChronoUnit.MINUTES).epochSecond
-                )
-            )
+    fun `Session without an expiration should fail isValidSession check`() {
+        val credentials = AWSCredentials(
+            accessKeyId = dummyToken,
+            secretAccessKey = dummyToken,
+            sessionToken = dummyToken,
+            expiration = null
         )
+
+        SessionHelper.isValidSession(credentials, now) shouldBe false
+    }
+
+    @Test
+    fun `Session expiring after the expiry buffer should pass isValidSession check`() {
+        SessionHelper.isValidSession(credentialsExpiringAt(now + 180.seconds), now) shouldBe true
+    }
+
+    @Test
+    fun `Session expiring within the expiry buffer should fail isValidSession check`() {
+        SessionHelper.isValidSession(credentialsExpiringAt(now + 60.seconds), now) shouldBe false
+    }
+
+    @Test
+    fun `Session expiring exactly at the end of the expiry buffer should fail isValidSession check`() {
+        SessionHelper.isValidSession(credentialsExpiringAt(now + 120.seconds), now) shouldBe false
+    }
+
+    @Test
+    fun `Tokens expiring after the expiry buffer should pass isValidTokens check`() {
+        val tokens = tokensExpiringAt(idToken = now + 180.seconds, accessToken = now + 180.seconds)
+
+        SessionHelper.isValidTokens(tokens, now) shouldBe true
+    }
+
+    @Test
+    fun `Tokens should fail isValidTokens check when the id token expires within the expiry buffer`() {
+        val tokens = tokensExpiringAt(idToken = now + 60.seconds, accessToken = now + 180.seconds)
+
+        SessionHelper.isValidTokens(tokens, now) shouldBe false
+    }
+
+    @Test
+    fun `Tokens should fail isValidTokens check when the access token expires within the expiry buffer`() {
+        val tokens = tokensExpiringAt(idToken = now + 180.seconds, accessToken = now + 60.seconds)
+
+        SessionHelper.isValidTokens(tokens, now) shouldBe false
+    }
+
+    @Test
+    fun `Tokens without an expiration claim should fail isValidTokens check`() {
+        val tokenWithoutExp = jwtWithPayload("{}")
+        val tokens = CognitoUserPoolTokens(tokenWithoutExp, tokenWithoutExp, null, 0)
+
+        SessionHelper.isValidTokens(tokens, now) shouldBe false
+    }
+
+    private fun credentialsExpiringAt(expiration: Instant) = AWSCredentials(
+        accessKeyId = dummyToken,
+        secretAccessKey = dummyToken,
+        sessionToken = dummyToken,
+        expiration = expiration.epochSeconds
+    )
+
+    private fun tokensExpiringAt(idToken: Instant, accessToken: Instant) = CognitoUserPoolTokens(
+        idToken = jwtWithPayload("""{"exp":${idToken.epochSeconds}}"""),
+        accessToken = jwtWithPayload("""{"exp":${accessToken.epochSeconds}}"""),
+        refreshToken = null,
+        expiration = 0
+    )
+
+    private fun jwtWithPayload(json: String): String {
+        val payload = Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray())
+        return "header.$payload.signature"
     }
 }
