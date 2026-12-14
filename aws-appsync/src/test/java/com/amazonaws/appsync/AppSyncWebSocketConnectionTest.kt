@@ -217,31 +217,18 @@ class AppSyncWebSocketConnectionTest {
     // ── Closure ─────────────────────────────────────────────────────────
 
     @Test
-    fun `a close initiated by the server settles terminal state`() = runSocketTest {
+    fun `a close initiated by the server settles terminal state with a cause`() = runSocketTest {
         enqueueServer()
 
         val socket = webSocket()
         socket.connect(handshakeTimeout = HANDSHAKE_TIMEOUT)
 
+        // 1000 rather than an error code: AppSync can close a dropped connection normally, and the
+        // client still has to report it as a failure so subscribers can re-subscribe.
         serverSocket.await().close(1000, "server is done")
 
-        // A clean close carries no cause. Awaiting settled state rather than a flow message is what
-        // makes this safe to observe however late it happens.
-        socket.closure.await() shouldBe null
-        socket.isClosed shouldBe true
-    }
-
-    @Test
-    fun `an abnormal close initiated by the server settles terminal state with a cause`() = runSocketTest {
-        enqueueServer()
-
-        val socket = webSocket()
-        socket.connect(handshakeTimeout = HANDSHAKE_TIMEOUT)
-
-        serverSocket.await().close(1011, "internal error")
-
         val cause = socket.closure.await().shouldBeInstanceOf<AppSyncConnectionException>()
-        cause.message shouldContain "1011"
+        cause.message shouldContain "1000"
         socket.isClosed shouldBe true
     }
 
