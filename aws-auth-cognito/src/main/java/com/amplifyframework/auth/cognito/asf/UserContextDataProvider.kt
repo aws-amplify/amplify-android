@@ -30,7 +30,8 @@ import org.json.JSONObject
 internal class UserContextDataProvider(
     private val context: Context,
     private val poolId: String,
-    private val clientId: String
+    private val clientId: String,
+    private val clock: () -> Long = System::currentTimeMillis
 ) {
     companion object {
         private val TAG = UserContextDataProvider::class.java.simpleName
@@ -45,12 +46,13 @@ internal class UserContextDataProvider(
         private const val SIGNATURE = "signature"
     }
 
-    private val timestamp = System.currentTimeMillis().toString()
-
-    private lateinit var aggregator: ContextDataAggregator
-
     @Throws(JSONException::class)
-    private fun getJsonPayload(contextData: Map<String, String?>, username: String, userPoolId: String): JSONObject {
+    private fun getJsonPayload(
+        contextData: Map<String, String?>,
+        username: String,
+        userPoolId: String,
+        timestamp: String
+    ): JSONObject {
         val payload = JSONObject()
         payload.put(CONTEXT_DATA, JSONObject(contextData))
         payload.put(USERNAME, username)
@@ -78,14 +80,14 @@ internal class UserContextDataProvider(
      * it in Base64 encoded form. Final data is JSON object with 'signature' and
      * 'payload'. Payload is a JSON object that contains 'username',
      * 'userPoolId', 'timestamp' and 'contextData'.
+     * The payload is stamped with the current time, so make new data for each request.
      * @param username username for the user
      * @param deviceId randomly generated deviceId
      * @return base64 encoded userContextData
      */
     fun getEncodedContextData(username: String, deviceId: String) = try {
-        aggregator = lazy { ContextDataAggregator(deviceId) }.value
-        val contextData = aggregator.getAggregatedData(context)
-        val payload = getJsonPayload(contextData, username, poolId)
+        val contextData = ContextDataAggregator(deviceId).getAggregatedData(context)
+        val payload = getJsonPayload(contextData, username, poolId, clock().toString())
         val payloadString = payload.toString()
         val signature = SignatureGenerator.getSignature(payloadString, clientId, VERSION_VALUE)
         val jsonResponse = getJsonResponse(payloadString, signature)
