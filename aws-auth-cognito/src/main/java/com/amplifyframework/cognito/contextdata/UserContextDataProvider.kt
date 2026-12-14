@@ -13,7 +13,7 @@
  * permissions and limitations under the License.
  */
 
-package com.amplifyframework.auth.cognito.asf
+package com.amplifyframework.cognito.contextdata
 
 import android.content.Context
 import android.util.Base64
@@ -70,6 +70,7 @@ internal class UserContextDataProvider(
         return jsonResponse
     }
 
+    // Base64.DEFAULT wraps lines, as the AWS SDK for Android's encoder did. Cognito accepts it.
     private fun getEncodedResponse(jsonResponse: JSONObject): String {
         val bytes = jsonResponse.toString().toByteArray()
         return Base64.encodeToString(bytes, Base64.DEFAULT)
@@ -82,10 +83,10 @@ internal class UserContextDataProvider(
      * 'userPoolId', 'timestamp' and 'contextData'.
      * The payload is stamped with the current time, so make new data for each request.
      * @param username username for the user
-     * @param deviceId randomly generated deviceId
-     * @return base64 encoded userContextData
+     * @param deviceId ID that stays the same for this device; a null or empty ID sends no DeviceId
+     * @return base64 encoded userContextData, or null if it couldn't be made
      */
-    fun getEncodedContextData(username: String, deviceId: String) = try {
+    fun getEncodedContextData(username: String, deviceId: String?): String? = try {
         val contextData = ContextDataAggregator(deviceId).getAggregatedData(context)
         val payload = getJsonPayload(contextData, username, poolId, clock().toString())
         val payloadString = payload.toString()

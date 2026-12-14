@@ -13,14 +13,14 @@
  * permissions and limitations under the License.
  */
 
-package com.amplifyframework.auth.cognito.asf
+package com.amplifyframework.cognito.contextdata
 
 import android.content.Context
 
 /**
  * Collect all the user context data.
  */
-internal class ContextDataAggregator(deviceId: String) {
+internal class ContextDataAggregator(deviceId: String?) {
     private var dataCollectors = listOf(
         ApplicationDataCollector(),
         BuildDataCollector(),
