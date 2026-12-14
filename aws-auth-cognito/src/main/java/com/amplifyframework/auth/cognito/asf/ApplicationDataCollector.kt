@@ -13,7 +13,7 @@
  * permissions and limitations under the License.
  */
 
-package com.amplifyframework.cognito.contextdata
+package com.amplifyframework.auth.cognito.asf
 
 import android.annotation.SuppressLint
 import android.content.Context
