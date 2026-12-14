@@ -46,7 +46,7 @@ internal class AppSyncModelReferenceDeserializer<M : Model>(
     override fun deserialize(json: JsonElement, typeOfT: Type, context: JsonDeserializationContext): ModelReference<M> {
         val parameterized = typeOfT as? ParameterizedType
             ?: throw AppSyncDeserializationException(
-                message = "A related model was requested as ${typeOfT.typeName}, which carries no model type.",
+                message = "A related model was requested as $typeOfT, which carries no model type.",
                 recoverySuggestion = "Request the relationship as ModelReference<T> so the model type is known."
             )
 
@@ -141,7 +141,7 @@ private fun <M : Model> deserializeItems(
 ): List<M> {
     val parameterized = typeOfT as? ParameterizedType
         ?: throw AppSyncDeserializationException(
-            message = "A related list was requested as ${typeOfT.typeName}, which carries no element type.",
+            message = "A related list was requested as $typeOfT, which carries no element type.",
             recoverySuggestion = "Request the list as ModelList<T> or ModelPage<T> so the item type is known."
         )
     val elementType = parameterized.actualTypeArguments.first()
@@ -153,9 +153,8 @@ private fun <M : Model> deserializeItems(
             recoverySuggestion = "Verify the selection set requests the list's items."
         )
 
-    // Checked rather than cast: asJsonObject raises IllegalStateException, which is not a
-    // JsonParseException and so escapes the deserializer's own error mapping to arrive as an unknown
-    // failure. AppSync sends a null item for an element the identity may not read, so this is reachable.
+    // Checked rather than cast so the error names the offending index. AppSync sends a null item for an
+    // element the identity may not read, so this is reachable.
     return items.asJsonArray.mapIndexed { index, item ->
         if (item !is JsonObject) {
             throw AppSyncDeserializationException(
