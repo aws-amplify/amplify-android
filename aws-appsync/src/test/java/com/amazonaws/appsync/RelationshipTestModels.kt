@@ -27,8 +27,8 @@ import java.io.Serializable
 
 /**
  * Models for the relationships the code-generated test models do not cover: a parent identified by a
- * composite key, a parent with two relationships to the same child type, and a pair whose relationship
- * only one side declares.
+ * composite key, a parent with two relationships to the same child type, and pairs whose relationship
+ * only the parent declares.
  *
  * Shaped the way generated models are — annotated fields left null, a `resolveIdentifier` that returns a
  * [ModelIdentifier] for a composite key — because the field-filling pass reads exactly that shape.
@@ -122,6 +122,72 @@ internal class Tag : Model {
 internal class Entry : Model {
     @field:ModelField(targetType = "ID", isRequired = true)
     val id: String? = null
+
+    override fun resolveIdentifier(): Serializable = id!!
+}
+
+/**
+ * A parent whose relationship only it declares, shaped the way codegen emits a uni-directional
+ * `@hasMany`: `associatedWith` names a plain foreign key field on [Volume].
+ */
+@ModelConfig(pluralName = "Shelves", hasLazySupport = true)
+internal class Shelf : Model {
+    @field:ModelField(targetType = "ID", isRequired = true)
+    val id: String? = null
+
+    @field:ModelField(targetType = "Volume")
+    @field:HasMany(associatedWith = "shelfVolumesId", type = Volume::class)
+    val volumes: ModelList<Volume>? = null
+
+    override fun resolveIdentifier(): Serializable = id!!
+}
+
+/** The child of [Shelf], holding its key in a plain field rather than through an association. */
+@ModelConfig(pluralName = "Volumes", hasLazySupport = true)
+internal class Volume : Model {
+    @field:ModelField(targetType = "ID", isRequired = true)
+    val id: String? = null
+
+    @field:ModelField(targetType = "ID")
+    val shelfVolumesId: String? = null
+
+    override fun resolveIdentifier(): Serializable = id!!
+}
+
+/**
+ * A composite key parent whose relationship only it declares, shaped the way codegen emits it:
+ * `associatedWith` names a synthesized `…Id` field, while [Crate] holds each identifying value in a field
+ * of its own.
+ */
+@ModelConfig(pluralName = "Warehouses", hasLazySupport = true)
+internal class Warehouse : Model {
+    @field:ModelField(targetType = "ID", isRequired = true)
+    val region: String? = null
+
+    @field:ModelField(targetType = "String", isRequired = true)
+    val code: String? = null
+
+    @field:ModelField(targetType = "Crate")
+    @field:HasMany(associatedWith = "warehouseCratesId", type = Crate::class)
+    val crates: ModelList<Crate>? = null
+
+    override fun resolveIdentifier(): Serializable = WarehouseIdentifier(region!!, code!!)
+
+    internal class WarehouseIdentifier(region: String, code: String) :
+        ModelIdentifier<Warehouse>(region, code)
+}
+
+/** The child of [Warehouse]. */
+@ModelConfig(pluralName = "Crates", hasLazySupport = true)
+internal class Crate : Model {
+    @field:ModelField(targetType = "ID", isRequired = true)
+    val id: String? = null
+
+    @field:ModelField(targetType = "ID")
+    val warehouseCratesRegion: String? = null
+
+    @field:ModelField(targetType = "String")
+    val warehouseCratesCode: String? = null
 
     override fun resolveIdentifier(): Serializable = id!!
 }

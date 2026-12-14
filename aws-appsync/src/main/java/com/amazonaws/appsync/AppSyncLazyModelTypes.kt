@@ -189,6 +189,31 @@ internal class AppSyncLazyModelList<out M : Model>(
 }
 
 /**
+ * A related list whose relationship the models do not describe well enough to query.
+ *
+ * Every `fetchPage` overload reports [failure] the way [AppSyncLazyModelList] reports a failed request:
+ * as [AmplifyException] whose `cause` is the [AppSyncException].
+ */
+internal class AppSyncUnresolvableModelList<out M : Model>(
+    private val modelClass: Class<M>,
+    private val failure: AppSyncException
+) : LazyModelList<M> {
+
+    override suspend fun fetchPage(paginationToken: PaginationToken?): ModelPage<M> = throw pageFailure()
+
+    override fun fetchPage(onSuccess: Consumer<ModelPage<@UnsafeVariance M>>, onError: Consumer<AmplifyException>) =
+        onError.accept(pageFailure())
+
+    override fun fetchPage(
+        paginationToken: PaginationToken?,
+        onSuccess: Consumer<ModelPage<@UnsafeVariance M>>,
+        onError: Consumer<AmplifyException>
+    ) = onError.accept(pageFailure())
+
+    private fun pageFailure() = lazyLoadFailure("Could not load a page of related ${modelClass.simpleName}.", failure)
+}
+
+/**
  * Wraps a failure so it can be thrown from a lazy load.
  *
  * The two hierarchies involved are unrelated classes that happen to share a name, and the lazy

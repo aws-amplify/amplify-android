@@ -14,6 +14,7 @@
  */
 package com.amazonaws.appsync
 
+import com.amplifyframework.core.model.LazyModelList
 import com.amplifyframework.core.model.LoadedModelReferenceImpl
 import com.amplifyframework.core.model.Model
 import com.amplifyframework.core.model.ModelAssociation
@@ -92,37 +93,42 @@ internal class AppSyncRelationshipTypeAdapterFactory(
      * identifying values: one for a single primary key, and the partition key followed by the sort keys
      * for a composite one.
      *
-     * Null when the list cannot be identified, which leaves the field null.
+     * A relationship the models do not describe well enough to query still yields a list, one that fails
+     * when a page is asked for. The parent is complete without the list and most reads never touch it, so
+     * failing the read would lose a parent the caller could otherwise use.
+     *
+     * Null when the response left out the parent's own key, which leaves the field null.
      */
     private fun lazyListFor(
         parent: Model,
         field: ModelField,
         parentAssociation: ModelAssociation?
-    ): AppSyncLazyModelList<Model>? {
+    ): LazyModelList<Model>? {
         val childSchema = schemaRegistry.schemaFor(field.targetType)
-        val targetNames = childSchema.foreignKeysBackTo(parent.modelName, parentAssociation)
-
-        if (targetNames.isEmpty()) {
-            throw AppSyncInvalidConfigException(
-                message = "${field.targetType} declares no relationship back to ${parent.modelName}, so the " +
-                    "related ${field.name} cannot be identified.",
-                recoverySuggestion = "Regenerate the models so that ${field.targetType} and " +
-                    "${parent.modelName} describe the same relationship."
-            )
-        }
 
         // Nothing to filter the child query by, and an unfiltered query would answer with every child
         // rather than this parent's. The field is left null instead, so the absence stays visible.
         val identifiers = parent.identifyingValuesOrNull() ?: return null
 
-        if (targetNames.size > identifiers.size) {
-            throw AppSyncInvalidConfigException(
+        val targetNames = childSchema.foreignKeysBackTo(parent.modelName, parentAssociation, identifiers.size)
+
+        val misconfiguration = when {
+            targetNames.isEmpty() -> AppSyncInvalidConfigException(
+                message = "${field.targetType} declares no relationship back to ${parent.modelName}, so the " +
+                    "related ${field.name} cannot be identified.",
+                recoverySuggestion = "Regenerate the models so that ${field.targetType} and " +
+                    "${parent.modelName} describe the same relationship."
+            )
+            targetNames.size > identifiers.size -> AppSyncInvalidConfigException(
                 message = "${field.targetType} points back at ${parent.modelName} through ${targetNames.size} " +
                     "fields, but ${parent.modelName} is identified by ${identifiers.size}.",
                 recoverySuggestion = "Regenerate the models so that ${field.targetType} and " +
                     "${parent.modelName} describe the same primary key."
             )
+            else -> null
         }
+
+        if (misconfiguration != null) return AppSyncUnresolvableModelList(childSchema.modelClass, misconfiguration)
 
         return AppSyncLazyModelList(childSchema.modelClass, targetNames.zip(identifiers).toMap(), loader)
     }
@@ -149,15 +155,29 @@ internal class AppSyncRelationshipTypeAdapterFactory(
  * Found by the child field [parentAssociation] names, rather than by looking for a child association whose
  * type is the parent's: a child that points back at the same parent from two fields answers a search by
  * type twice, and one answer is as good as the other, so a parent with two lists of that child would key
- * one of them by the other's foreign key. Searching by type is what is left when the child names no field
- * back, which is the shape of a relationship only the parent declares.
+ * one of them by the other's foreign key.
+ *
+ * In a relationship only the parent declares, the name is that of a plain foreign key field on the child
+ * rather than of an association. One field can only hold a single-value key, so for a parent identified by
+ * [identifierCount] values of more than one it identifies nothing: codegen names a synthesized field there
+ * rather than the fields that hold each value. Searching by type is what is left after both.
  */
-private fun ModelSchema.foreignKeysBackTo(parentModelName: String, parentAssociation: ModelAssociation?): List<String> {
-    val named = parentAssociation?.associatedName
+private fun ModelSchema.foreignKeysBackTo(
+    parentModelName: String,
+    parentAssociation: ModelAssociation?,
+    identifierCount: Int
+): List<String> {
+    val associatedName = parentAssociation?.associatedName
+
+    val named = associatedName
         ?.let { associations[it] }
         ?.targetNames
         ?.toList()
     if (!named.isNullOrEmpty()) return named
+
+    if (associatedName != null && identifierCount == 1 && fields.containsKey(associatedName)) {
+        return listOf(associatedName)
+    }
 
     return associations.values
         .firstOrNull { it.associatedType == parentModelName }

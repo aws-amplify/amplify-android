@@ -14,6 +14,8 @@
  */
 package com.amazonaws.appsync
 
+import com.amplifyframework.AmplifyException
+import com.amplifyframework.core.model.LazyModelList
 import com.amplifyframework.core.model.LoadedModelReference
 import com.amplifyframework.core.model.Model
 import com.amplifyframework.core.model.ModelProvider
@@ -26,6 +28,7 @@ import com.google.gson.reflect.TypeToken
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.maps.shouldContainExactly
 import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
@@ -142,15 +145,52 @@ class AppSyncRelationshipTypeAdapterFactoryTest {
     }
 
     @Test
-    fun `a relationship only the parent declares is reported as a configuration error`() {
-        val gson = gsonFor(FixtureModelProvider(setOf(Tag::class.java, Entry::class.java)))
+    fun `a relationship only the parent declares is keyed by the child field it names`() = runTest {
+        val gson = gsonFor(FixtureModelProvider(setOf(Shelf::class.java, Volume::class.java)))
 
-        val error = shouldThrow<AppSyncInvalidConfigException> {
-            gson.fromJson("""{"id":"t1"}""", Tag::class.java)
+        val shelf: Shelf = gson.fromJson("""{"id":"s1"}""", Shelf::class.java)
+        shelf.volumes.shouldBeInstanceOf<AppSyncLazyModelList<Volume>>().fetchPage()
+
+        gson.toJson(loader.requests.single().variables["filter"]) shouldContain """"shelfVolumesId":{"eq":"s1"}"""
+    }
+
+    @Test
+    fun `a relationship that cannot be identified is reported when the list is fetched, not when it is read`() =
+        runTest {
+            val gson = gsonFor(FixtureModelProvider(setOf(Tag::class.java, Entry::class.java)))
+
+            val tag: Tag = gson.fromJson("""{"id":"t1"}""", Tag::class.java)
+
+            val error =
+                shouldThrow<AmplifyException> { tag.entries.shouldBeInstanceOf<LazyModelList<Entry>>().fetchPage() }
+            val cause = error.cause.shouldBeInstanceOf<AppSyncInvalidConfigException>()
+            cause.message shouldContain "Entry"
+            cause.message shouldContain "Tag"
+            loader.calls shouldBe 0
         }
 
-        error.message shouldContain "Entry"
-        error.message shouldContain "Tag"
+    @Test
+    fun `a composite key relationship only the parent declares is reported when the list is fetched`() = runTest {
+        val gson = gsonFor(FixtureModelProvider(setOf(Warehouse::class.java, Crate::class.java)))
+
+        val warehouse: Warehouse = gson.fromJson("""{"region":"r1","code":"c1"}""", Warehouse::class.java)
+
+        val error = shouldThrow<AmplifyException> {
+            warehouse.crates.shouldBeInstanceOf<LazyModelList<Crate>>().fetchPage()
+        }
+        error.cause.shouldBeInstanceOf<AppSyncInvalidConfigException>()
+        loader.calls shouldBe 0
+    }
+
+    @Test
+    fun `a relationship that cannot be identified reports its failure through the callback`() {
+        val gson = gsonFor(FixtureModelProvider(setOf(Tag::class.java, Entry::class.java)))
+        val tag: Tag = gson.fromJson("""{"id":"t1"}""", Tag::class.java)
+        var reported: AmplifyException? = null
+
+        tag.entries.shouldBeInstanceOf<LazyModelList<Entry>>().fetchPage({}, { reported = it })
+
+        reported.shouldNotBeNull().cause.shouldBeInstanceOf<AppSyncInvalidConfigException>()
     }
 
     // ── Types with no relationships to fill ─────────────────────────────
