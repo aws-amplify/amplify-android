@@ -13,17 +13,17 @@
  * permissions and limitations under the License.
  */
 
-package com.amplifyframework.auth.cognito.asf
+package com.amplifyframework.cognito.contextdata
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.amplifyframework.auth.cognito.asf.DeviceDataCollector.Companion.DEVICE_AGENT
-import com.amplifyframework.auth.cognito.asf.DeviceDataCollector.Companion.DEVICE_HEIGHT
-import com.amplifyframework.auth.cognito.asf.DeviceDataCollector.Companion.DEVICE_LANGUAGE
-import com.amplifyframework.auth.cognito.asf.DeviceDataCollector.Companion.DEVICE_WIDTH
-import com.amplifyframework.auth.cognito.asf.DeviceDataCollector.Companion.PLATFORM_KEY
-import com.amplifyframework.auth.cognito.asf.DeviceDataCollector.Companion.THIRD_PARTY_DEVICE_AGENT
-import com.amplifyframework.auth.cognito.asf.DeviceDataCollector.Companion.TIMEZONE
+import com.amplifyframework.cognito.contextdata.DeviceDataCollector.Companion.DEVICE_AGENT
+import com.amplifyframework.cognito.contextdata.DeviceDataCollector.Companion.DEVICE_HEIGHT
+import com.amplifyframework.cognito.contextdata.DeviceDataCollector.Companion.DEVICE_LANGUAGE
+import com.amplifyframework.cognito.contextdata.DeviceDataCollector.Companion.DEVICE_WIDTH
+import com.amplifyframework.cognito.contextdata.DeviceDataCollector.Companion.PLATFORM_KEY
+import com.amplifyframework.cognito.contextdata.DeviceDataCollector.Companion.THIRD_PARTY_DEVICE_AGENT
+import com.amplifyframework.cognito.contextdata.DeviceDataCollector.Companion.TIMEZONE
 import io.kotest.matchers.maps.shouldContainExactly
 import io.mockk.every
 import io.mockk.mockkStatic
