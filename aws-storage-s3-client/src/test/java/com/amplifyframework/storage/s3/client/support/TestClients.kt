@@ -83,6 +83,10 @@ internal val HttpRequest.authorization: String
  */
 internal fun Throwable.asThrown(): Throwable = cause?.takeIf { it.javaClass == javaClass } ?: this
 
+/** Null as a [T] whose type says it can't be null, as Java code can return it. */
+@Suppress("UNCHECKED_CAST")
+internal fun <T> javaNull(): T = null as T
+
 /** A logger that keeps each message it is asked to log, with its level and the throwable passed with it. */
 internal class RecordingLogger : Logger {
     private val lock = ReentrantLock()

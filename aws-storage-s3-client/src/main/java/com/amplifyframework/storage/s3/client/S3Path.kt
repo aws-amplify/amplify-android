@@ -29,16 +29,18 @@ class S3Path private constructor(internal val source: Source) {
 
     companion object {
         /**
-         * A literal object key, used verbatim, never trimmed; an empty key, one starting with "/", one longer than
-         * 1,024 UTF-8 bytes, or one with a `.` or `..` path segment fails its operation with
-         * [AmplifyS3ValidationException].
+         * A literal object key, used verbatim, never trimmed; an empty key, one starting with "/", one with an
+         * unpaired UTF-16 surrogate, one longer than 1,024 UTF-8 bytes, or one with a `.` or `..` path segment fails
+         * its operation with [AmplifyS3ValidationException].
          */
         @JvmStatic
         fun fromString(path: String): S3Path = S3Path(Source.Literal(path))
 
         /**
          * A key [resolver] builds from the ID [IdentityIdProvider] returns, asked once per operation and shared by its
-         * paths; then checked as [fromString]'s; without a provider the operation fails with a configuration error.
+         * paths, then checked as [fromString]'s; without a provider the operation fails with a configuration error.
+         * If [resolver] throws an exception or returns null, the operation fails with [AmplifyS3ValidationException];
+         * for a throw, its cause keeps only the class and stack trace of what was thrown.
          */
         @JvmStatic
         fun fromIdentityId(resolver: (identityId: String) -> String): S3Path = S3Path(Source.IdentityBased(resolver))

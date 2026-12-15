@@ -20,8 +20,9 @@ import com.amplifyframework.foundation.exceptions.AmplifyException
 /**
  * An error from [AmplifyS3Client]. May gain subtypes in a minor release: give a `when` over it an `else` branch.
  * Its message, recovery suggestion and [toString] never hold S3's message, an object key, a path, an identity ID or a
- * URL. Its [cause] is a redacted record of the SDK or I/O error underneath, or the error that the app's own
- * credentials or identity ID provider threw. A cancelled coroutine gets `CancellationException`, never one of these.
+ * URL. Its [cause] is a redacted record of the SDK or I/O error underneath or of what an [S3Path.fromIdentityId]
+ * function threw, or the error that the app's own credentials or identity ID provider threw. A cancelled coroutine
+ * gets `CancellationException`, never one of these.
  */
 @ExperimentalAmplifyApi
 sealed class AmplifyS3Exception(
