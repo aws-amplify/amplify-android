@@ -20,6 +20,7 @@ import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
+import com.amplifyframework.storage.s3.client.internal.errors.S3Action
 import com.amplifyframework.storage.s3.client.internal.failedOperation
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -50,6 +51,9 @@ internal class ClientCore(
         currentCoroutineContext().ensureActive()
         Result.Failure(unexpected(e))
     }
+
+    /** Runs one of a request API's SDK calls in [perform], which maps its failure; logs go to the client's logger. */
+    suspend fun <T> perform(action: S3Action, call: suspend () -> T): T = perform(action, dependencies.logger, call)
 
     /**
      * Starts a transfer API: the closed check first, then [start]. When either throws, a `CancellationException`

@@ -83,18 +83,22 @@ internal val HttpRequest.authorization: String
  */
 internal fun Throwable.asThrown(): Throwable = cause?.takeIf { it.javaClass == javaClass } ?: this
 
-/** A logger that keeps each message it is asked to log, with its level. */
+/** A logger that keeps each message it is asked to log, with its level and the throwable passed with it. */
 internal class RecordingLogger : Logger {
     private val lock = ReentrantLock()
-    private val logged = mutableListOf<Pair<LogLevel, String>>()
+    private val logged = mutableListOf<Triple<LogLevel, String, Throwable?>>()
 
     /** What was logged, oldest first. */
     val messages: List<Pair<LogLevel, String>>
-        get() = lock.withLock { logged.toList() }
+        get() = lock.withLock { logged.map { (level, message) -> level to message } }
+
+    /** The throwable passed with each message, oldest first; null where none was. */
+    val causes: List<Throwable?>
+        get() = lock.withLock { logged.map { it.third } }
 
     override fun log(level: LogLevel, cause: Throwable?, message: () -> String) = log(level, message(), cause)
 
     override fun log(level: LogLevel, message: String, cause: Throwable?) {
-        lock.withLock { logged += level to message }
+        lock.withLock { logged += Triple(level, message, cause) }
     }
 }
