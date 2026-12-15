@@ -21,8 +21,8 @@ import com.amplifyframework.storage.s3.client.internal.readAmplifyOutputs
 import com.amplifyframework.storage.s3.client.internal.readAmplifyOutputsResource
 
 /**
- * The default bucket and region a client targets, and the extra buckets [S3Bucket.fromOutputs] names. Holds values
- * only: the [AmplifyS3Client] constructor validates them.
+ * The default bucket and region a client targets, and the buckets [S3Bucket.fromOutputs] names. Holds values only:
+ * the [AmplifyS3Client] constructor validates them.
  */
 @ExperimentalAmplifyApi
 data class AmplifyS3ClientConfiguration @JvmOverloads constructor(
@@ -30,7 +30,10 @@ data class AmplifyS3ClientConfiguration @JvmOverloads constructor(
     val region: String,
     /** The default bucket's name (`storage.bucket_name`). */
     val bucket: String,
-    /** Extra buckets keyed by their amplify_outputs friendly name (`storage.buckets`); default empty. */
+    /**
+     * The buckets [S3Bucket.fromOutputs] can name, keyed by their amplify_outputs friendly name (`storage.buckets`);
+     * default empty. A file from ampx with `version` 1.1 or later lists the default bucket here too.
+     */
     val buckets: Map<String, S3BucketInfo> = emptyMap()
 ) {
     /** A builder holding this configuration's values, to change some of them. */
@@ -52,15 +55,17 @@ data class AmplifyS3ClientConfiguration @JvmOverloads constructor(
     }
 
     companion object {
-        /** A builder for [region] and [bucket], with no extra buckets. */
+        /** A builder for [region] and [bucket], with no named buckets. */
         @JvmStatic
         fun builder(region: String, bucket: String): Builder = Builder(region, bucket, emptyMap())
 
         /**
-         * Reads the `storage` section of a Gen2 amplify_outputs raw resource, such as `R.raw.amplify_outputs`.
+         * Reads the `storage` section of a Gen2 amplify_outputs raw resource, such as `R.raw.amplify_outputs`, on the
+         * calling thread; other keys are ignored.
          *
          * @throws AmplifyS3ConfigurationException if the resource is missing or unreadable, isn't a JSON object, is
-         *   Gen1, or its storage section is missing, malformed, or names two different buckets with one name.
+         *   Gen1, or its storage section is missing, malformed, or names two different buckets with one name; the
+         *   message names a failing key by its path, such as `storage.buckets[1].name`.
          */
         @JvmStatic
         @Throws(AmplifyS3ConfigurationException::class)
@@ -70,7 +75,7 @@ data class AmplifyS3ClientConfiguration @JvmOverloads constructor(
         /**
          * Reads the `storage` section of a Gen2 amplify_outputs file's JSON text, with the rules above.
          *
-         * @throws AmplifyS3ConfigurationException as the resource overload does.
+         * @throws AmplifyS3ConfigurationException as the resource overload does for the file's content.
          */
         @JvmStatic
         @Throws(AmplifyS3ConfigurationException::class)

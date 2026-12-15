@@ -1,0 +1,57 @@
+{
+  "$schema": "https://raw.githubusercontent.com/aws-amplify/amplify-backend/main/packages/client-config/src/client-config-schema/schema_v1.4.json",
+  "version": "1.4",
+  "auth": {
+    "aws_region": "us-east-1",
+    "user_pool_id": "us-east-1_EXAMPLE",
+    "user_pool_client_id": "exampleappclientid000000000",
+    "identity_pool_id": "us-east-1:00000000-0000-0000-0000-000000000000",
+    "mfa_methods": [],
+    "standard_required_attributes": ["email"],
+    "username_attributes": ["email"],
+    "user_verification_types": ["email"],
+    "groups": [],
+    "mfa_configuration": "NONE",
+    "password_policy": {
+      "min_length": 8,
+      "require_lowercase": true,
+      "require_numbers": true,
+      "require_symbols": true,
+      "require_uppercase": true
+    },
+    "unauthenticated_identities_enabled": true
+  },
+  "storage": {
+    "aws_region": "us-east-1",
+    "bucket_name": "my-app-bucket",
+    "buckets": [
+      {
+        "name": "default",
+        "bucket_name": "my-app-bucket",
+        "aws_region": "us-east-1",
+        "paths": {
+          "public/*": {
+            "guest": ["get", "list"],
+            "authenticated": ["get", "list", "write", "delete"]
+          },
+          "private/{entity_id}/*": {
+            "entityidentity": ["get", "list", "write", "delete"]
+          }
+        }
+      },
+      {
+        "name": "photos",
+        "bucket_name": "my-photos",
+        "aws_region": "eu-west-1",
+        "paths": {
+          "photos/*": {
+            "authenticated": ["get", "list"]
+          }
+        }
+      }
+    ]
+  },
+  "custom": {
+    "key": "value"
+  }
+}

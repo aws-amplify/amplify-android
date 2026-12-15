@@ -51,19 +51,6 @@ class ShellTest {
     }
 
     @Test
-    fun `both amplify_outputs loaders fail as not implemented`() {
-        val fromJson = shouldThrow<AmplifyS3UnknownException> {
-            AmplifyS3ClientConfiguration.fromAmplifyOutputs("{}")
-        }
-        val fromResource = shouldThrow<AmplifyS3UnknownException> {
-            AmplifyS3ClientConfiguration.fromAmplifyOutputs(mockk<Context>(), 1)
-        }
-
-        fromJson.message shouldBe "AmplifyS3ClientConfiguration.fromAmplifyOutputs is not implemented yet."
-        fromResource.message shouldBe fromJson.message
-    }
-
-    @Test
     fun `value types build without validating`() {
         // Given: values the client constructor or the operation refuses later, never when a value is built
         val info = S3BucketInfo(" ", "US EAST")

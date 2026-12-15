@@ -1,0 +1,11 @@
+{
+  "storage": {
+    "aws_region": "us-east-1",
+    "plugins": {
+      "awsS3StoragePlugin": {
+        "bucket": "my-app-bucket",
+        "region": "us-east-1"
+      }
+    }
+  }
+}
