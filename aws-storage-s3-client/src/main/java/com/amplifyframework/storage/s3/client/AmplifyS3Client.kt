@@ -1,0 +1,194 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client
+
+import android.content.Context
+import androidx.annotation.CheckResult
+import aws.sdk.kotlin.services.s3.S3Client
+import com.amplifyframework.annotations.ExperimentalAmplifyApi
+import com.amplifyframework.foundation.credentials.AwsCredentials
+import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
+import com.amplifyframework.foundation.result.Result
+import com.amplifyframework.storage.s3.client.internal.api.closeShell
+import com.amplifyframework.storage.s3.client.internal.api.copyShell
+import com.amplifyframework.storage.s3.client.internal.api.downloadDataShell
+import com.amplifyframework.storage.s3.client.internal.api.downloadFileShell
+import com.amplifyframework.storage.s3.client.internal.api.getPropertiesShell
+import com.amplifyframework.storage.s3.client.internal.api.getUrlShell
+import com.amplifyframework.storage.s3.client.internal.api.listAllShell
+import com.amplifyframework.storage.s3.client.internal.api.listShell
+import com.amplifyframework.storage.s3.client.internal.api.listTransfersShell
+import com.amplifyframework.storage.s3.client.internal.api.removeManyShell
+import com.amplifyframework.storage.s3.client.internal.api.removeShell
+import com.amplifyframework.storage.s3.client.internal.api.uploadDataShell
+import com.amplifyframework.storage.s3.client.internal.api.uploadFileShell
+import com.amplifyframework.storage.s3.client.internal.buildBaseS3Client
+import java.io.File
+
+/**
+ * A client for a default bucket and region, and the other buckets its operations name, whose uploads and file
+ * downloads survive process death; thread-safe.
+ *
+ * Construction does no I/O on the calling thread; it then starts WorkManager and the store of each configured bucket
+ * that has saved transfers in the background, so they resume. Create the clients an app transfers with in
+ * `Application.onCreate` and keep them referenced, so work WorkManager resumes after a process death finds their
+ * credentials: a client the GC collects counts as closed.
+ *
+ * @param context Any context; the client keeps only its application context.
+ * @param credentialsProvider Signs every request unless `configureClient` replaces it; must be safe to call
+ *   concurrently and must not block, since it can run on the main thread. Any failure of it, even its own
+ *   `CancellationException` while the operation isn't cancelled, is [AmplifyS3CredentialsException].
+ * @param clientConfiguration The default bucket and region, and the buckets [S3Bucket.fromOutputs] names.
+ * @param options Client tuning; every field has a default.
+ * @throws AmplifyS3ValidationException for an invalid configuration value or option (checked in the documented order),
+ *   or a `configureClient` that changes the region or turns on acceleration.
+ * @throws AmplifyS3ConfigurationException if the S3 SDK client cannot be built.
+ */
+@ExperimentalAmplifyApi
+class AmplifyS3Client
+@Throws(AmplifyS3Exception::class)
+@JvmOverloads
+constructor(
+    context: Context,
+    credentialsProvider: AwsCredentialsProvider<AwsCredentials>,
+    clientConfiguration: AmplifyS3ClientConfiguration,
+    options: AmplifyS3ClientOptions = AmplifyS3ClientOptions.defaults()
+) {
+    /**
+     * The SDK client for `clientConfiguration.region`, with `configureClient` applied. [close] doesn't close it; the
+     * client's own requests use copies of it (`withConfig`), so close it at most once, and only when done with it.
+     */
+    val s3Client: S3Client = buildBaseS3Client(context, credentialsProvider, clientConfiguration, options)
+
+    /**
+     * Uploads [local], an absolute path, to [path]; returns at once and never fails at the call: every error comes
+     * through `result()`. Persisted and resumed after a process death; multipart above `multipartUploadThreshold`;
+     * [local] must not change.
+     */
+    @JvmOverloads
+    fun uploadFile(
+        path: S3Path,
+        local: File,
+        options: S3UploadFileOptions = S3UploadFileOptions.defaults()
+    ): S3Operation<S3UploadResult> = uploadFileShell(path, local, options)
+
+    /**
+     * Uploads [data] to [path]: staged into a file the client owns, then uploaded and persisted as [uploadFile] uploads
+     * a file; returns at once and never fails at the call. [data] is read after the call returns, while it is staged
+     * or, when the client can't use its transfer store, for the whole upload: don't change it until the transfer
+     * finishes. The staged copy is deleted once the result is saved.
+     */
+    @JvmOverloads
+    fun uploadData(
+        path: S3Path,
+        data: ByteArray,
+        options: S3UploadDataOptions = S3UploadDataOptions.defaults()
+    ): S3Operation<S3UploadResult> = uploadDataShell(path, data, options)
+
+    /**
+     * Downloads [path] into [local], an absolute path: staged beside it, then [local] replaced in one step once every
+     * byte has arrived; returns at once, never fails at the call, persisted; a resume continues from the bytes
+     * received, pinned to one ETag.
+     */
+    @JvmOverloads
+    fun downloadFile(
+        path: S3Path,
+        local: File,
+        options: S3DownloadFileOptions = S3DownloadFileOptions.defaults()
+    ): S3Operation<S3DownloadResult> = downloadFileShell(path, local, options)
+
+    /**
+     * Downloads [path], or a range of it, into memory; returns at once, never fails at the call; an object too large
+     * for one `ByteArray` fails with [AmplifyS3ValidationException]: use [downloadFile]. Not persisted, never listed,
+     * and cancelled once nothing references its operation or a progress collector, when the GC notices, so
+     * [S3Operation.cancel] one you no longer need.
+     */
+    @CheckResult
+    @JvmOverloads
+    fun downloadData(
+        path: S3Path,
+        options: S3DownloadDataOptions = S3DownloadDataOptions.defaults()
+    ): S3Operation<S3DownloadDataResult> = downloadDataShell(path, options)
+
+    /** Presigns a GET or PUT URL; sends nothing, except one HeadObject for a GET with `validateObjectExistence`. */
+    suspend fun getUrl(
+        path: S3Path,
+        options: S3GetUrlOptions = S3GetUrlOptions.defaults()
+    ): Result<S3GetUrlResult, AmplifyS3Exception> = getUrlShell(path, options)
+
+    /** One ListObjectsV2 page of the objects under [path], a key prefix; to list a whole bucket, use [s3Client]. */
+    suspend fun list(
+        path: S3Path,
+        options: S3ListOptions = S3ListOptions.defaults()
+    ): Result<S3ListResult, AmplifyS3Exception> = listShell(path, options)
+
+    /** Every page under [path] until S3 sends no continuation token, in memory; any page failure fails the call. */
+    suspend fun listAll(
+        path: S3Path,
+        options: S3ListAllOptions = S3ListAllOptions.defaults()
+    ): Result<S3ListAllResult, AmplifyS3Exception> = listAllShell(path, options)
+
+    /** One DeleteObject; a missing object is success; the item carries the delete marker's version ID, if any. */
+    suspend fun remove(
+        path: S3Path,
+        options: S3RemoveOptions = S3RemoveOptions.defaults()
+    ): Result<S3Item, AmplifyS3Exception> = removeShell(path, options)
+
+    /**
+     * DeleteObjects per 1,000 keys, in order. Fails only when no batch's outcome is known: before any request (a
+     * closed client, the bucket, a path, a provider), or when the first batch fails as a whole, which may still have
+     * deleted some of its keys; a later batch's failure is in the result. A cancelled caller gets
+     * `CancellationException`, and earlier batches may be deleted: to keep the outcome, call it in
+     * `withContext(NonCancellable)`.
+     */
+    suspend fun removeMany(
+        paths: List<S3Path>,
+        options: S3RemoveManyOptions = S3RemoveManyOptions.defaults()
+    ): Result<S3RemoveManyResult, AmplifyS3Exception> = removeManyShell(paths, options)
+
+    /**
+     * One CopyObject, sent to the destination's region, metadata copied; copying an object onto itself is a validation
+     * error, and with no multipart copy S3 refuses a source over 5 GiB. The item holds the copy's key, last-modified
+     * date, ETag and version ID, not its size, content type or metadata, which [getProperties] reads.
+     */
+    suspend fun copy(
+        source: S3Path,
+        destination: S3Path,
+        options: S3CopyOptions = S3CopyOptions.defaults()
+    ): Result<S3Item, AmplifyS3Exception> = copyShell(source, destination, options)
+
+    /** One HeadObject: size, last modified, ETag, content type, metadata and version ID. */
+    suspend fun getProperties(
+        path: S3Path,
+        options: S3GetPropertiesOptions = S3GetPropertiesOptions.defaults()
+    ): Result<S3Item, AmplifyS3Exception> = getPropertiesShell(path, options)
+
+    /**
+     * The bucket's unfinished uploadFile, uploadData and downloadFile transfers, this process's and earlier ones',
+     * oldest first, plus each finished one whose result no `result()` call returned, listed once; a referenced
+     * operation comes back as the same instance. Call it at launch for each bucket the app transfers in.
+     */
+    suspend fun listTransfers(
+        options: S3ListTransfersOptions = S3ListTransfersOptions.defaults()
+    ): Result<List<S3Transfer>, AmplifyS3Exception> = listTransfersShell(options)
+
+    /**
+     * Detaches the client: every API then fails with [AmplifyS3ConfigurationException] before any other check, while
+     * the calls and transfers it started run on with its providers; [s3Client] stays open. Idempotent, thread-safe,
+     * returns at once. Close clients you are done with: until the GC collects it, an unclosed client's credentials
+     * can still resume saved transfers.
+     */
+    fun close() = closeShell()
+}

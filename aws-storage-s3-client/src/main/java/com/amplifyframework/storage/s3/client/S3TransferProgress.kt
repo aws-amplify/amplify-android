@@ -1,0 +1,54 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client
+
+import com.amplifyframework.annotations.ExperimentalAmplifyApi
+
+/** Where a transfer is in its life. May gain values in a minor release: give a `when` over it an `else` branch. */
+@ExperimentalAmplifyApi
+enum class S3TransferState {
+    /** No bytes move: queued, waiting for a network, credentials, a retry or a worker, or between parts. */
+    WAITING,
+
+    /** Moving bytes. */
+    IN_PROGRESS,
+
+    /** Paused by [S3Operation.pause]. */
+    PAUSED,
+
+    /** Finished with a result. */
+    COMPLETED,
+
+    /** Finished with an error. */
+    FAILED,
+
+    /** Stopped by [S3Operation.cancel]. */
+    CANCELLED
+}
+
+/** A snapshot of a transfer's progress. */
+@ExperimentalAmplifyApi
+data class S3TransferProgress(
+    /** Bytes moved so far; never decreases on one operation, also across a pause or a retry. */
+    val transferredBytes: Long,
+    /** The transfer's size in bytes; null while unknown. */
+    val totalBytes: Long?,
+    /** The transfer's state. */
+    val state: S3TransferState
+) {
+    /** `transferredBytes / totalBytes`, clamped to 1; null when the total is unknown or 0. */
+    val fractionCompleted: Double?
+        get() = totalBytes?.takeIf { it > 0 }?.let { minOf(1.0, transferredBytes.toDouble() / it) }
+}

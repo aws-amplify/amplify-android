@@ -53,6 +53,7 @@ include(":aws-predictions")
 include(":aws-predictions-tensorflow")
 include(":aws-push-notifications-pinpoint")
 include(":aws-storage-s3")
+include(":aws-storage-s3-client")
 include(":aws-logging-cloudwatch")
 
 // Build tooling
