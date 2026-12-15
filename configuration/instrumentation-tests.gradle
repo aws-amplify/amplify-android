@@ -7,6 +7,7 @@ def module_backends = [
         'aws-geo-location'      : 'GeoIntegTests',
         'maplibre-adapter'      : 'GeoIntegTests',
         'aws-storage-s3'        : 'NONE',
+        'aws-storage-s3-client' : 'NONE',
         'aws-predictions'       : 'NONE',
         'core'                  : 'NONE',
         'aws-auth-cognito'      : 'AuthIntegrationTests',

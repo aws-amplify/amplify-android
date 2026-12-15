@@ -1,1 +1,10 @@
 /build
+
+# Device-test backend configuration, copied in for each run; see infra/README.md.
+/src/androidTest/res/raw/amplify_outputs.json
+/src/androidTest/res/raw/credentials.json
+
+# Infra project
+# See infra/README.md for setup instructions.
+/infra/*
+!/infra/README.md

@@ -51,6 +51,12 @@ dependencies {
     testImplementation(project(":testutils"))
 
     // androidTestImplementation: device tests only, so the published module never depends on :core.
+    androidTestImplementation(libs.bundles.test.android)
+    androidTestImplementation(project(":testutils"))
+    // The device tests sign with Cognito credentials from Amplify Auth, configured from amplify_outputs.
+    androidTestImplementation(project(":core"))
+    androidTestImplementation(project(":aws-core"))
+    androidTestImplementation(project(":aws-auth-cognito"))
 }
 
 // A hung test fails its task after 30 minutes instead of holding a CI runner until the job's own limit.
