@@ -111,36 +111,8 @@ internal class ClientSettings private constructor(
                     "Give each entry in AmplifyS3ClientConfiguration.buckets a name with no control character."
                 )
             }
-            val nameSuggestion = "Set its S3BucketInfo.bucketName to the bucket's name."
-            val regionSuggestion = "Set its S3BucketInfo.region to the bucket's region, such as \"us-east-1\"."
             val entry = "The bucket \"$name\" in buckets"
-            val bucketName = info.bucketName
-            val region = info.region
-            when {
-                bucketName.isBlankName() -> throw invalid("$entry has an empty or blank bucket name.", nameSuggestion)
-                bucketName.hasWhitespace() -> throw invalid(
-                    "$entry has the bucket name \"$bucketName\", which contains whitespace.",
-                    nameSuggestion
-                )
-                bucketName.hasControlCharacter() -> throw invalid(
-                    "$entry has a bucket name that contains a control character.",
-                    nameSuggestion
-                )
-                region.isBlankName() -> throw invalid("$entry has an empty or blank region.", regionSuggestion)
-                region.hasWhitespace() -> throw invalid(
-                    "$entry has the region \"$region\", which contains whitespace.",
-                    regionSuggestion
-                )
-                region.hasControlCharacter() -> throw invalid(
-                    "$entry has a region that contains a control character.",
-                    regionSuggestion
-                )
-                !region.hasOnlyRegionCharacters() -> throw invalid(
-                    "$entry has the region \"$region\", which contains a character other than a lowercase letter, " +
-                        "a digit or a hyphen.",
-                    regionSuggestion
-                )
-            }
+            info.validate(nameSubject = entry, regionSubject = entry)
         }
 
         private fun validateOptions(options: AmplifyS3ClientOptions) {
@@ -175,6 +147,35 @@ internal class ClientSettings private constructor(
         private fun invalid(message: String, recoverySuggestion: String) =
             AmplifyS3ValidationException(message, recoverySuggestion)
     }
+}
+
+/**
+ * Checks this bucket's name, then its region: blank, whitespace, a control character, then for the region a character
+ * outside `[a-z0-9-]`. The constructor checks each `buckets` entry with it, and bucket resolution each `fromBucketInfo`
+ * bucket; [nameSubject] starts the name's texts and [regionSubject] the region's.
+ *
+ * @throws AmplifyS3ValidationException for the first check it fails; a control-character text leaves the value out.
+ */
+internal fun S3BucketInfo.validate(nameSubject: String, regionSubject: String) {
+    val nameSuggestion = "Set its S3BucketInfo.bucketName to the bucket's name."
+    val regionSuggestion = "Set its S3BucketInfo.region to the bucket's region, such as \"us-east-1\"."
+    val (message, recoverySuggestion) = when {
+        bucketName.isBlankName() -> "$nameSubject has an empty or blank bucket name." to nameSuggestion
+        bucketName.hasWhitespace() ->
+            "$nameSubject has the bucket name \"$bucketName\", which contains whitespace." to nameSuggestion
+        bucketName.hasControlCharacter() ->
+            "$nameSubject has a bucket name that contains a control character." to nameSuggestion
+        region.isBlankName() -> "$regionSubject has an empty or blank region." to regionSuggestion
+        region.hasWhitespace() ->
+            "$regionSubject has the region \"$region\", which contains whitespace." to regionSuggestion
+        region.hasControlCharacter() ->
+            "$regionSubject has a region that contains a control character." to regionSuggestion
+        !region.hasOnlyRegionCharacters() ->
+            "$regionSubject has the region \"$region\", which contains a character other than a lowercase " +
+                "letter, a digit or a hyphen." to regionSuggestion
+        else -> return
+    }
+    throw AmplifyS3ValidationException(message, recoverySuggestion)
 }
 
 /**

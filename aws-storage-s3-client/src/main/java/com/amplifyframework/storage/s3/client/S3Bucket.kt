@@ -47,15 +47,15 @@ class S3Bucket private constructor(internal val reference: Reference) {
 
     companion object {
         /**
-         * A bucket named in `clientConfiguration.buckets`, looked up exactly (case-sensitive, untrimmed); an unknown
-         * name fails its operation with [AmplifyS3ValidationException].
+         * A bucket named in `clientConfiguration.buckets`, looked up exactly (case-sensitive, untrimmed, not
+         * Unicode-normalized); an unknown name fails its operation with [AmplifyS3ValidationException].
          */
         @JvmStatic
         fun fromOutputs(name: String): S3Bucket = S3Bucket(Reference.Outputs(name))
 
         /**
-         * A bucket by name and region; a name or region that is blank or holds whitespace, or a region outside
-         * `[a-z0-9-]`, fails its operation with [AmplifyS3ValidationException].
+         * A bucket by name and region; a name or region that is blank or holds whitespace or a control character, or
+         * a region outside `[a-z0-9-]`, fails its operation with [AmplifyS3ValidationException].
          */
         @JvmStatic
         fun fromBucketInfo(bucketInfo: S3BucketInfo): S3Bucket = S3Bucket(Reference.Info(bucketInfo))
