@@ -1,0 +1,972 @@
+public final class com/amplifyframework/storage/s3/client/AmplifyS3AccessDeniedException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;Ljava/lang/Integer;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;Ljava/lang/Integer;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun getS3ErrorCode ()Ljava/lang/String;
+	public fun getStatusCode ()Ljava/lang/Integer;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3CancelledException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3Client {
+	public fun <init> (Landroid/content/Context;Lcom/amplifyframework/foundation/credentials/AwsCredentialsProvider;Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;)V
+	public fun <init> (Landroid/content/Context;Lcom/amplifyframework/foundation/credentials/AwsCredentialsProvider;Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions;)V
+	public synthetic fun <init> (Landroid/content/Context;Lcom/amplifyframework/foundation/credentials/AwsCredentialsProvider;Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun close ()V
+	public final fun copy (Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3CopyOptions;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3CopyOptions;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun downloadData (Lcom/amplifyframework/storage/s3/client/S3Path;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public final fun downloadData (Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public static synthetic fun downloadData$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public final fun downloadFile (Lcom/amplifyframework/storage/s3/client/S3Path;Ljava/io/File;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public final fun downloadFile (Lcom/amplifyframework/storage/s3/client/S3Path;Ljava/io/File;Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public static synthetic fun downloadFile$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;Ljava/io/File;Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public final fun getProperties (Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun getProperties$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun getS3Client ()Laws/sdk/kotlin/services/s3/S3Client;
+	public final fun getUrl (Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun getUrl$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun list (Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3ListOptions;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun list$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3ListOptions;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun listAll (Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3ListAllOptions;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun listAll$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3ListAllOptions;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun listTransfers (Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun listTransfers$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun remove (Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3RemoveOptions;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun remove$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;Lcom/amplifyframework/storage/s3/client/S3RemoveOptions;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun removeMany (Ljava/util/List;Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun removeMany$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Ljava/util/List;Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun uploadData (Lcom/amplifyframework/storage/s3/client/S3Path;[B)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public final fun uploadData (Lcom/amplifyframework/storage/s3/client/S3Path;[BLcom/amplifyframework/storage/s3/client/S3UploadDataOptions;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public static synthetic fun uploadData$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;[BLcom/amplifyframework/storage/s3/client/S3UploadDataOptions;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public final fun uploadFile (Lcom/amplifyframework/storage/s3/client/S3Path;Ljava/io/File;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public final fun uploadFile (Lcom/amplifyframework/storage/s3/client/S3Path;Ljava/io/File;Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+	public static synthetic fun uploadFile$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3Client;Lcom/amplifyframework/storage/s3/client/S3Path;Ljava/io/File;Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3Operation;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration$Companion;
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public static final fun builder (Ljava/lang/String;Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration$Builder;
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/util/Map;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;
+	public fun equals (Ljava/lang/Object;)Z
+	public static final fun fromAmplifyOutputs (Landroid/content/Context;I)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;
+	public static final fun fromAmplifyOutputs (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;
+	public final fun getBucket ()Ljava/lang/String;
+	public final fun getBuckets ()Ljava/util/Map;
+	public final fun getRegion ()Ljava/lang/String;
+	public fun hashCode ()I
+	public final fun toBuilder ()Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration$Builder;
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration$Builder {
+	public final fun bucket (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration$Builder;
+	public final fun buckets (Ljava/util/Map;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;
+	public final fun getBucket ()Ljava/lang/String;
+	public final fun getBuckets ()Ljava/util/Map;
+	public final fun getRegion ()Ljava/lang/String;
+	public final fun region (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration$Builder;
+	public final synthetic fun setBucket (Ljava/lang/String;)V
+	public final synthetic fun setBuckets (Ljava/util/Map;)V
+	public final synthetic fun setRegion (Ljava/lang/String;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration$Companion {
+	public final fun builder (Ljava/lang/String;Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration$Builder;
+	public final fun fromAmplifyOutputs (Landroid/content/Context;I)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;
+	public final fun fromAmplifyOutputs (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientConfiguration;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3ClientOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/IdentityIdProvider;
+	public final fun component2-UwyO8pc ()J
+	public final fun component3 ()Z
+	public final fun component4 ()J
+	public final fun component5 ()J
+	public final fun component6 ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public final fun component7 ()Lcom/amplifyframework/storage/s3/client/S3ClientConfigurationProvider;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConfigureClient ()Lcom/amplifyframework/storage/s3/client/S3ClientConfigurationProvider;
+	public final fun getDefaultUrlExpiration-UwyO8pc ()J
+	public final fun getIdentityIdProvider ()Lcom/amplifyframework/storage/s3/client/IdentityIdProvider;
+	public final fun getMultipartUploadPartSize ()J
+	public final fun getMultipartUploadThreshold ()J
+	public final fun getProgressStallTimeout ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public final fun getUseAccelerateEndpoint ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder {
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions;
+	public final fun configureClient (Lcom/amplifyframework/storage/s3/client/S3ClientConfigurationProvider;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final synthetic fun configureClient (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final fun defaultUrlExpiration-LRDsOJo (J)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final fun defaultUrlExpirationSeconds (J)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final fun getConfigureClient ()Lcom/amplifyframework/storage/s3/client/S3ClientConfigurationProvider;
+	public final fun getDefaultUrlExpiration-UwyO8pc ()J
+	public final fun getIdentityIdProvider ()Lcom/amplifyframework/storage/s3/client/IdentityIdProvider;
+	public final fun getMultipartUploadPartSize ()J
+	public final fun getMultipartUploadThreshold ()J
+	public final fun getProgressStallTimeout ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public final fun getUseAccelerateEndpoint ()Z
+	public final fun identityIdProvider (Lcom/amplifyframework/storage/s3/client/IdentityIdProvider;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final fun multipartUploadPartSize (J)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final fun multipartUploadThreshold (J)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final fun progressStallTimeout (Lcom/amplifyframework/storage/s3/client/S3StallTimeout;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final synthetic fun setDefaultUrlExpiration-LRDsOJo (J)V
+	public final synthetic fun setIdentityIdProvider (Lcom/amplifyframework/storage/s3/client/IdentityIdProvider;)V
+	public final synthetic fun setMultipartUploadPartSize (J)V
+	public final synthetic fun setMultipartUploadThreshold (J)V
+	public final synthetic fun setProgressStallTimeout (Lcom/amplifyframework/storage/s3/client/S3StallTimeout;)V
+	public final synthetic fun setUseAccelerateEndpoint (Z)V
+	public final fun useAccelerateEndpoint (Z)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/AmplifyS3ClientOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3ConfigurationException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3CredentialsException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public abstract class com/amplifyframework/storage/s3/client/AmplifyS3Exception : com/amplifyframework/foundation/exceptions/AmplifyException {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun getS3ErrorCode ()Ljava/lang/String;
+	public fun getStatusCode ()Ljava/lang/Integer;
+	public final fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3LocalFileException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3NotFoundException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;Ljava/lang/Integer;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;Ljava/lang/Integer;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun getS3ErrorCode ()Ljava/lang/String;
+	public fun getStatusCode ()Ljava/lang/Integer;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3ServiceException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;Ljava/lang/Integer;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;Ljava/lang/Integer;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun getS3ErrorCode ()Ljava/lang/String;
+	public fun getStatusCode ()Ljava/lang/Integer;
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3TransferException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3UnknownException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/AmplifyS3ValidationException : com/amplifyframework/storage/s3/client/AmplifyS3Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/BuildConfig {
+	public static final field BUILD_TYPE Ljava/lang/String;
+	public static final field DEBUG Z
+	public static final field LIBRARY_PACKAGE_NAME Ljava/lang/String;
+	public static final field VERSION_NAME Ljava/lang/String;
+	public fun <init> ()V
+}
+
+public abstract interface class com/amplifyframework/storage/s3/client/IdentityIdProvider {
+	public abstract fun getIdentityId (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3AccessMethod : java/lang/Enum {
+	public static final field GET Lcom/amplifyframework/storage/s3/client/S3AccessMethod;
+	public static final field PUT Lcom/amplifyframework/storage/s3/client/S3AccessMethod;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3AccessMethod;
+	public static fun values ()[Lcom/amplifyframework/storage/s3/client/S3AccessMethod;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3Bucket {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3Bucket$Companion;
+	public synthetic fun <init> (Lcom/amplifyframework/storage/s3/client/S3Bucket$Reference;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public static final fun fromBucketInfo (Lcom/amplifyframework/storage/s3/client/S3BucketInfo;)Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public static final fun fromOutputs (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3Bucket$Companion {
+	public final fun fromBucketInfo (Lcom/amplifyframework/storage/s3/client/S3BucketInfo;)Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun fromOutputs (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3Bucket;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3BucketInfo {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3BucketInfo;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3BucketInfo;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3BucketInfo;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucketName ()Ljava/lang/String;
+	public final fun getRegion ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract class com/amplifyframework/storage/s3/client/S3ByteRange {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3ByteRange$Companion;
+	public static final fun closed (JJ)Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+	public static final fun from (J)Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ByteRange$Closed : com/amplifyframework/storage/s3/client/S3ByteRange {
+	public fun <init> (JJ)V
+	public final fun component1 ()J
+	public final fun component2 ()J
+	public final fun copy (JJ)Lcom/amplifyframework/storage/s3/client/S3ByteRange$Closed;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3ByteRange$Closed;JJILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3ByteRange$Closed;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFirst ()J
+	public final fun getLast ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ByteRange$Companion {
+	public final fun closed (JJ)Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+	public final fun from (J)Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ByteRange$From : com/amplifyframework/storage/s3/client/S3ByteRange {
+	public fun <init> (J)V
+	public final fun component1 ()J
+	public final fun copy (J)Lcom/amplifyframework/storage/s3/client/S3ByteRange$From;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3ByteRange$From;JILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3ByteRange$From;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFirst ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class com/amplifyframework/storage/s3/client/S3ClientConfigurationProvider {
+	public abstract fun applyConfiguration (Laws/sdk/kotlin/services/s3/S3Client$Config$Builder;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/S3CopyOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3CopyOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3CopyOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun component2 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3CopyOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDestinationBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getSourceBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3CopyOptions$Builder {
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3CopyOptions;
+	public final fun destinationBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3CopyOptions$Builder;
+	public final fun getDestinationBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getSourceBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final synthetic fun setDestinationBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+	public final synthetic fun setSourceBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+	public final fun sourceBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3CopyOptions$Builder;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3CopyOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3CopyOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3CopyOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3CopyOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3DownloadDataOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun component2 ()Ljava/lang/Boolean;
+	public final fun component3 ()Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getBytesRange ()Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3DownloadDataOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions;
+	public final fun bytesRange (Lcom/amplifyframework/storage/s3/client/S3ByteRange;)Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions$Builder;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getBytesRange ()Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+	public final synthetic fun setBytesRange (Lcom/amplifyframework/storage/s3/client/S3ByteRange;)V
+	public final synthetic fun setUseAccelerateEndpoint (Ljava/lang/Boolean;)V
+	public final fun useAccelerateEndpoint (Ljava/lang/Boolean;)Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions$Builder;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3DownloadDataOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3DownloadDataOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3DownloadDataResult {
+	public fun <init> (Lcom/amplifyframework/storage/s3/client/S3Item;[B)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getData ()[B
+	public final fun getItem ()Lcom/amplifyframework/storage/s3/client/S3Item;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3DownloadFileOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun component2 ()Ljava/lang/Boolean;
+	public final fun component3 ()Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getBytesRange ()Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3DownloadFileOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions;
+	public final fun bytesRange (Lcom/amplifyframework/storage/s3/client/S3ByteRange;)Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions$Builder;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getBytesRange ()Lcom/amplifyframework/storage/s3/client/S3ByteRange;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+	public final synthetic fun setBytesRange (Lcom/amplifyframework/storage/s3/client/S3ByteRange;)V
+	public final synthetic fun setUseAccelerateEndpoint (Ljava/lang/Boolean;)V
+	public final fun useAccelerateEndpoint (Ljava/lang/Boolean;)Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions$Builder;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3DownloadFileOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3DownloadFileOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3DownloadResult {
+	public fun <init> (Lcom/amplifyframework/storage/s3/client/S3Item;Ljava/io/File;)V
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3Item;
+	public final fun component2 ()Ljava/io/File;
+	public final fun copy (Lcom/amplifyframework/storage/s3/client/S3Item;Ljava/io/File;)Lcom/amplifyframework/storage/s3/client/S3DownloadResult;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3DownloadResult;Lcom/amplifyframework/storage/s3/client/S3Item;Ljava/io/File;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3DownloadResult;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getItem ()Lcom/amplifyframework/storage/s3/client/S3Item;
+	public final fun getLocalFile ()Ljava/io/File;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3GetPropertiesOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3GetPropertiesOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/S3GetPropertiesOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3GetPropertiesOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3GetUrlOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions$Builder;
+	public final fun component1-FghU774 ()Lkotlin/time/Duration;
+	public final fun component2 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun component3 ()Lcom/amplifyframework/storage/s3/client/S3AccessMethod;
+	public final fun component4 ()Z
+	public final fun component5 ()Ljava/lang/Boolean;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getExpires-FghU774 ()Lkotlin/time/Duration;
+	public final fun getMethod ()Lcom/amplifyframework/storage/s3/client/S3AccessMethod;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public final fun getValidateObjectExistence ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3GetUrlOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions;
+	public final fun expires-BwNAW2A (Lkotlin/time/Duration;)Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions$Builder;
+	public final fun expiresSeconds (J)Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions$Builder;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getExpires-FghU774 ()Lkotlin/time/Duration;
+	public final fun getMethod ()Lcom/amplifyframework/storage/s3/client/S3AccessMethod;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public final fun getValidateObjectExistence ()Z
+	public final fun method (Lcom/amplifyframework/storage/s3/client/S3AccessMethod;)Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions$Builder;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+	public final synthetic fun setExpires-BwNAW2A (Lkotlin/time/Duration;)V
+	public final synthetic fun setMethod (Lcom/amplifyframework/storage/s3/client/S3AccessMethod;)V
+	public final synthetic fun setUseAccelerateEndpoint (Ljava/lang/Boolean;)V
+	public final synthetic fun setValidateObjectExistence (Z)V
+	public final fun useAccelerateEndpoint (Ljava/lang/Boolean;)Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions$Builder;
+	public final fun validateObjectExistence (Z)Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions$Builder;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3GetUrlOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3GetUrlOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3GetUrlResult {
+	public fun <init> (Ljava/net/URL;Lkotlin/time/Instant;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getExpiresAt ()Lkotlin/time/Instant;
+	public final fun getUrl ()Ljava/net/URL;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3Item {
+	public fun <init> (Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/Long;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/Long;Lkotlin/time/Instant;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/Long;Lkotlin/time/Instant;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/Long;Lkotlin/time/Instant;Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/Long;Lkotlin/time/Instant;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/Long;Lkotlin/time/Instant;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Long;Lkotlin/time/Instant;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/Long;
+	public final fun component3 ()Lkotlin/time/Instant;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Ljava/util/Map;
+	public final fun component7 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/Long;Lkotlin/time/Instant;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3Item;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3Item;Ljava/lang/String;Ljava/lang/Long;Lkotlin/time/Instant;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3Item;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getContentType ()Ljava/lang/String;
+	public final fun getETag ()Ljava/lang/String;
+	public final fun getLastModified ()Lkotlin/time/Instant;
+	public final fun getMetadata ()Ljava/util/Map;
+	public final fun getPath ()Ljava/lang/String;
+	public final fun getSize ()Ljava/lang/Long;
+	public final fun getVersionId ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListAllOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3ListAllOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3ListAllOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public final fun component2 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3ListAllOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getSubpathStrategy ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListAllOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3ListAllOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3ListAllOptions;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getSubpathStrategy ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+	public final synthetic fun setSubpathStrategy (Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;)V
+	public final fun subpathStrategy (Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;)Lcom/amplifyframework/storage/s3/client/S3ListAllOptions$Builder;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListAllOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3ListAllOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3ListAllOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3ListAllOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListAllResult {
+	public fun <init> (Ljava/util/List;Ljava/util/List;)V
+	public final fun component1 ()Ljava/util/List;
+	public final fun component2 ()Ljava/util/List;
+	public final fun copy (Ljava/util/List;Ljava/util/List;)Lcom/amplifyframework/storage/s3/client/S3ListAllResult;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3ListAllResult;Ljava/util/List;Ljava/util/List;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3ListAllResult;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getExcludedSubpaths ()Ljava/util/List;
+	public final fun getItems ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3ListOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3ListOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public final fun component2 ()I
+	public final fun component3 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun component4 ()Ljava/lang/String;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3ListOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getNextToken ()Ljava/lang/String;
+	public final fun getPageSize ()I
+	public final fun getSubpathStrategy ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3ListOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3ListOptions;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getNextToken ()Ljava/lang/String;
+	public final fun getPageSize ()I
+	public final fun getSubpathStrategy ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public final fun nextToken (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3ListOptions$Builder;
+	public final fun pageSize (I)Lcom/amplifyframework/storage/s3/client/S3ListOptions$Builder;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+	public final synthetic fun setNextToken (Ljava/lang/String;)V
+	public final synthetic fun setPageSize (I)V
+	public final synthetic fun setSubpathStrategy (Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;)V
+	public final fun subpathStrategy (Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;)Lcom/amplifyframework/storage/s3/client/S3ListOptions$Builder;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3ListOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3ListOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3ListOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListResult {
+	public fun <init> (Ljava/util/List;Ljava/util/List;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/util/List;
+	public final fun component2 ()Ljava/util/List;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ljava/util/List;Ljava/util/List;Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3ListResult;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3ListResult;Ljava/util/List;Ljava/util/List;Ljava/lang/String;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3ListResult;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getExcludedSubpaths ()Ljava/util/List;
+	public final fun getHasNextPage ()Z
+	public final fun getItems ()Ljava/util/List;
+	public final fun getNextToken ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListTransfersOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListTransfersOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ListTransfersOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3ListTransfersOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3Operation {
+	public final fun cancel ()V
+	public final fun getProgress ()Lkotlinx/coroutines/flow/Flow;
+	public final fun getState ()Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public final fun getTransferId ()Ljava/lang/String;
+	public final fun pause ()V
+	public final fun result (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun resume ()V
+}
+
+public final class com/amplifyframework/storage/s3/client/S3Path {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3Path$Companion;
+	public synthetic fun <init> (Lcom/amplifyframework/storage/s3/client/S3Path$Source;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public static final fun fromIdentityId (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3Path;
+	public static final fun fromString (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3Path;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3Path$Companion {
+	public final fun fromIdentityId (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3Path;
+	public final fun fromString (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3Path;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3RemoveManyOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3RemoveManyOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/S3RemoveManyOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3RemoveManyOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3RemoveManyResult {
+	public fun <init> (Ljava/util/List;Ljava/util/List;)V
+	public fun <init> (Ljava/util/List;Ljava/util/List;Ljava/util/List;)V
+	public synthetic fun <init> (Ljava/util/List;Ljava/util/List;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/util/List;
+	public final fun component2 ()Ljava/util/List;
+	public final fun component3 ()Ljava/util/List;
+	public final fun copy (Ljava/util/List;Ljava/util/List;Ljava/util/List;)Lcom/amplifyframework/storage/s3/client/S3RemoveManyResult;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3RemoveManyResult;Ljava/util/List;Ljava/util/List;Ljava/util/List;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3RemoveManyResult;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFailures ()Ljava/util/List;
+	public final fun getRemovedItems ()Ljava/util/List;
+	public final fun getUnsentPaths ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3RemoveManyResult$Failure {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3RemoveManyResult$Failure;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3RemoveManyResult$Failure;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3RemoveManyResult$Failure;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCode ()Ljava/lang/String;
+	public final fun getMessage ()Ljava/lang/String;
+	public final fun getPath ()Ljava/lang/String;
+	public final fun getVersionId ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3RemoveOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3RemoveOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3RemoveOptions$Builder;
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3RemoveOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3RemoveOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3RemoveOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3RemoveOptions;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+}
+
+public final class com/amplifyframework/storage/s3/client/S3RemoveOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3RemoveOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3RemoveOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3RemoveOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ServerSideEncryption {
+	public static final field AES256 Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+	public static final field AWS_KMS Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption$Companion;
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public static final fun awsKms (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3ServerSideEncryption$Companion {
+	public final fun awsKms (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+}
+
+public abstract class com/amplifyframework/storage/s3/client/S3StallTimeout {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3StallTimeout$Companion;
+	public static final fun disabled ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public static final fun seconds (J)Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3StallTimeout$Companion {
+	public final fun disabled ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public final fun seconds (J)Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3StallTimeout$Disabled : com/amplifyframework/storage/s3/client/S3StallTimeout {
+	public static final field INSTANCE Lcom/amplifyframework/storage/s3/client/S3StallTimeout$Disabled;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3StallTimeout$Interval : com/amplifyframework/storage/s3/client/S3StallTimeout {
+	public synthetic fun <init> (JLkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-UwyO8pc ()J
+	public final fun copy-LRDsOJo (J)Lcom/amplifyframework/storage/s3/client/S3StallTimeout$Interval;
+	public static synthetic fun copy-LRDsOJo$default (Lcom/amplifyframework/storage/s3/client/S3StallTimeout$Interval;JILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3StallTimeout$Interval;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDuration-UwyO8pc ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract class com/amplifyframework/storage/s3/client/S3SubpathStrategy {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy$Companion;
+	public static final fun exclude ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public static final fun exclude (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public static final fun include ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3SubpathStrategy$Companion {
+	public final fun exclude ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public final fun exclude (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public static synthetic fun exclude$default (Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy$Companion;Ljava/lang/String;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+	public final fun include ()Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3SubpathStrategy$Exclude : com/amplifyframework/storage/s3/client/S3SubpathStrategy {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy$Exclude;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy$Exclude;Ljava/lang/String;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy$Exclude;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDelimiter ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3SubpathStrategy$Include : com/amplifyframework/storage/s3/client/S3SubpathStrategy {
+	public static final field INSTANCE Lcom/amplifyframework/storage/s3/client/S3SubpathStrategy$Include;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3Transfer {
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3BucketInfo;
+	public final fun getCreatedAt ()Lkotlin/time/Instant;
+	public final fun getKind ()Lcom/amplifyframework/storage/s3/client/S3Transfer$Kind;
+	public final fun getLocalFile ()Ljava/io/File;
+	public final fun getPath ()Ljava/lang/String;
+	public final fun getTransferId ()Ljava/lang/String;
+}
+
+public abstract class com/amplifyframework/storage/s3/client/S3Transfer$Kind {
+}
+
+public final class com/amplifyframework/storage/s3/client/S3Transfer$Kind$Download : com/amplifyframework/storage/s3/client/S3Transfer$Kind {
+	public fun <init> (Lcom/amplifyframework/storage/s3/client/S3Operation;)V
+	public final fun getOperation ()Lcom/amplifyframework/storage/s3/client/S3Operation;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3Transfer$Kind$Upload : com/amplifyframework/storage/s3/client/S3Transfer$Kind {
+	public fun <init> (Lcom/amplifyframework/storage/s3/client/S3Operation;)V
+	public final fun getOperation ()Lcom/amplifyframework/storage/s3/client/S3Operation;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3TransferProgress {
+	public fun <init> (JLjava/lang/Long;Lcom/amplifyframework/storage/s3/client/S3TransferState;)V
+	public final fun component1 ()J
+	public final fun component2 ()Ljava/lang/Long;
+	public final fun component3 ()Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public final fun copy (JLjava/lang/Long;Lcom/amplifyframework/storage/s3/client/S3TransferState;)Lcom/amplifyframework/storage/s3/client/S3TransferProgress;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3TransferProgress;JLjava/lang/Long;Lcom/amplifyframework/storage/s3/client/S3TransferState;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3TransferProgress;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFractionCompleted ()Ljava/lang/Double;
+	public final fun getState ()Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public final fun getTotalBytes ()Ljava/lang/Long;
+	public final fun getTransferredBytes ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3TransferState : java/lang/Enum {
+	public static final field CANCELLED Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public static final field COMPLETED Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public static final field FAILED Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public static final field IN_PROGRESS Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public static final field PAUSED Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public static final field WAITING Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3TransferState;
+	public static fun values ()[Lcom/amplifyframework/storage/s3/client/S3TransferState;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3UploadDataOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions$Builder;
+	public final fun component1 ()Ljava/util/Map;
+	public final fun component2 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/Boolean;
+	public final fun component5 ()Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+	public final fun component6 ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getContentType ()Ljava/lang/String;
+	public final fun getMetadata ()Ljava/util/Map;
+	public final fun getProgressStallTimeout ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public final fun getServerSideEncryption ()Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3UploadDataOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions;
+	public final fun contentType (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions$Builder;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getContentType ()Ljava/lang/String;
+	public final fun getMetadata ()Ljava/util/Map;
+	public final fun getProgressStallTimeout ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public final fun getServerSideEncryption ()Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public final fun metadata (Ljava/util/Map;)Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions$Builder;
+	public final fun progressStallTimeout (Lcom/amplifyframework/storage/s3/client/S3StallTimeout;)Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions$Builder;
+	public final fun serverSideEncryption (Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;)Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions$Builder;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+	public final synthetic fun setContentType (Ljava/lang/String;)V
+	public final synthetic fun setMetadata (Ljava/util/Map;)V
+	public final synthetic fun setProgressStallTimeout (Lcom/amplifyframework/storage/s3/client/S3StallTimeout;)V
+	public final synthetic fun setServerSideEncryption (Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;)V
+	public final synthetic fun setUseAccelerateEndpoint (Ljava/lang/Boolean;)V
+	public final fun useAccelerateEndpoint (Ljava/lang/Boolean;)Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions$Builder;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3UploadDataOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3UploadDataOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3UploadFileOptions {
+	public static final field Companion Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions$Companion;
+	public static final fun builder ()Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions$Builder;
+	public final fun component1 ()Ljava/util/Map;
+	public final fun component2 ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/Boolean;
+	public final fun component5 ()Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+	public final fun component6 ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public static final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getContentType ()Ljava/lang/String;
+	public final fun getMetadata ()Ljava/util/Map;
+	public final fun getProgressStallTimeout ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public final fun getServerSideEncryption ()Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3UploadFileOptions$Builder {
+	public final fun bucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions$Builder;
+	public final fun build ()Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions;
+	public final fun contentType (Ljava/lang/String;)Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions$Builder;
+	public final fun getBucket ()Lcom/amplifyframework/storage/s3/client/S3Bucket;
+	public final fun getContentType ()Ljava/lang/String;
+	public final fun getMetadata ()Ljava/util/Map;
+	public final fun getProgressStallTimeout ()Lcom/amplifyframework/storage/s3/client/S3StallTimeout;
+	public final fun getServerSideEncryption ()Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;
+	public final fun getUseAccelerateEndpoint ()Ljava/lang/Boolean;
+	public final fun metadata (Ljava/util/Map;)Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions$Builder;
+	public final fun progressStallTimeout (Lcom/amplifyframework/storage/s3/client/S3StallTimeout;)Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions$Builder;
+	public final fun serverSideEncryption (Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;)Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions$Builder;
+	public final synthetic fun setBucket (Lcom/amplifyframework/storage/s3/client/S3Bucket;)V
+	public final synthetic fun setContentType (Ljava/lang/String;)V
+	public final synthetic fun setMetadata (Ljava/util/Map;)V
+	public final synthetic fun setProgressStallTimeout (Lcom/amplifyframework/storage/s3/client/S3StallTimeout;)V
+	public final synthetic fun setServerSideEncryption (Lcom/amplifyframework/storage/s3/client/S3ServerSideEncryption;)V
+	public final synthetic fun setUseAccelerateEndpoint (Ljava/lang/Boolean;)V
+	public final fun useAccelerateEndpoint (Ljava/lang/Boolean;)Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions$Builder;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3UploadFileOptions$Companion {
+	public final fun builder ()Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions$Builder;
+	public final fun defaults ()Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/storage/s3/client/S3UploadFileOptions;
+}
+
+public final class com/amplifyframework/storage/s3/client/S3UploadResult {
+	public fun <init> (Lcom/amplifyframework/storage/s3/client/S3Item;)V
+	public final fun component1 ()Lcom/amplifyframework/storage/s3/client/S3Item;
+	public final fun copy (Lcom/amplifyframework/storage/s3/client/S3Item;)Lcom/amplifyframework/storage/s3/client/S3UploadResult;
+	public static synthetic fun copy$default (Lcom/amplifyframework/storage/s3/client/S3UploadResult;Lcom/amplifyframework/storage/s3/client/S3Item;ILjava/lang/Object;)Lcom/amplifyframework/storage/s3/client/S3UploadResult;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getItem ()Lcom/amplifyframework/storage/s3/client/S3Item;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
