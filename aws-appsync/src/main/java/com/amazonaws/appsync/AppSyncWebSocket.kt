@@ -100,6 +100,10 @@ internal class AppSyncWebSocket(
     @Volatile
     private var pendingCloseCause: AppSyncException? = null
 
+    /** Set by [disconnect], so a close frame the client asked for is not reported as a failure. */
+    @Volatile
+    private var closeRequested = false
+
     /**
      * Completes when the socket dies, carrying the reason or null for a clean close.
      *
@@ -189,6 +193,7 @@ internal class AppSyncWebSocket(
         // awaiting a closure notification that has already been delivered.
         disconnectMutex.withLock {
             if (!isClosed) {
+                closeRequested = true
                 pendingCloseCause = cause
                 socket?.close(NORMAL_CLOSURE, "Client closed the connection")
                     // Never opened, so no close frame will come back — synthesize one.
@@ -236,6 +241,23 @@ internal class AppSyncWebSocket(
             }
         }
         handleClosed()
+    }
+
+    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+        // OkHttp does not answer a peer's close frame on its own. Without echoing it the socket stays
+        // half-open, onClosed never arrives, and closure is only noticed when the keep-alive watchdog
+        // fires — leaving every subscription on this connection waiting minutes for a close the service
+        // already sent.
+        //
+        // A close the client did not request is a failure whatever its code: AppSync can send 1000 for a
+        // dropped connection, and a null cause would make subscribers complete instead of failing.
+        if (!closeRequested && pendingCloseCause == null) {
+            pendingCloseCause = AppSyncConnectionException(
+                message = "AppSync closed the subscription connection with code $code" +
+                    reason.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+            )
+        }
+        webSocket.close(NORMAL_CLOSURE, null)
     }
 
     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = handleClosed()
