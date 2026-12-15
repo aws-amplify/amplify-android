@@ -25,6 +25,7 @@ import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.support.CancellationGate
 import com.amplifyframework.storage.s3.client.support.asThrown
+import com.amplifyframework.storage.s3.client.support.inCancelledCaller
 import com.amplifyframework.storage.s3.client.support.javaNull
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
@@ -39,10 +40,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -113,20 +112,6 @@ class PathResolverTest {
     // This error is [expected]'s subtype with its texts, which toString() shows.
     private infix fun AmplifyS3Exception.shouldMatch(expected: AmplifyS3Exception) {
         toString() shouldBe expected.toString()
-    }
-
-    // What [body] returns, or throws, in a coroutine that is cancelled before [body] starts.
-    private suspend fun CoroutineScope.inCancelledCaller(body: suspend () -> String): Any? {
-        var outcome: Any? = null
-        launch {
-            cancel()
-            outcome = try {
-                body()
-            } catch (e: Exception) {
-                e
-            }
-        }.join()
-        return outcome
     }
 
     @Test

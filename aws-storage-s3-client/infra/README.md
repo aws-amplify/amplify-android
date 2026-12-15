@@ -54,9 +54,15 @@ Each test runs in a new process with its app data cleared, so each one configure
   they are virtual, the SDK's own included: its retries after a throttling error go out back to back, and an
   `attemptTimeout` or `callTimeout` set through `configureClient` fires at once.
 - Build clients with `IntegClients.client { … }`.
+- Read a client API's `Result` with `valueOrFail()` or `errorOrFail<E>()` (`S3Results.kt`), not `shouldBeSuccess()`.
+  They fail the test with the error underneath the client's redacted cause as the cause. `DeviceFarmTestBase`'s rule
+  retries only a failure with an `UnknownHostException` in its cause chain, which a redacted cause names but doesn't
+  hold.
 - Put every object under a `TestPrefix.create()`, and run the test's requests inside its `cleaningUp`, which then
   deletes whatever is under the prefix. It cleans up after a failure too, a cancelled or timed-out test included, within
-  30 seconds.
+  30 seconds. A test may read a key outside its prefix only where nothing can be stored, as
+  `getPropertiesOfAMissingKeyInAnotherIdentitysPrivateAreaIsAccessDenied` reads the private area of an identity ID
+  that no one has.
 - Poll with `Await` instead of sleeping. A run that can't show what it tests, such as a transfer that ends before it
   can be paused, skips with `assumeTrue` instead of failing.
 - The whole suite must finish within Device Farm's 30-minute job timeout (`scripts/run_test_in_devicefarm.sh`).

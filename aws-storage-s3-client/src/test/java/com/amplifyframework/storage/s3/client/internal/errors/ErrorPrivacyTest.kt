@@ -238,6 +238,26 @@ class ErrorPrivacyTest {
         Source("a success body the SDK can't read, which starts the key", "<<pri", holdsSecret = false) {
             failure(S3Call.LIST) { s3Response(200, "<<$key") }
         },
+        // getProperties: the HeadObject deserializer's parse errors quote or name the header's value.
+        Source(
+            "a HEAD's Last-Modified the SDK can't parse, which its error quotes",
+            "2026-12-15T10:00:00Z",
+            holdsSecret = false
+        ) {
+            failure(S3Call.HEAD) { s3Response(200, headers = mapOf("Last-Modified" to "2026-12-15T10:00:00Z")) }
+        },
+        Source(
+            "a HEAD's Last-Modified on a day that doesn't exist, which java.time names",
+            "FEBRUARY 31",
+            holdsSecret = false
+        ) {
+            failure(S3Call.HEAD) {
+                s3Response(200, headers = mapOf("Last-Modified" to "Wed, 31 Feb 2015 07:28:00 GMT"))
+            }
+        },
+        Source("a HEAD's Content-Length the SDK can't parse, which its error quotes", "12 bytes", holdsSecret = false) {
+            failure(S3Call.HEAD) { s3Response(200, headers = mapOf("Content-Length" to "12 bytes")) }
+        },
         Source(
             "the app's credentials provider failing during a request",
             "The session expired.",
