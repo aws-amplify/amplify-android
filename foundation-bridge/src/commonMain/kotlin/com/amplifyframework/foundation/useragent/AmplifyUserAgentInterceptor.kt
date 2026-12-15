@@ -52,9 +52,10 @@ class AmplifyUserAgentInterceptor(
         context: ProtocolRequestInterceptorContext<Any, HttpRequest>
     ): HttpRequest {
         val existing = context.protocolRequest.headers["User-Agent"] ?: ""
-        if (!existing.contains(libToken)) {
+        if (existing.split(' ').none { it == libToken }) {
             val builder = context.protocolRequest.toBuilder()
-            builder.headers["User-Agent"] = "$existing $libToken"
+            // End with a space: the SDK appends its metrics token (m/...) after signing, with no separator.
+            builder.headers["User-Agent"] = "${existing.trim()} $libToken ".trimStart()
             return builder.build()
         }
         return context.protocolRequest
