@@ -19,3 +19,6 @@ import kotlin.time.Instant
 
 /** The same instant as a `kotlin.time.Instant`, the type the client's models use, to the nanosecond. */
 internal fun SdkInstant.toKotlinInstant(): Instant = Instant.fromEpochSeconds(epochSeconds, nanosecondsOfSecond)
+
+/** The same instant as the SDK's, the type its signer takes as the signing date, to the nanosecond. */
+internal fun Instant.toSdkInstant(): SdkInstant = SdkInstant.fromEpochSeconds(epochSeconds, nanosecondsOfSecond)

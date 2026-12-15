@@ -20,7 +20,7 @@ import io.kotest.matchers.shouldBe
 import kotlin.time.Instant
 import org.junit.Test
 
-/** The conversion from the SDK's instants to the `kotlin.time.Instant` of the client's models. */
+/** The conversions between the SDK's instants and the `kotlin.time.Instant` of the client's models. */
 class SdkTimeTest {
     @Test
     fun `an SDK instant converts to the same instant, to the nanosecond, before the epoch too`() {
@@ -37,6 +37,26 @@ class SdkTimeTest {
         cases.forEach { (sdk, expected) ->
             // When / Then
             withClue(sdk) { sdk.toKotlinInstant() shouldBe expected }
+        }
+    }
+
+    @Test
+    fun `an instant converts to the same SDK instant, to the nanosecond, before the epoch too, and back`() {
+        // Given: getUrl's kind of signing time, with milliseconds; a time with nanoseconds; and a time half a second
+        // before the epoch
+        val cases = listOf(
+            Instant.parse("2026-12-15T10:00:00.250Z") to SdkInstant.fromIso8601("2026-12-15T10:00:00.250Z"),
+            Instant.fromEpochSeconds(1_734_000_000, 123_456_789) to
+                SdkInstant.fromEpochSeconds(1_734_000_000, 123_456_789),
+            Instant.fromEpochMilliseconds(-500) to SdkInstant.fromEpochSeconds(-1, 500_000_000)
+        )
+
+        cases.forEach { (instant, expected) ->
+            // When / Then: the same instant, which converts back to the one it came from
+            withClue(instant) {
+                instant.toSdkInstant() shouldBe expected
+                instant.toSdkInstant().toKotlinInstant() shouldBe instant
+            }
         }
     }
 }

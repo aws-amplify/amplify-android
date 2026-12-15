@@ -26,6 +26,7 @@ import aws.smithy.kotlin.runtime.http.HttpException
 import aws.smithy.kotlin.runtime.http.request.HttpRequest
 import aws.smithy.kotlin.runtime.http.response.HttpResponse
 import aws.smithy.kotlin.runtime.identity.IdentityProviderException
+import aws.smithy.kotlin.runtime.net.url.Url
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.foundation.credentials.AwsCredentials
 import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
@@ -34,6 +35,7 @@ import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3Bucket
 import com.amplifyframework.storage.s3.client.S3BucketInfo
+import com.amplifyframework.storage.s3.client.S3GetUrlOptions
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
@@ -44,6 +46,7 @@ import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testConfiguration
 import com.amplifyframework.storage.s3.client.support.testCredentials
+import com.amplifyframework.testutils.assertions.shouldBeFailure
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
 import io.kotest.matchers.nulls.shouldBeNull
@@ -57,6 +60,7 @@ import java.net.UnknownHostException
 import java.nio.file.NoSuchFileException
 import java.security.cert.CertificateException
 import javax.net.ssl.SSLHandshakeException
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
@@ -67,11 +71,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 /**
- * The privacy suite (D25): for every error source in [sources], SDK calls, path resolution and bucket resolution, no
- * key, identity ID, presigned-URL parameter, local path or foreign message reaches an error's message, recovery
- * suggestion, `toString()` or stack trace, except that the app's own provider's throwable stays the cause, so the stack
- * trace, and only the stack trace, prints its message as the provider wrote it (D25 (2)). A PR that adds an error
- * source adds its rows to [sources].
+ * The privacy suite (D25): for every error source in [sources], SDK calls, path resolution, bucket resolution and
+ * getUrl, no key, identity ID, presigned-URL parameter, local path or foreign message reaches an error's message,
+ * recovery suggestion, `toString()` or stack trace, except that the app's own provider's throwable stays the cause, so
+ * the stack trace, and only the stack trace, prints its message as the provider wrote it (D25 (2)). A PR that adds an
+ * error source adds its rows to [sources].
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -180,6 +184,19 @@ class ErrorPrivacyTest {
 
     private fun bucketInfo(bucketName: String, region: String = "eu-west-1") =
         S3Bucket.fromBucketInfo(S3BucketInfo(bucketName, region))
+
+    // getUrl's failure for the private key, with [options], on a client with [clientOptions] and [credentials], whose
+    // engine answers its HEAD with [answer].
+    private suspend fun urlFailure(
+        options: S3GetUrlOptions = S3GetUrlOptions.defaults(),
+        clientOptions: AmplifyS3ClientOptions = AmplifyS3ClientOptions.defaults(),
+        credentials: AwsCredentialsProvider<AwsCredentials> = testCredentials,
+        answer: suspend (HttpRequest) -> HttpResponse = { s3Response(200) }
+    ): AmplifyS3Exception {
+        val engine = CapturingHttpEngine(answer)
+        val client = testClient(engine = engine, options = clientOptions, credentials = credentials)
+        return client.getUrl(S3Path.fromString(key), options).shouldBeFailure().error
+    }
 
     private val sources = listOf(
         Source("S3's AccessDenied, whose message names the object's ARN", "not authorized") {
@@ -336,6 +353,39 @@ class ErrorPrivacyTest {
             cause = Cause.NONE
         ) {
             resolution(S3Path.fromIdentityId { "private/$it/photo.jpg" }, provider = IdentityIdProvider { javaNull() })
+        },
+        // getUrl: its expiry check, its existence check's HEAD, and the presign's provider, endpoint and URL failures.
+        Source("an expiry that isn't finite", null, cause = Cause.NONE, given = { listOf(key) }) {
+            urlFailure(S3GetUrlOptions { expires = Duration.INFINITE })
+        },
+        // A HEAD has no body, so the SDK's modeled NotFound, which renders as "NotFound()", is all there is underneath.
+        Source("getUrl's existence check of a missing object, a bodiless HEAD 404", "NotFound()", holdsSecret = false) {
+            urlFailure(S3GetUrlOptions { validateObjectExistence = true }) { s3Response(404) }
+        },
+        Source(
+            "the app's credentials provider failing while a URL is signed",
+            "The session expired.",
+            holdsSecret = false,
+            cause = Cause.RAW
+        ) {
+            urlFailure(credentials = AwsCredentialsProvider { throw IllegalStateException("The session expired.") })
+        },
+        Source("an endpoint rule refusing a URL for a bucket ARN that names the identity", "Invalid ARN") {
+            val arn = bucketInfo("arn:aws:s3:us-east-1:123456789012:private/$identityId", "us-east-1")
+            urlFailure(S3GetUrlOptions { bucket = arn })
+        },
+        Source(
+            "a presigned URL that java.net.URL can't hold, named by its scheme",
+            "unknown protocol",
+            holdsSecret = false
+        ) {
+            val endpoint = AmplifyS3ClientOptions {
+                configureClient {
+                    endpointUrl = Url.parse("ws://localhost:9000")
+                    forcePathStyle = true
+                }
+            }
+            urlFailure(clientOptions = endpoint)
         },
         // Bucket resolution: the client's own errors, with nothing underneath.
         bucketReference("a fromOutputs name that buckets doesn't have", S3Bucket.fromOutputs("videos")),
