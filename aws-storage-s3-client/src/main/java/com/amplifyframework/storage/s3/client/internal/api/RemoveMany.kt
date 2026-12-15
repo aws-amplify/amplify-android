@@ -22,9 +22,9 @@ import com.amplifyframework.storage.s3.client.S3RemoveManyOptions
 import com.amplifyframework.storage.s3.client.S3RemoveManyResult
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 
-// PR 01 shell; the removeMany PR replaces this file's body.
+// PR 01 shell; the removeMany PR replaces the body inside request, which checks first that the client is open.
 @Suppress("UNUSED_PARAMETER")
 internal suspend fun AmplifyS3Client.removeManyShell(
     paths: List<S3Path>,
     options: S3RemoveManyOptions
-): Result<S3RemoveManyResult, AmplifyS3Exception> = Result.Failure(notYetImplemented("removeMany"))
+): Result<S3RemoveManyResult, AmplifyS3Exception> = core.request { throw notYetImplemented("removeMany") }

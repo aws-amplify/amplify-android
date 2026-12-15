@@ -19,14 +19,13 @@ import com.amplifyframework.storage.s3.client.S3DownloadFileOptions
 import com.amplifyframework.storage.s3.client.S3DownloadResult
 import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Path
-import com.amplifyframework.storage.s3.client.internal.failedOperation
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import java.io.File
 
-// PR 01 shell; the downloadFile PR replaces this file's body.
+// PR 01 shell; the downloadFile PR replaces the body inside transfer, which checks first that the client is open.
 @Suppress("UNUSED_PARAMETER")
 internal fun AmplifyS3Client.downloadFileShell(
     path: S3Path,
     local: File,
     options: S3DownloadFileOptions
-): S3Operation<S3DownloadResult> = failedOperation(notYetImplemented("downloadFile"))
+): S3Operation<S3DownloadResult> = core.transfer { throw notYetImplemented("downloadFile") }

@@ -1,0 +1,100 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client.support
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import aws.sdk.kotlin.services.s3.S3Client
+import aws.sdk.kotlin.services.s3.headObject
+import aws.sdk.kotlin.services.s3.model.HeadObjectResponse
+import aws.smithy.kotlin.runtime.http.engine.HttpClientEngine
+import aws.smithy.kotlin.runtime.http.request.HttpRequest
+import com.amplifyframework.foundation.credentials.AwsCredentials
+import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
+import com.amplifyframework.foundation.logging.LogLevel
+import com.amplifyframework.foundation.logging.Logger
+import com.amplifyframework.storage.s3.client.AmplifyS3Client
+import com.amplifyframework.storage.s3.client.AmplifyS3ClientConfiguration
+import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
+import com.amplifyframework.storage.s3.client.internal.client.ClientDependencies
+import com.amplifyframework.storage.s3.client.internal.registry.CoordinatorRegistry
+import java.io.File
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/** The configuration test clients use unless a test passes its own: one bucket, in us-east-1. */
+internal val testConfiguration = AmplifyS3ClientConfiguration(region = "us-east-1", bucket = "my-app-bucket")
+
+/** Static test credentials; no test sends a request to AWS. */
+internal val testCredentials = AwsCredentialsProvider<AwsCredentials> { AwsCredentials.Static("AKIDEXAMPLE", "secret") }
+
+/**
+ * A client made through the internal constructor, whose requests all reach [engine], with a registry of its own and a
+ * recording logger. A `configureClient` that sets an engine replaces [engine], and even its block form `httpClient { }`
+ * builds the SDK's default engine, which sends to AWS; `httpClient(engine.managed()) { }` keeps a capturing engine.
+ * Building the SDK client reads `android.os.Build`, so its tests run on Robolectric.
+ */
+internal fun testClient(
+    configuration: AmplifyS3ClientConfiguration = testConfiguration,
+    options: AmplifyS3ClientOptions = AmplifyS3ClientOptions.defaults(),
+    engine: HttpClientEngine = CapturingHttpEngine(),
+    registry: CoordinatorRegistry = CoordinatorRegistry(),
+    logger: Logger = RecordingLogger(),
+    baseDirectory: File? = null,
+    credentials: AwsCredentialsProvider<AwsCredentials> = testCredentials,
+    context: Context = ApplicationProvider.getApplicationContext()
+): AmplifyS3Client = AmplifyS3Client(
+    context,
+    credentials,
+    configuration,
+    options,
+    ClientDependencies(httpEngine = engine, registry = registry, baseDirectory = baseDirectory, logger = logger)
+)
+
+/** One HeadObject of `a.txt` in the test bucket, which a [CapturingHttpEngine] answers with an empty 200. */
+internal suspend fun S3Client.headTestObject(): HeadObjectResponse = headObject {
+    bucket = testConfiguration.bucket
+    key = "a.txt"
+}
+
+/** The request's host. */
+internal val HttpRequest.host: String
+    get() = url.host.toString()
+
+/** The request's `Authorization` header, or "" without one. */
+internal val HttpRequest.authorization: String
+    get() = headers["Authorization"].orEmpty()
+
+/**
+ * This error as it was thrown. With assertions on, as in tests, kotlinx.coroutines may rethrow a copy of an error that
+ * crossed a coroutine boundary, with the original as the copy's cause; apps get the original.
+ */
+internal fun Throwable.asThrown(): Throwable = cause?.takeIf { it.javaClass == javaClass } ?: this
+
+/** A logger that keeps each message it is asked to log, with its level. */
+internal class RecordingLogger : Logger {
+    private val lock = ReentrantLock()
+    private val logged = mutableListOf<Pair<LogLevel, String>>()
+
+    /** What was logged, oldest first. */
+    val messages: List<Pair<LogLevel, String>>
+        get() = lock.withLock { logged.toList() }
+
+    override fun log(level: LogLevel, cause: Throwable?, message: () -> String) = log(level, message(), cause)
+
+    override fun log(level: LogLevel, message: String, cause: Throwable?) {
+        lock.withLock { logged += level to message }
+    }
+}

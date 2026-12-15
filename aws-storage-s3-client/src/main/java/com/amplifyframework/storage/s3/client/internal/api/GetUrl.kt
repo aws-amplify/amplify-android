@@ -22,9 +22,9 @@ import com.amplifyframework.storage.s3.client.S3GetUrlResult
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 
-// PR 01 shell; the getUrl PR replaces this file's body.
+// PR 01 shell; the getUrl PR replaces the body inside request, which checks first that the client is open.
 @Suppress("UNUSED_PARAMETER")
 internal suspend fun AmplifyS3Client.getUrlShell(
     path: S3Path,
     options: S3GetUrlOptions
-): Result<S3GetUrlResult, AmplifyS3Exception> = Result.Failure(notYetImplemented("getUrl"))
+): Result<S3GetUrlResult, AmplifyS3Exception> = core.request { throw notYetImplemented("getUrl") }

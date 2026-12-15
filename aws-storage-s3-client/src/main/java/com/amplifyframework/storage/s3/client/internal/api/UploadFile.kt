@@ -19,14 +19,13 @@ import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.S3UploadFileOptions
 import com.amplifyframework.storage.s3.client.S3UploadResult
-import com.amplifyframework.storage.s3.client.internal.failedOperation
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import java.io.File
 
-// PR 01 shell; the uploadFile PR replaces this file's body.
+// PR 01 shell; the uploadFile PR replaces the body inside transfer, which checks first that the client is open.
 @Suppress("UNUSED_PARAMETER")
 internal fun AmplifyS3Client.uploadFileShell(
     path: S3Path,
     local: File,
     options: S3UploadFileOptions
-): S3Operation<S3UploadResult> = failedOperation(notYetImplemented("uploadFile"))
+): S3Operation<S3UploadResult> = core.transfer { throw notYetImplemented("uploadFile") }

@@ -41,6 +41,7 @@ import kotlin.reflect.KSuspendFunction1
 import kotlin.reflect.KSuspendFunction2
 import kotlin.reflect.KSuspendFunction3
 import kotlin.reflect.KSuspendFunction4
+import kotlin.reflect.KVisibility
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -53,31 +54,32 @@ import org.junit.Test
 /**
  * Pins the public surface as Swift's PublicAPISurfaceTests.swift does. Function and property pins are exact: a dropped
  * or added `suspend`, or any change to a parameter, result or property type, nullability included, fails this file's
- * build. The two `fromAmplifyOutputs` overloads can only be referenced with an expected type, so their pins miss a
- * widened parameter or a narrowed result. A never-run block names every argument, so a renamed parameter fails it too.
+ * build. The two `fromAmplifyOutputs` overloads and the constructor, an overload of the internal one tests build
+ * clients with, can only be referenced with an expected type, so their pins miss a widened parameter or a narrowed
+ * result; reflection pins the constructor's parameters exactly. A never-run block names every argument, so a renamed
+ * parameter fails it too.
  */
 @OptIn(ExperimentalAmplifyApi::class)
 class PublicApiSurfaceTest {
 
     @Test
     fun `every API has its exact signature and effect`() {
-        // Given / When: an exact pin for every API, control, provider method and factory; the two loaders are
-        // overloads, whose references need an expected type, so theirs are typed references
+        // Given / When: an exact pin for every API, control, provider method and factory; the two loaders and the
+        // constructor are overloads, whose references need an expected type, so theirs are typed references
         val fromJson: (String) -> AmplifyS3ClientConfiguration = AmplifyS3ClientConfiguration::fromAmplifyOutputs
         val fromResource: (Context, Int) -> AmplifyS3ClientConfiguration =
             AmplifyS3ClientConfiguration::fromAmplifyOutputs
+        val constructor: KFunction4<
+            Context,
+            AwsCredentialsProvider<AwsCredentials>,
+            AmplifyS3ClientConfiguration,
+            AmplifyS3ClientOptions,
+            AmplifyS3Client
+            > = ::AmplifyS3Client
         val pins = listOf<Any>(
             fromJson,
             fromResource,
-            pinFunction(::AmplifyS3Client).ofType<
-                KFunction4<
-                    Context,
-                    AwsCredentialsProvider<AwsCredentials>,
-                    AmplifyS3ClientConfiguration,
-                    AmplifyS3ClientOptions,
-                    AmplifyS3Client
-                    >
-                >(),
+            constructor,
             pinFunction(AmplifyS3Client::uploadFile).ofType<
                 KFunction4<AmplifyS3Client, S3Path, File, S3UploadFileOptions, S3Operation<S3UploadResult>>
                 >(),
@@ -156,6 +158,20 @@ class PublicApiSurfaceTest {
 
         // Then: this file compiled, and no pin was dropped
         pins.size shouldBe 35
+
+        // And: the one public constructor takes exactly these, nullability included, which its typed pin can't check
+        val publicConstructors = AmplifyS3Client::class.constructors.filter { it.visibility == KVisibility.PUBLIC }
+        publicConstructors.map { constructor ->
+            constructor.parameters.map { "${it.name}: ${it.type}" + if (it.isOptional) " = default" else "" }
+        } shouldBe listOf(
+            listOf(
+                "context: android.content.Context",
+                "credentialsProvider: com.amplifyframework.foundation.credentials.AwsCredentialsProvider" +
+                    "<com.amplifyframework.foundation.credentials.AwsCredentials>",
+                "clientConfiguration: com.amplifyframework.storage.s3.client.AmplifyS3ClientConfiguration",
+                "options: com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions = default"
+            )
+        )
     }
 
     @Test

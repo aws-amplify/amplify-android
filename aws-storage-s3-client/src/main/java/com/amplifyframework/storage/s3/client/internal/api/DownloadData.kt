@@ -19,12 +19,11 @@ import com.amplifyframework.storage.s3.client.S3DownloadDataOptions
 import com.amplifyframework.storage.s3.client.S3DownloadDataResult
 import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Path
-import com.amplifyframework.storage.s3.client.internal.failedOperation
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 
-// PR 01 shell; the downloadData PR replaces this file's body.
+// PR 01 shell; the downloadData PR replaces the body inside transfer, which checks first that the client is open.
 @Suppress("UNUSED_PARAMETER")
 internal fun AmplifyS3Client.downloadDataShell(
     path: S3Path,
     options: S3DownloadDataOptions
-): S3Operation<S3DownloadDataResult> = failedOperation(notYetImplemented("downloadData"))
+): S3Operation<S3DownloadDataResult> = core.transfer { throw notYetImplemented("downloadData") }
