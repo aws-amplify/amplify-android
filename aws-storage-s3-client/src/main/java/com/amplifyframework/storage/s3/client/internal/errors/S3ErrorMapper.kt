@@ -150,13 +150,18 @@ internal object S3ErrorMapper {
                 "The request was sent to another region than the bucket's. $summary${regionSentence(details)}",
                 Text.SET_REGION
             )
-            "InvalidRequest" -> if (details.messageContains("Transfer Acceleration")) {
-                reply.service(
+            "InvalidRequest" -> when {
+                details.messageContains("Transfer Acceleration") -> reply.service(
                     "S3 Transfer Acceleration is not on for this bucket. $summary",
                     "Turn on Transfer Acceleration for the bucket, or turn off useAccelerateEndpoint."
                 )
-            } else {
-                null
+                // S3's text for a CopyObject source over 5 GiB, the most one request copies.
+                details.messageContains(COPY_SOURCE_TOO_LARGE) -> reply.service(
+                    "The source object is larger than 5 GiB, the most one CopyObject copies. $summary",
+                    "Copy an object over 5 GiB in parts, with UploadPartCopy through s3Client: copy sends one " +
+                        "CopyObject and doesn't copy in parts."
+                )
+                else -> null
             }
             in rejectedCredentialsCodes -> rejectedCredentials(summary, reply)
             in transientCodes -> reply.service("S3 could not complete the request. $summary", Text.RETRY_LATER)
@@ -305,6 +310,9 @@ internal object S3ErrorMapper {
         generateSequence<Class<*>>(javaClass) { it.superclass }.any { it.name == DESERIALIZATION_EXCEPTION }
 
     private const val NO_SUCH_FILE = "java.nio.file.NoSuchFileException"
+
+    /** Part of S3's message for a copy source over 5 GiB: "The specified copy source is larger than the maximum …". */
+    private const val COPY_SOURCE_TOO_LARGE = "copy source is larger than the maximum allowable size"
 
     /** Matched by name, which the module's consumer rules keep from R8's renaming. */
     internal const val DESERIALIZATION_EXCEPTION = "aws.smithy.kotlin.runtime.serde.DeserializationException"

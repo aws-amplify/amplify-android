@@ -196,9 +196,11 @@ class AmplifyS3Client internal constructor(
     ): Result<S3RemoveManyResult, AmplifyS3Exception> = removeManyShell(paths, options)
 
     /**
-     * One CopyObject, sent to the destination's region, metadata copied; copying an object onto itself is a validation
-     * error, and with no multipart copy S3 refuses a source over 5 GiB. The item holds the copy's key, last-modified
-     * date, ETag and version ID, not its size, content type or metadata, which [getProperties] reads.
+     * One CopyObject, sent to the destination's region, metadata and tags copied; a destination with the source's
+     * bucket name and key, or a source bucket given as an ARN, is a validation error, and with no multipart copy S3
+     * refuses a source over 5 GiB. The item holds the copy's key, last-modified date, ETag and version ID, not its
+     * size, content type or metadata, which [getProperties] reads. A cancelled caller gets `CancellationException`,
+     * though S3 may have made the copy: to keep the outcome, call it in `withContext(NonCancellable)`.
      */
     suspend fun copy(
         source: S3Path,

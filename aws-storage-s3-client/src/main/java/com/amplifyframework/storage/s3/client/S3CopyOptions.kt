@@ -19,7 +19,7 @@ import com.amplifyframework.annotations.ExperimentalAmplifyApi
 /** Options for `copy`: `S3CopyOptions { … }` in Kotlin, `builder()…build()` in Java. */
 @ExperimentalAmplifyApi
 data class S3CopyOptions internal constructor(
-    /** The source's bucket; default null; only its name is sent. */
+    /** The source's bucket; default null; only its name is sent, so an ARN is a validation error. */
     val sourceBucket: S3Bucket?,
     /** The destination's bucket; default null; the request goes to its region. */
     val destinationBucket: S3Bucket?
