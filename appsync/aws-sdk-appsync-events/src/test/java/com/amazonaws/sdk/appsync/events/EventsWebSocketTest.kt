@@ -27,7 +27,12 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import java.net.SocketException
 import java.net.UnknownHostException
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -197,6 +202,27 @@ internal class EventsWebSocketTest {
     }
 
     @Test
+    fun `disconnect completes when the socket reports closed synchronously on cancel`() = runTest {
+        // disconnect() resumes inline the moment its closed-listener signals that it is listening, and cancel()
+        // reports the closure synchronously. The listener must already be subscribed to the events flow when it
+        // signals, or the Closed event is dropped and disconnect() never returns.
+        val dispatcher = InlineResumeDispatcher()
+        val eventsWebSocket = EventsWebSocket(eventsEndpoints, connectAuthorizer, okHttpClient, json, null, dispatcher)
+        every { websocket.cancel() } answers {
+            eventsWebSocket.onFailure(websocket, SocketException("Socket closed"), null)
+        }
+        getConnectedWebSocket(eventsWebSocket)
+
+        val disconnectJob = launch { eventsWebSocket.disconnect(flushEvents = false) }
+        runCurrent()
+        dispatcher.runQueued()
+        runCurrent()
+
+        disconnectJob.isCompleted shouldBe true
+        eventsWebSocket.isClosed shouldBe true
+    }
+
+    @Test
     fun `on unexpected failure send close with service reason`() = runTest {
         val eventsWebSocket = createEventsWebSocket()
         val expectedTimeout = 10000L
@@ -302,6 +328,25 @@ internal class EventsWebSocketTest {
 
             eventsWebSocket.connect()
         }
+
+    /**
+     * Queues the start of each coroutine until [runQueued], then resumes it inline after that. This lets a waiting
+     * coroutine run in the middle of the coroutine that resumed it, the way a second thread could on a real device.
+     */
+    private class InlineResumeDispatcher : CoroutineDispatcher() {
+        private val queue = ArrayDeque<Runnable>()
+        private val startedJobs = mutableSetOf<Job>()
+
+        override fun isDispatchNeeded(context: CoroutineContext) = context[Job]?.let { startedJobs.add(it) } ?: true
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            queue.addLast(block)
+        }
+
+        fun runQueued() {
+            while (queue.isNotEmpty()) queue.removeFirst().run()
+        }
+    }
 
     private suspend fun getFailedWebSocket(
         eventsWebSocket: EventsWebSocket,

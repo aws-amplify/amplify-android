@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -283,7 +284,7 @@ class EventsWebSocketClient internal constructor(
         subscriptionId: String,
         onListening: () -> Unit
     ): WebSocketMessage = webSocket.events
-        .onStart { onListening.invoke() }
+        .onSubscription { onListening.invoke() } // onStart would signal before the subscriber can receive events
         .onCompletion { onListening.invoke() } // just in case. No impact of calling onListening multiple times
         .first {
             when {
@@ -299,7 +300,7 @@ class EventsWebSocketClient internal constructor(
         publishId: String,
         onListening: () -> Unit
     ): WebSocketMessage = webSocket.events
-        .onStart { onListening.invoke() }
+        .onSubscription { onListening.invoke() } // onStart would signal before the subscriber can receive events
         .onCompletion { onListening.invoke() } // just in case. No impact of calling onListening multiple times
         .first {
             when {
