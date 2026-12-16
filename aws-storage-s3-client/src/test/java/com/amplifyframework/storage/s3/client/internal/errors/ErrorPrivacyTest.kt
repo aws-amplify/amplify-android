@@ -14,6 +14,8 @@
  */
 package com.amplifyframework.storage.s3.client.internal.errors
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
 import aws.sdk.kotlin.runtime.ConfigurationException
 import aws.smithy.kotlin.runtime.ServiceException
 import aws.smithy.kotlin.runtime.auth.awscredentials.Credentials
@@ -32,6 +34,7 @@ import com.amplifyframework.foundation.credentials.AwsCredentials
 import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
+import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3Bucket
 import com.amplifyframework.storage.s3.client.S3BucketInfo
@@ -40,9 +43,15 @@ import com.amplifyframework.storage.s3.client.S3GetUrlOptions
 import com.amplifyframework.storage.s3.client.S3ListOptions
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.S3SubpathStrategy
+import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
+import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
+import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
+import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
+import com.amplifyframework.storage.s3.client.support.RecordingLogger
 import com.amplifyframework.storage.s3.client.support.S3Call
+import com.amplifyframework.storage.s3.client.support.TestDriver
 import com.amplifyframework.storage.s3.client.support.javaNull
 import com.amplifyframework.storage.s3.client.support.s3DeleteResult
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
@@ -50,6 +59,7 @@ import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testConfiguration
 import com.amplifyframework.storage.s3.client.support.testCredentials
+import com.amplifyframework.storage.s3.client.support.testRecord
 import com.amplifyframework.testutils.assertions.shouldBeFailure
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
@@ -58,15 +68,18 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
 import io.kotest.matchers.types.shouldBeInstanceOf
+import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.UnknownHostException
+import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.security.cert.CertificateException
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
 import org.junit.Rule
@@ -292,6 +305,49 @@ class ErrorPrivacyTest {
 
     // An access point ARN as copy's source bucket, which names the account.
     private val accessPointArn = "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap"
+
+    // What [fail] makes a transfer store throw: a store whose directory, of its own, names the identity ID, as an app's
+    // path may name a user. The directory goes afterwards.
+    private suspend fun storeFailure(
+        driver: SQLiteDriver = TestDriver(),
+        userUnlocked: Boolean = true,
+        fail: suspend (SQLiteTransferStore, TransferStoreLocation) -> Unit
+    ): AmplifyS3Exception {
+        val base = Files.createTempDirectory("transfer-store").toFile()
+        val directory = File(base, identityId)
+        val scope = ScopeKey.of("my-app-bucket", "us-east-1")
+        val store = SQLiteTransferStore(
+            scope,
+            directory = { directory },
+            lane = Dispatchers.IO.limitedParallelism(1),
+            logger = RecordingLogger(),
+            userUnlocked = { userUnlocked },
+            driver = driver
+        )
+        try {
+            return shouldThrow<AmplifyS3TransferException> {
+                fail(store, TransferStoreLocation(directory, scope.hash16))
+            }
+        } finally {
+            store.close()
+            base.deleteRecursively()
+        }
+    }
+
+    // A transfer store's own failure, with nothing underneath: it must show no part of the store's directory.
+    private fun storeOwnFailure(
+        name: String,
+        userUnlocked: Boolean = true,
+        fail: suspend (SQLiteTransferStore, TransferStoreLocation) -> Unit
+    ): Source {
+        val seen = mutableListOf<String>()
+        return Source(name, null, cause = Cause.NONE, given = { seen }) {
+            storeFailure(userUnlocked = userUnlocked) { store, location ->
+                seen += location.directory.path
+                fail(store, location)
+            }
+        }
+    }
 
     // A list of a prefix that [build] makes from the identity ID; the error must show neither the ID nor the prefix.
     private fun identityPrefix(name: String, build: (identityId: String) -> String): Source {
@@ -651,7 +707,76 @@ class ErrorPrivacyTest {
             "acceleration with an upper-case buckets entry",
             S3Bucket.fromOutputs("legacy"),
             accelerate = true
-        )
+        ),
+        // The transfer store: a failed open's I/O and SQLite errors, a failed save's, load's and delete's, a damaged
+        // store's, and the store's own failures, each for a store whose directory names the identity ID.
+        Source("a store's lock file that java.io can't open, naming its path", "(Is a directory)") {
+            storeFailure { store, location ->
+                location.lockFile.mkdirs()
+                store.open()
+            }
+        },
+        Source("a store SQLite can't open, whose error quotes a path and a key", "unable to open") {
+            val driver = object : SQLiteDriver {
+                override fun open(fileName: String): SQLiteConnection =
+                    throw IllegalStateException("Error code: 14, message: unable to open $localPath/$key")
+            }
+            storeFailure(driver) { store, _ -> store.open() }
+        },
+        Source("a store's failed save, whose SQLite error quotes the key", "constraint failed") {
+            val driver = TestDriver().apply {
+                failing = { sql ->
+                    IllegalStateException("Error code: 19, message: constraint failed for $key")
+                        .takeIf { sql.startsWith("INSERT INTO transfers") }
+                }
+            }
+            storeFailure(driver) { store, _ -> store.upsert(testRecord("upload", key = key)) }
+        },
+        Source("a store's failed load, whose SQLite error quotes the key", "no such row for") {
+            val driver = TestDriver().apply {
+                failing = { sql ->
+                    IllegalStateException("Error code: 1, message: no such row for $key")
+                        .takeIf { sql.startsWith("SELECT rowid") }
+                }
+            }
+            storeFailure(driver) { store, _ -> store.load() }
+        },
+        Source("a store's failed delete, whose SQLite error quotes the key", "locked for") {
+            val driver = TestDriver().apply {
+                failing = { sql ->
+                    IllegalStateException("Error code: 5, message: locked for $key")
+                        .takeIf { sql.startsWith("DELETE FROM transfers") }
+                }
+            }
+            storeFailure(driver) { store, _ ->
+                store.upsert(testRecord("upload", key = key))
+                store.delete(TransferId("upload"))
+            }
+        },
+        Source("a damaged store that can't be set aside, whose SQLite error quotes a path", "malformed at") {
+            val driver = TestDriver().apply {
+                failing = { IllegalStateException("Error code: 26, message: malformed at $localPath/$key") }
+            }
+            storeFailure(driver) { store, location ->
+                // A directory with a file in it holds the name the store would be set aside as.
+                location.directory.mkdirs()
+                location.storeFile.writeText("not a database")
+                val aside = File(location.storeFile.path + SQLiteTransferStore.CORRUPT_SUFFIX).apply { mkdirs() }
+                File(aside, "kept").writeText("kept")
+                store.open()
+            }
+        },
+        storeOwnFailure("a store opened before the device's first unlock", userUnlocked = false) { store, _ ->
+            store.open()
+        },
+        storeOwnFailure("a store whose directory can't be made, a file in its place") { store, location ->
+            location.directory.writeText("not a directory")
+            store.open()
+        },
+        storeOwnFailure("a closed store") { store, _ ->
+            store.close()
+            store.load()
+        }
     )
 
     @Test

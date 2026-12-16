@@ -46,12 +46,15 @@ dependencies {
     implementation(libs.androidx.annotation)
     implementation(project(":foundation-bridge"))
     implementation(libs.kotlin.serializationJson)
+    implementation(libs.androidx.sqlite.bundled)
 
     // testImplementation: JVM unit tests; Robolectric for the tests that build an SDK client or need a real Context.
     testImplementation(libs.bundles.test.unit)
     testImplementation(libs.bundles.test.unit.android)
     testImplementation(libs.test.kotlin.reflection)
     testImplementation(libs.test.lincheck)
+    testImplementation(libs.androidx.sqlite.bundled.jvm)
+    testImplementation(libs.androidx.sqlite.jvm)
     testImplementation(project(":testutils"))
 
     // androidTestImplementation: device tests only, so the published module never depends on :core.
