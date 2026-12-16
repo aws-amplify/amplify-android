@@ -153,7 +153,10 @@ class AmplifyS3Client internal constructor(
         options: S3GetUrlOptions = S3GetUrlOptions.defaults()
     ): Result<S3GetUrlResult, AmplifyS3Exception> = getUrlShell(path, options)
 
-    /** One ListObjectsV2 page of the objects under [path], a key prefix; to list a whole bucket, use [s3Client]. */
+    /**
+     * One ListObjectsV2 page of the objects whose keys start with [path], used as given, so "photos" also lists
+     * "photos2/a.jpg"; to list a whole bucket, use [s3Client].
+     */
     suspend fun list(
         path: S3Path,
         options: S3ListOptions = S3ListOptions.defaults()

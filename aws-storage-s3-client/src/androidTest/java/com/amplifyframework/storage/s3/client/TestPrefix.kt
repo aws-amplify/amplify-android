@@ -15,6 +15,7 @@
 package com.amplifyframework.storage.s3.client
 
 import aws.sdk.kotlin.services.s3.S3Client
+import aws.sdk.kotlin.services.s3.deleteObject
 import aws.sdk.kotlin.services.s3.deleteObjects
 import aws.sdk.kotlin.services.s3.listObjectsV2
 import aws.sdk.kotlin.services.s3.model.Delete
@@ -39,18 +40,23 @@ internal class TestPrefix private constructor(
     fun key(name: String): String = value + name
 
     /**
-     * Runs [block], then [cleanUp], and returns the block's result. After a failed block, in a cancelled or timed-out
-     * test too, the cleanup still runs, within [CLEANUP_TIMEOUT] of real time, and its own failure is added to the
-     * block's error as suppressed rather than replacing it.
+     * Runs [block], then [cleanUp] with [deleteAlone], and returns the block's result. After a failed block, in a
+     * cancelled or timed-out test too, the cleanup still runs, within [CLEANUP_TIMEOUT] of real time, and its own
+     * failure is added to the block's error as suppressed rather than replacing it.
      */
-    suspend fun <T> cleaningUp(s3Client: S3Client, bucket: String, block: suspend () -> T): T {
+    suspend fun <T> cleaningUp(
+        s3Client: S3Client,
+        bucket: String,
+        deleteAlone: Collection<String> = emptyList(),
+        block: suspend () -> T
+    ): T {
         val result = try {
             block()
         } catch (error: Throwable) {
             try {
                 // NonCancellable, so a cancelled test still cleans up; Default, so the bound is real time in runTest.
                 withContext(NonCancellable + Dispatchers.Default) {
-                    withTimeout(CLEANUP_TIMEOUT) { cleanUp(s3Client, bucket) }
+                    withTimeout(CLEANUP_TIMEOUT) { cleanUp(s3Client, bucket, deleteAlone) }
                 }
             } catch (cleanupError: Throwable) {
                 // Back in a cancelled test, withContext throws the test's own exception, which can't suppress itself.
@@ -58,16 +64,29 @@ internal class TestPrefix private constructor(
             }
             throw error
         }
-        cleanUp(s3Client, bucket)
+        cleanUp(s3Client, bucket, deleteAlone)
         return result
     }
 
     /**
-     * Deletes every object S3 lists under this prefix with [s3Client], up to 1,000 keys per DeleteObjects, and returns
-     * their keys; a listed key outside the prefix is never sent. Fails if S3 refuses to delete any of them.
+     * Deletes each of [deleteAlone], keys under this prefix that a DeleteObjects body can't carry, with its own
+     * DeleteObject, then every other object S3 lists under this prefix with [s3Client], up to 1,000 keys per
+     * DeleteObjects, and returns their keys; a key outside the prefix is never sent. Fails if S3 refuses to delete any.
      */
-    suspend fun cleanUp(s3Client: S3Client, bucket: String): List<String> {
-        val deleted = mutableListOf<String>()
+    suspend fun cleanUp(
+        s3Client: S3Client,
+        bucket: String,
+        deleteAlone: Collection<String> = emptyList()
+    ): List<String> {
+        require(deleteAlone.all { it.startsWith(value) }) { "A key to delete alone is outside $value." }
+        // A DeleteObject sends its key in the path, which can carry what an XML body can't, such as U+0001.
+        deleteAlone.forEach { key ->
+            s3Client.deleteObject {
+                this.bucket = bucket
+                this.key = key
+            }
+        }
+        val deleted = deleteAlone.toMutableList()
         var token: String? = null
         do {
             val page = s3Client.listObjectsV2 {
@@ -75,7 +94,8 @@ internal class TestPrefix private constructor(
                 prefix = value
                 continuationToken = token
             }
-            val keys = page.contents.orEmpty().mapNotNull { it.key }.filter { it.startsWith(value) }
+            val keys = page.contents.orEmpty().mapNotNull { it.key }
+                .filter { it.startsWith(value) && it !in deleteAlone }
             if (keys.isNotEmpty()) {
                 val refused = s3Client.deleteObjects {
                     this.bucket = bucket
