@@ -198,10 +198,11 @@ import org.robolectric.RobolectricTestRunner
 
 /**
  * The privacy suite (D25): for every error source in [sources], SDK calls, path resolution, bucket resolution,
- * getUrl, the transfer store, the coordinator, its retry policy and its hold, no key, identity ID, presigned-URL
- * parameter, local path or foreign message reaches an error's message, recovery suggestion, `toString()` or stack
- * trace, except that the app's own provider's throwable stays the cause, so the stack trace, and only the stack trace,
- * prints its message as the provider wrote it (D25 (2)). A PR that adds an error source adds its rows to [sources].
+ * getUrl, the transfer store, the coordinator, its retry policy and its hold, and a closed client, no key, identity
+ * ID, presigned-URL parameter, local path or foreign message reaches an error's message, recovery suggestion,
+ * `toString()` or stack trace, except that the app's own provider's throwable stays the cause, so the stack trace, and
+ * only the stack trace, prints its message as the provider wrote it (D25 (2)). A PR that adds an error source adds its
+ * rows to [sources].
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -1638,6 +1639,30 @@ class ErrorPrivacyTest {
         },
         multipartFailure("a part's answer to a request the upload didn't send") {
             it.uploadFirstPart(AttemptOutcome.Put(PutOutcome("\"etag\"", null)))
+        },
+        // A closed client: its request APIs, its transfer APIs, and a transfer submitted as its client closed.
+        Source("a closed client's request for the private key", null, cause = Cause.NONE, given = { listOf(key) }) {
+            val client = testClient()
+            client.close()
+            client.getProperties(S3Path.fromString(key)).shouldBeFailure().error
+        },
+        Source("a closed client's upload of a local file", null, cause = Cause.NONE, given = {
+            listOf(key, localPath)
+        }) {
+            val client = testClient()
+            client.close()
+            client.uploadFile(S3Path.fromString(key), File("$localPath/photo.jpg")).result().shouldBeFailure().error
+        },
+        Source("a closed client's uploadData of the private key", null, cause = Cause.NONE, given = { listOf(key) }) {
+            val client = testClient()
+            client.close()
+            client.uploadData(S3Path.fromString(key), data).result().shouldBeFailure().error
+        },
+        Source("a transfer submitted as its client closed", null, cause = Cause.NONE, given = { listOf(key) }) {
+            transferFailure { engine ->
+                val closed = testContext(IdentityIdProvider { identityId }).apply { close() }
+                engine.submit(TestTransferMachine(engine.log, key = key), context = closed)
+            }
         }
     )
 

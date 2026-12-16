@@ -21,6 +21,7 @@ import aws.smithy.kotlin.runtime.http.engine.HttpClientEngine
 import com.amplifyframework.foundation.credentials.AwsCredentials
 import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.foundation.useragent.AmplifyUserAgentInterceptor
+import com.amplifyframework.storage.s3.client.AmplifyS3Client
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientConfiguration
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.AmplifyS3ConfigurationException
@@ -37,6 +38,7 @@ import com.amplifyframework.storage.s3.client.internal.client.SdkClientCache
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRuntime
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
+import java.lang.ref.WeakReference
 
 /** The component name of the client's user-agent token, `md/amplify-s3#<version>`. */
 internal const val USER_AGENT_COMPONENT = "amplify-s3"
@@ -47,6 +49,9 @@ internal class ClientParts(val s3Client: S3Client, val core: ClientCore)
 /**
  * The constructor's work, with no I/O: validate, build the SDK client and the root copy the client's own requests
  * derive from, then register the client's context for each configured scope. No coordinator, store or work is made.
+ * The context and the runtime hold [owner], the client being built, only weakly, and the runtime its context too, so
+ * the GC can collect it even when its providers reach it. A context a transfer, an effect or an abort still holds is
+ * then closed as close() closes it (D36).
  *
  * @throws AmplifyS3ValidationException for an invalid value or a `configureClient` guard, the first in order.
  * @throws AmplifyS3ConfigurationException if the SDK client can't be built.
@@ -56,7 +61,8 @@ internal fun createClient(
     credentialsProvider: AwsCredentialsProvider<AwsCredentials>,
     configuration: AmplifyS3ClientConfiguration,
     options: AmplifyS3ClientOptions,
-    dependencies: ClientDependencies
+    dependencies: ClientDependencies,
+    owner: AmplifyS3Client
 ): ClientParts {
     val settings = ClientSettings.validate(configuration, options)
     val appContext: Context = context.applicationContext ?: context
@@ -73,14 +79,21 @@ internal fun createClient(
         s3Client.close()
         throw sdkClientFailure(e)
     }
+    // Getting the process's runtime reads nothing from the context; its I/O lane is where the SDK clients close.
+    val runtime = dependencies.runtime ?: TransferRuntime.get(appContext)
     val serviceContext = ServiceContext(
         settings = settings,
         identityIdProvider = options.identityIdProvider,
-        clients = SdkClientCache(root, settings.configuration.region)
+        clients = SdkClientCache(root, settings.configuration.region),
+        client = WeakReference(owner),
+        closeOn = runtime.environment.dispatchers.io,
+        logger = dependencies.logger
     )
-    // Last, and lock-only: configureClient has already run, so no app code runs under the registry's lock. Getting the
-    // process's runtime reads nothing from the context.
-    val runtime = dependencies.runtime ?: TransferRuntime.get(appContext)
+    // The context of each client the GC collected without close(), if still held, is closed first, at the registry's
+    // sweep point, outside its lock (D36, D54); this one is tracked from now on.
+    runtime.collectedClients.closeCollected()
+    runtime.collectedClients.track(owner, serviceContext)
+    // Last, and lock-only: configureClient has already run, so no app code runs under the registry's lock.
     runtime.registry.register(serviceContext, settings.configuredScopes)
     if (settings.defaultUrlExpirationExceedsS3Maximum) {
         dependencies.logger.warn {
@@ -89,7 +102,8 @@ internal fun createClient(
                 "(7 days)."
         }
     }
-    return ClientParts(s3Client, ClientCore(appContext, serviceContext, ClientLifecycle(), dependencies, runtime))
+    val lifecycle = ClientLifecycle(serviceContext)
+    return ClientParts(s3Client, ClientCore(appContext, serviceContext, lifecycle, dependencies, runtime, owner))
 }
 
 /**

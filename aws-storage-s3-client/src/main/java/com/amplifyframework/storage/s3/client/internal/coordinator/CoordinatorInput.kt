@@ -109,12 +109,16 @@ internal class TransferRequest(
     val handle: HandleRef<*>,
     /** Held strongly until the coordinator takes the transfer in, and only weakly from then on. */
     val operation: S3Operation<*>,
-    /** The client that submitted it, whose credentials it runs with, even after that client is closed. */
+    /**
+     * The client that submitted it, whose credentials it runs with, even after that client is closed: the submit takes
+     * one of its users, which the transfer holds until its delivery (§5.16).
+     */
     val context: ServiceContext,
     /**
      * The record an earlier process saved, for a transfer rebuilt from it: the coordinator goes on from its revision,
-     * creation and order, and gives the machine `Bound` with [context] instead of `Start`. Only tests submit these:
-     * reattach builds its entries from the store's load, as Swift's does.
+     * creation and order, and gives the machine `Bound` with [context] instead of `Start`; its submit takes the user as
+     * a bind does, so a client the GC collected fails it closed too (D36). Only tests submit these: reattach builds its
+     * entries from the store's load, as Swift's does.
      */
     val rebuilt: TransferRecord? = null
 )
