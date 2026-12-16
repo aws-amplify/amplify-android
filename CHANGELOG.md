@@ -1,3 +1,25 @@
+## [Release 2.44.0](https://github.com/aws-amplify/amplify-android/releases/tag/release_v2.44.0)
+
+### Features
+- **all:**
+  - Update compileSdk to 37 ([#3548](https://github.com/aws-amplify/amplify-android/issues/3548))
+  - Increase Kotlin language version to 2.4.21 ([#3564](https://github.com/aws-amplify/amplify-android/issues/3564))
+  - Bump aws-sdk-kotlin from 1.5.123 to 1.9.47 ([#3565](https://github.com/aws-amplify/amplify-android/issues/3565))
+- **analytics:** Remove Pinpoint plugin implementations after end of support ([#3552](https://github.com/aws-amplify/amplify-android/issues/3552))
+- **auth:** Add experimental public API for Cognito user context data ([#3578](https://github.com/aws-amplify/amplify-android/issues/3578))
+
+### Bug Fixes
+- **core:**
+  - declare nullable terminal pagination values ([#3514](https://github.com/aws-amplify/amplify-android/issues/3514))
+  - declare lazy schema registration failures for Java callers ([#3503](https://github.com/aws-amplify/amplify-android/issues/3503))
+- **api:** report missing lazy model pages through the error callback ([#3505](https://github.com/aws-amplify/amplify-android/issues/3505))
+- **auth:**
+  - Use refreshed tokens for sign out ([#3563](https://github.com/aws-amplify/amplify-android/issues/3563))
+  - Treat credentials expiring within 2 minutes as expired ([#3575](https://github.com/aws-amplify/amplify-android/issues/3575))
+  - Stamp user context data with the time of each request ([#3577](https://github.com/aws-amplify/amplify-android/issues/3577))
+
+[See all changes between 2.43.0 and 2.44.0](https://github.com/aws-amplify/amplify-android/compare/release_v2.43.0...release_v2.44.0)
+
 ## [Release 2.43.0](https://github.com/aws-amplify/amplify-android/releases/tag/release_v2.43.0)
 
 ### Features
