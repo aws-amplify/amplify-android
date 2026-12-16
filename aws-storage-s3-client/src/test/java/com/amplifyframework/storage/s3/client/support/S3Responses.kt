@@ -49,6 +49,13 @@ internal fun s3Response(status: Int, body: String? = null, headers: Map<String, 
         body?.let { HttpBody.fromBytes(it.encodeToByteArray()) } ?: HttpBody.Empty
     )
 
+/** S3's 200 answer to a DeleteObjects, whose DeleteResult holds [elements] as given, raw line ends included. */
+internal fun s3DeleteResult(elements: String): HttpResponse = s3Response(
+    200,
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">" +
+        "$elements</DeleteResult>"
+)
+
 /**
  * A bodiless response whose header names keep the case they were sent in, as the OkHttp engine's adapter reports them;
  * the SDK's own Headers, which [s3Response] builds, reports every name in lowercase.

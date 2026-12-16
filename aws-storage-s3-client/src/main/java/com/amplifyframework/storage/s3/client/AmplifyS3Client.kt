@@ -183,11 +183,12 @@ class AmplifyS3Client internal constructor(
     ): Result<S3Item, AmplifyS3Exception> = removeShell(path, options)
 
     /**
-     * DeleteObjects per 1,000 keys, in order. Fails only when no batch's outcome is known: before any request (a
-     * closed client, the bucket, a path, a provider), or when the first batch fails as a whole, which may still have
-     * deleted some of its keys; a later batch's failure is in the result. A cancelled caller gets
-     * `CancellationException`, and earlier batches may be deleted: to keep the outcome, call it in
-     * `withContext(NonCancellable)`.
+     * DeleteObjects per 1,000 keys, in order, as given: S3 reports a missing object removed, and a path with a
+     * character XML 1.0 can't carry, such as U+0001, is a validation error, though [remove] can delete it. Fails only
+     * when no batch's outcome is known: before any request (a closed client, the bucket, a path, a provider), or when
+     * the first batch fails as a whole, which may still have deleted some of its keys; a later batch's failure is in
+     * the result. A cancelled caller gets `CancellationException`, though S3 may have removed the keys of the batch in
+     * flight and of every batch before it: to keep the outcome, call it in `withContext(NonCancellable)`.
      */
     suspend fun removeMany(
         paths: List<S3Path>,

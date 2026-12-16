@@ -13,8 +13,8 @@ through its Gen 2 `amplify_outputs.json`:
   credentials. Nothing signs in, so they are a guest's, and so is the identity ID it gives the client.
 - `AmplifyS3ClientConfiguration.fromAmplifyOutputs` reads the default bucket and region from the same file.
 - V2's suites share the bucket and run at the same time, so every object a test touches is under its own
-  `public/s3-client-integ/<UUID>/` (`TestPrefix`), and a test never lists or deletes outside it. A path built from the
-  guest's identity ID goes under the test's prefix too.
+  `public/s3-client-integ/<UUID>/` (`TestPrefix`), and a test never lists outside it and removes nothing outside it. A
+  path built from the guest's identity ID goes under the test's prefix too.
 
 When `amplify_outputs.json` is missing, every test skips (JUnit `assumeTrue`), so the suite compiles and runs without
 it; when the file is there but can't be used, the tests fail.
@@ -60,9 +60,10 @@ Each test runs in a new process with its app data cleared, so each one configure
   hold.
 - Put every object under a `TestPrefix.create()`, and run the test's requests inside its `cleaningUp`, which then
   deletes whatever is under the prefix. It cleans up after a failure too, a cancelled or timed-out test included, within
-  30 seconds. A test may read a key outside its prefix only where nothing can be stored, as
-  `getPropertiesOfAMissingKeyInAnotherIdentitysPrivateAreaIsAccessDenied` reads the private area of an identity ID
-  that no one has.
+  30 seconds. A test may read a key outside its prefix, or try to remove one, only at a random key where nothing can
+  be stored and the guest may not delete: `getPropertiesOfAMissingKeyInAnotherIdentitysPrivateAreaIsAccessDenied`
+  reads the private area of an identity ID that no one has, and `aKeyTheGuestMayNotRemoveIsAFailure` tries a key under
+  `protected/`.
 - Poll with `Await` instead of sleeping. A run that can't show what it tests, such as a transfer that ends before it
   can be paused, skips with `assumeTrue` instead of failing.
 - The whole suite must finish within Device Farm's 30-minute job timeout (`scripts/run_test_in_devicefarm.sh`).

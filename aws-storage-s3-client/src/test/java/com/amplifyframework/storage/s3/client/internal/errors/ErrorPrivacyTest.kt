@@ -43,6 +43,7 @@ import com.amplifyframework.storage.s3.client.internal.client.pathResolver
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.S3Call
 import com.amplifyframework.storage.s3.client.support.javaNull
+import com.amplifyframework.storage.s3.client.support.s3DeleteResult
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.testClient
@@ -250,6 +251,25 @@ class ErrorPrivacyTest {
         )
         return client.remove(S3Path.fromIdentityId { "private/$it/photo.jpg" }).shouldBeFailure().error
     }
+
+    // removeMany's failure for [path], the private key built from the identity ID unless a source passes its own, on a
+    // client whose SDK calls never retry and whose engine answers its one batch with [answer].
+    private suspend fun removeManyFailure(
+        path: S3Path = S3Path.fromIdentityId { "private/$it/photo.jpg" },
+        answer: suspend (HttpRequest) -> HttpResponse = { s3DeleteResult("") }
+    ): AmplifyS3Exception {
+        val client = testClient(
+            engine = CapturingHttpEngine(answer),
+            options = AmplifyS3ClientOptions {
+                identityIdProvider = IdentityIdProvider { identityId }
+                configureClient { retryStrategy { maxAttempts = 1 } }
+            }
+        )
+        return client.removeMany(listOf(path)).shouldBeFailure().error
+    }
+
+    // A key with U+0001, which removeMany refuses; its text names the code point, never the key.
+    private val notXmlKey = "private/$identityId/photo\u0001.jpg"
 
     // A list of a prefix that [build] makes from the identity ID; the error must show neither the ID nor the prefix.
     private fun identityPrefix(name: String, build: (identityId: String) -> String): Source {
@@ -509,6 +529,28 @@ class ErrorPrivacyTest {
         Source("remove's NoSuchBucket, whose message names the key", "cannot be removed") {
             removeFailure {
                 s3Response(404, s3ErrorXml("NoSuchBucket", "The bucket is gone, so $key cannot be removed"))
+            }
+        },
+        // removeMany: S3's errors for a first batch that fails as a whole, its XML check and its response's own check.
+        Source("removeMany's AccessDenied, whose message names the principal and the object's ARN", "not authorized") {
+            removeManyFailure {
+                s3Response(403, s3ErrorXml("AccessDenied", accessDeniedMessage.replace("GetObject", "DeleteObject")))
+            }
+        },
+        Source("removeMany's SlowDown, whose message names the key", "request rate") {
+            removeManyFailure { s3Response(503, s3ErrorXml("SlowDown", "Please reduce your request rate for $key")) }
+        },
+        Source("a removeMany key that XML 1.0 can't carry", null, cause = Cause.NONE, given = { listOf(notXmlKey) }) {
+            removeManyFailure(S3Path.fromString(notXmlKey))
+        },
+        Source(
+            "a removeMany response with an entry without a key, beside the key's",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(key) }
+        ) {
+            removeManyFailure {
+                s3DeleteResult("<Deleted><Key>$key</Key></Deleted><Deleted><DeleteMarker>true</DeleteMarker></Deleted>")
             }
         },
         // Bucket resolution: the client's own errors, with nothing underneath.
