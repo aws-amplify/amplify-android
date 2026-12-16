@@ -215,8 +215,6 @@ echo "============================================================"
 echo "[RUN_IN_DEVICEFARM] Final result for $module_name: $final_result"
 echo "============================================================"
 
-# The report script needs boto3, which the CodeBuild Python install does not guarantee.
-python3 -m pip install --quiet boto3
 ./scripts/python/generate_df_testrun_report.py \
   -r "$run_arn" \
   -m "$module_name" \

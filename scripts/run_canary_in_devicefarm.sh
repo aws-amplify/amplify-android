@@ -212,8 +212,6 @@ echo "============================================================"
 echo "[RUN_IN_DEVICEFARM] Final canary result for $module_name: $final_result"
 echo "============================================================"
 
-# The report script needs boto3, which the CodeBuild Python install does not guarantee.
-python3 -m pip install --quiet boto3
 ./scripts/generate_df_testrun_report --run_arn="$run_arn" --module_name="$module_name" --pr="$CODEBUILD_SOURCE_VERSION" --output_path="build/allTests/$module_name/"
 
 if [ "$final_result" = "PASSED" ]; then
