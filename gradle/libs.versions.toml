@@ -39,6 +39,7 @@ kotlin-serialization = "1.13.0"
 kover = "0.9.11"
 ktlint = "14.2.0"
 licensee = "1.14.1"
+lincheck = "4.0"
 # The Lint tooling artifacts share AGP's release train with a major version 23 higher, so this must
 # be bumped alongside `agp`. Enforced by a check in lint-rules/build.gradle.kts.
 lint = "32.4.1"
@@ -149,6 +150,7 @@ test-kotlin-coroutines = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-te
 test-kotlin-junit = { module = "org.jetbrains.kotlin:kotlin-test-junit", version.ref="kotlin" }
 test-kotlin-kotlinTest = { module = "org.jetbrains.kotlin:kotlin-test", version.ref="kotlin" }
 test-kotlin-reflection = { module = "org.jetbrains.kotlin:kotlin-reflect", version.ref="kotlin" }
+test-lincheck = { module = "org.jetbrains.lincheck:lincheck", version.ref = "lincheck" }
 test-mockito-core = { module = "org.mockito:mockito-core", version.ref = "mockito" }
 test-mockito-inline = { module = "org.mockito:mockito-inline", version.ref = "mockito-inline" }
 test-mockk = { module = "io.mockk:mockk", version.ref = "mockk" }

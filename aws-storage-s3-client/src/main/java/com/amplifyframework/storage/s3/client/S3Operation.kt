@@ -16,51 +16,66 @@ package com.amplifyframework.storage.s3.client
 
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.foundation.result.Result
+import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferHandle
+import com.amplifyframework.storage.s3.client.internal.keepAlive
 import kotlinx.coroutines.flow.Flow
 
 /**
  * A handle onto one transfer: its one result, a progress flow and ordered controls; thread-safe, no public
- * constructor. While it is referenced, `listTransfers` returns this same instance for its transfer.
+ * constructor. While it is referenced, `listTransfers` returns this same instance for its transfer; a pending
+ * `result()` or a `progress` flow, held or collected, keeps it referenced.
  */
 @ExperimentalAmplifyApi
 class S3Operation<T : Any> internal constructor(private val handle: TransferHandle<T>) {
     /** Identifies the transfer: an opaque UUID string, the same after a process restart; don't parse it. */
     val transferId: String
-        get() = handle.id
+        get() = handle.id.value
 
     /**
      * The latest snapshot, then each change, completing after the terminal one; conflated, so a slow collector skips
      * ahead but always gets the terminal snapshot; collected after the end, just that. Collecting doesn't count as
-     * delivery: a finished transfer's result is kept, for at most 7 days, until a `result()` call returns it or
-     * `listTransfers` hands it out, once.
+     * delivery: a finished uploadFile, uploadData or downloadFile result is kept, for at most 7 days, until a
+     * `result()` call returns it or `listTransfers` hands it out, once.
      */
     val progress: Flow<S3TransferProgress>
-        get() = handle.progress
+        get() = handle.progress(owner = this)
 
     /** The latest snapshot's state. */
     val state: S3TransferState
         get() = handle.state
 
     /**
-     * Suspends until the transfer's one result; once known, every call returns it at once. After [cancel], unless the
-     * transfer finishes first, it is a failure with [AmplifyS3CancelledException]; a cancelled caller gets
-     * `CancellationException` and the transfer goes on.
+     * Suspends until the transfer's one result; from the terminal snapshot on, every call returns it at once, even in a
+     * cancelled coroutine. After [cancel], unless the transfer finishes first, it is a failure with
+     * [AmplifyS3CancelledException]. A caller cancelled while it waits gets `CancellationException`, and the transfer
+     * goes on, though a downloadData whose operation nothing else references is cancelled once the GC notices.
      */
-    suspend fun result(): Result<T, AmplifyS3Exception> = handle.result()
+    suspend fun result(): Result<T, AmplifyS3Exception> {
+        val result = handle.result()
+        // Not a tail call: this frame holds the operation while the result is pending, so the GC can't release it.
+        keepAlive(this)
+        return result
+    }
 
     /**
      * Asks the transfer to pause; returns at once; `state` shows PAUSED once it has, unless it was already completing.
      * Idempotent; calls apply in call order across threads; no-op after the result.
      */
-    fun pause() = handle.pause()
+    fun pause() {
+        handle.command(TransferCommand.PAUSE)
+    }
 
     /** Asks a paused transfer to resume; returns at once; idempotent; in call order; no-op after the result. */
-    fun resume() = handle.resume()
+    fun resume() {
+        handle.command(TransferCommand.RESUME)
+    }
 
     /**
      * Asks the transfer to cancel; returns at once; unless it finishes first, `result()` is then a failure with
      * [AmplifyS3CancelledException]; idempotent; in call order; no-op after the result.
      */
-    fun cancel() = handle.cancel()
+    fun cancel() {
+        handle.command(TransferCommand.CANCEL)
+    }
 }
