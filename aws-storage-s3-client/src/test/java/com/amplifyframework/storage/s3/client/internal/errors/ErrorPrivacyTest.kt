@@ -57,16 +57,21 @@ import com.amplifyframework.storage.s3.client.S3StallTimeout
 import com.amplifyframework.storage.s3.client.S3SubpathStrategy
 import com.amplifyframework.storage.s3.client.S3UploadFileOptions
 import com.amplifyframework.storage.s3.client.S3UploadResult
+import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
 import com.amplifyframework.storage.s3.client.internal.coordinator.CoordinatorErrors
 import com.amplifyframework.storage.s3.client.internal.coordinator.EffectOutcome
 import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
+import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
 import com.amplifyframework.storage.s3.client.internal.coordinator.perform
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.DownloadErrors
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.internal.machines.MultipartUpload
+import com.amplifyframework.storage.s3.client.internal.machines.MultipartUploadMachine
+import com.amplifyframework.storage.s3.client.internal.machines.PartSource
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
@@ -76,6 +81,7 @@ import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
 import com.amplifyframework.storage.s3.client.internal.transport.DataSink
@@ -88,6 +94,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
 import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
+import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
 import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
@@ -104,14 +111,19 @@ import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PU
 import com.amplifyframework.storage.s3.client.support.FileDownloadSubmitted
 import com.amplifyframework.storage.s3.client.support.JvmDownloadFiles
 import com.amplifyframework.storage.s3.client.support.JvmFileInspector
+import com.amplifyframework.storage.s3.client.support.MultipartFixture
+import com.amplifyframework.storage.s3.client.support.MultipartFixture.PART_SIZE
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
 import com.amplifyframework.storage.s3.client.support.S3Call
 import com.amplifyframework.storage.s3.client.support.ScriptedMachine
 import com.amplifyframework.storage.s3.client.support.Submitted
 import com.amplifyframework.storage.s3.client.support.TestDriver
 import com.amplifyframework.storage.s3.client.support.TestTransferMachine
+import com.amplifyframework.storage.s3.client.support.answer
 import com.amplifyframework.storage.s3.client.support.asThrown
 import com.amplifyframework.storage.s3.client.support.failed
+import com.amplifyframework.storage.s3.client.support.finishedError
+import com.amplifyframework.storage.s3.client.support.give
 import com.amplifyframework.storage.s3.client.support.javaNull
 import com.amplifyframework.storage.s3.client.support.moves
 import com.amplifyframework.storage.s3.client.support.putSucceeds
@@ -1371,6 +1383,25 @@ class ErrorPrivacyTest {
             listOf(key)
         }) {
             UploadMachine.otherAnswer()
+        },
+        // The multipart upload machine's errors, for an upload of the private key from a file the app keeps: its own,
+        // and the transport's two for a Create or a part answered without its result, which its guards raise too.
+        multipartFailure("a file too large for a multipart upload", size = 10_000 * PART_SIZE * 1_024 + 1) {
+            it.give(TransferEvent.Start)
+        },
+        multipartFailure("a multipart upload cancelled while its Create is in flight") {
+            it.give(TransferEvent.Start, TransferEvent.Resolved(key), TransferEvent.Command(TransferCommand.CANCEL))
+            it.answer(AttemptOutcome.Created("mpu-1"))
+        },
+        multipartFailure("a multipart upload S3 created without an upload ID") {
+            it.give(TransferEvent.Start, TransferEvent.Resolved(key))
+            it.answer(AttemptOutcome.Created(""))
+        },
+        multipartFailure("a part S3 took without an ETag") {
+            it.uploadFirstPart(AttemptOutcome.UploadPart(""))
+        },
+        multipartFailure("a part's answer to a request the upload didn't send") {
+            it.uploadFirstPart(AttemptOutcome.Put(PutOutcome("\"etag\"", null)))
         }
     )
 
@@ -1467,6 +1498,42 @@ class ErrorPrivacyTest {
         val client = testClient(engine = CapturingHttpEngine { response })
         val own = client.core.context.clients.client("us-east-1", accelerate = false)
         return shouldThrow<Exception> { S3Call.PUT.send(own, key) }.asThrown()
+    }
+
+    // The error a multipart upload of the private key, from a file under the app's files, finishes with once [drive]
+    // has given it its events; the error must show neither.
+    private fun multipartFailure(
+        name: String,
+        size: Long = 2 * PART_SIZE,
+        drive: (MultipartUploadMachine) -> List<TransferAction>
+    ): Source {
+        val file = File("$localPath/photo.jpg")
+        return Source(name, null, cause = Cause.NONE, given = { listOf(key, file.path) }) {
+            val upload = MultipartUpload(
+                id = TransferId.random(),
+                kind = TransferKind.UPLOAD_FILE,
+                path = S3Path.fromString(key),
+                scope = ScopeKey.of("my-app-bucket", "us-east-1"),
+                accelerate = false,
+                contentType = UploadHeaders.DEFAULT_CONTENT_TYPE,
+                metadata = emptyMap(),
+                sse = null,
+                stallTimeout = null,
+                source = PartSource.OfFile(file, MultipartFixture.identity(size)),
+                partSize = PART_SIZE
+            )
+            checkNotNull(finishedError(drive(MultipartUploadMachine(upload, watchdog = null))))
+        }
+    }
+
+    // Creates the upload, then answers its first part's attempt with [outcome].
+    private fun MultipartUploadMachine.uploadFirstPart(outcome: AttemptOutcome): List<TransferAction> {
+        give(TransferEvent.Start, TransferEvent.Resolved(this@ErrorPrivacyTest.key))
+        answer(AttemptOutcome.Created("mpu-1"))
+        give(TransferEvent.Saved(WriteReason.UPLOAD_ID))
+        val slot = checkNotNull(want)
+        give(TransferEvent.SlotGranted(slot))
+        return give(TransferEvent.AttemptEnded(slot, outcome, countable = true))
     }
 
     @Test

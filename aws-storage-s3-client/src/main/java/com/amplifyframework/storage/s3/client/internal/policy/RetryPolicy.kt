@@ -51,6 +51,9 @@ import kotlinx.coroutines.TimeoutCancellationException
  *   retry is signed that far off and fails too (spike J4.3b);
  * - with no response from an attempt that wasn't countable (G2): not counted and never failing, equal jitter, half to
  *   all of the bound, as Swift's connectivity tier draws it;
+ * - a multipart upload's Complete counts every counted failure that may pass, throttling included, against one count of
+ *   1 + 9 attempts, each backoff half to all of its bound, 45.75 to 91.5 s in all, as Swift's `completeDecision`, and
+ *   its expired credentials, clock skew and uncounted failures are as any request's;
  * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error. A
  *   certificate a TLS check refused is permanent, as in Swift for the default checks' refusals, and also for a check
  *   set in `configureClient`, such as a certificate pinner, which Swift's data requests never apply.
@@ -74,12 +77,14 @@ internal class RetryPolicy(private val random: Random) {
             RetryDecision.RetryNow
         }
         RetryClass.EXPIRED_CREDENTIALS -> if (budget.expiredCredentialsRetried) {
-            transient(failure, action, budget)
+            counted(failure, action, budget)
         } else {
             budget.expiredCredentialsRetried = true
             RetryDecision.RetryNow
         }
-        RetryClass.THROTTLED -> {
+        RetryClass.THROTTLED -> if (action == S3Action.COMPLETE_MULTIPART) {
+            completeRetry(failure, action, budget)
+        } else {
             budget.throttled += 1
             if (budget.throttled > THROTTLED_RETRIES) {
                 fail(failure, action)
@@ -88,9 +93,9 @@ internal class RetryPolicy(private val random: Random) {
             }
         }
         // A deterministic defect spends a budget instead of retrying for 7 days (§5.5).
-        RetryClass.TRANSIENT, RetryClass.FOREIGN_CANCELLATION -> transient(failure, action, budget)
+        RetryClass.TRANSIENT, RetryClass.FOREIGN_CANCELLATION -> counted(failure, action, budget)
         RetryClass.NO_RESPONSE, RetryClass.CREDENTIALS_UNREACHABLE -> if (countable) {
-            transient(failure, action, budget)
+            counted(failure, action, budget)
         } else {
             budget.uncounted += 1
             RetryDecision.RetryAfter(equalJitter(backoffBound(budget.uncounted)), counted = false)
@@ -100,10 +105,25 @@ internal class RetryPolicy(private val random: Random) {
         RetryClass.LOCAL_FILE, RetryClass.UNKNOWN -> fail(failure, action)
     }
 
+    // A counted failure that may pass: the transient tier, or a Complete's own count.
+    private fun counted(failure: AttemptOutcome.Failed, action: S3Action, budget: RetryBudget): RetryDecision =
+        if (action == S3Action.COMPLETE_MULTIPART) {
+            completeRetry(failure, action, budget)
+        } else {
+            transient(failure, action, budget)
+        }
+
     private fun transient(failure: AttemptOutcome.Failed, action: S3Action, budget: RetryBudget): RetryDecision {
         budget.transient += 1
         if (budget.transient > TRANSIENT_RETRIES) return fail(failure, action)
         return RetryDecision.RetryAfter(jitter(backoffBound(budget.transient)), counted = true)
+    }
+
+    // Swift's completeDecision: one count, its backoffs equal jitter, so a short loss of the network doesn't spend it.
+    private fun completeRetry(failure: AttemptOutcome.Failed, action: S3Action, budget: RetryBudget): RetryDecision {
+        budget.transient += 1
+        if (budget.transient > COMPLETE_RETRIES) return fail(failure, action)
+        return RetryDecision.RetryAfter(equalJitter(backoffBound(budget.transient)), counted = true)
     }
 
     // Full jitter: a random time from 0 up to, not including, the bound.
@@ -120,6 +140,12 @@ internal class RetryPolicy(private val random: Random) {
 
         /** Retries after throttling: 1 + 7 attempts, enough doublings to reach [MAXIMUM_DELAY]. */
         const val THROTTLED_RETRIES = 7
+
+        /**
+         * Retries of a multipart upload's Complete after counted failures that may pass, throttling included: 1 + 9,
+         * whose equal-jitter backoffs wait 45.75 to 91.5 s in all, as Swift's `maximumCompleteAttempts`.
+         */
+        const val COMPLETE_RETRIES = 9
 
         /** Immediate retries after clock skew, not counted: a held request's hold is learned as skew (J4.3b). */
         const val CLOCK_SKEW_RETRIES = 2
@@ -288,12 +314,12 @@ internal enum class RetryClass {
     /** A 400 `ExpiredToken` or `TokenRefreshRequired`: retried once at once, uncounted, then transient. */
     EXPIRED_CREDENTIALS,
 
-    /** A 429, or the code `SlowDown` or `Throttling`, whatever the status: 1 + 7 attempts. */
+    /** A 429, or the code `SlowDown` or `Throttling`, whatever the status: 1 + 7 attempts; a Complete's 1 + 9. */
     THROTTLED,
 
     /**
      * 408, 500, 502, 503 and 504, `RequestTimeout`, `InternalError`, `ServiceUnavailable`, `OperationAborted`, a 200
-     * carrying an error, and a 2xx that couldn't be parsed: 1 + 3 attempts.
+     * carrying an error, and a 2xx that couldn't be parsed: 1 + 3 attempts; a Complete's 1 + 9.
      */
     TRANSIENT,
 
@@ -336,7 +362,10 @@ internal enum class RetryClass {
  * its `deepCopy`, and starts a new one at a resume (D42).
  */
 internal data class RetryBudget(
-    /** Counted transient failures, no-response and credentials-provider ones included. */
+    /**
+     * Counted transient failures, no-response and credentials-provider ones included; for a multipart upload's
+     * Complete, every counted failure, throttled ones too.
+     */
     var transient: Int = 0,
     /** Throttled failures. */
     var throttled: Int = 0,

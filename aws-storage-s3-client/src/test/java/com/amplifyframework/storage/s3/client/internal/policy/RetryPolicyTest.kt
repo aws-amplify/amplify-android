@@ -247,6 +247,82 @@ class RetryPolicyTest {
     }
 
     @Test
+    fun `a Complete counts its failures that may pass, throttling included, against one count of 1 + 9`() {
+        // Given: a Complete's fresh budget, and failures that may pass: S3's 503 SlowDown, a 500, a counted timeout,
+        // a 408 and S3's 400 RequestTimeout
+        val budget = RetryBudget()
+        val failures = listOf(
+            failed(s3Failure(503, "SlowDown")),
+            failed(s3Failure(500)),
+            failed(socketTimeout()),
+            failed(s3Failure(408)),
+            failed(s3Failure(400, "RequestTimeout"))
+        )
+
+        // When: nine countable attempts fail with them in turn, and a tenth with a 503 SlowDown
+        val decisions = List(9) { policy.decide(failures[it % 5], S3Action.COMPLETE_MULTIPART, true, budget) }
+        val last = policy.decide(failures[0], S3Action.COMPLETE_MULTIPART, countable = true, budget)
+
+        // Then: as Swift's completeDecision, each of the nine is retried after half to all of its bound, three
+        // quarters at a jitter of one half, from 0.375 s to the 15 s of the 20 s cap, all counted in one count, the
+        // request timeouts too; the tenth fails with its mapped error
+        decisions.map { it.delay() } shouldContainExactly
+            listOf(0.375, 0.75, 1.5, 3.0, 6.0, 12.0, 15.0, 15.0, 15.0).map { (it * second).toLong() }
+        decisions.forEach { (it as RetryDecision.RetryAfter).counted shouldBe true }
+        val error = last.shouldBeInstanceOf<RetryDecision.Fail>().error
+        error.shouldBeInstanceOf<AmplifyS3ServiceException>().statusCode shouldBe 503
+        budget shouldBe RetryBudget(transient = 10)
+    }
+
+    @Test
+    fun `a Complete waits at least 45 s to fail, and its free, uncounted and permanent failures are any request's`() {
+        // Given: a Complete's fresh budgets, RNGs that return 0 and 0.999, and an expired token, clock skew, no
+        // network and, on the device, an untrusted certificate (spike S10)
+        val lowest = RetryPolicy(fixedRandom(0.0))
+        val highest = RetryPolicy(fixedRandom(0.999))
+        val leastBudget = RetryBudget()
+        val mostBudget = RetryBudget()
+        val freeBudget = RetryBudget()
+        val uncountedBudget = RetryBudget()
+        val refusedBudget = RetryBudget()
+        val complete = S3Action.COMPLETE_MULTIPART
+
+        // When: nine attempts fail with a 500 against each of the first two budgets; then an expired token twice and
+        // clock skew three times; 50 attempts find no network, none countable; and one's certificate is refused, in
+        // the foreground and in the background
+        val least = List(9) { lowest.decide(failed(s3Failure(500)), complete, true, leastBudget) }
+        val most = List(9) { highest.decide(failed(s3Failure(500)), complete, true, mostBudget) }
+        val expired = List(2) { policy.decide(failed(s3Failure(400, "ExpiredToken")), complete, true, freeBudget) }
+        val skew = failed(s3Failure(403, "RequestTimeTooSkewed"))
+        val skewed = List(3) { policy.decide(skew, complete, true, freeBudget) }
+        val uncounted = List(50) { policy.decide(failed(unknownHost()), complete, false, uncountedBudget) }
+        val untrusted = failed(DeviceFailures.untrusted)
+        val refused = listOf(true, false).map { countable ->
+            policy.decide(untrusted, complete, countable, refusedBudget)
+        }
+
+        // Then: the nine waits take 45.75 s at the least and just under 91.5 s at the most; an expired token is
+        // retried once at once, uncounted, then counts in the Complete's count, waiting 0.375 s; clock skew is retried
+        // twice at once, then fails as access denied (D42); uncountable failures never count or fail (D43); a refused
+        // certificate fails it at once with its text, counting nothing, as Swift's completeDecision fails a permanent
+        // failure
+        least.sumOf { it.delay()!! } shouldBe 45 * second + 3 * second / 4
+        most.sumOf { it.delay()!! } shouldBeLessThan 91 * second + second / 2
+        expired[0] shouldBe RetryDecision.RetryNow
+        expired[1].delay() shouldBe 3 * second / 8
+        skewed.take(2) shouldContainExactly listOf(RetryDecision.RetryNow, RetryDecision.RetryNow)
+        skewed[2].shouldBeInstanceOf<RetryDecision.Fail>().error.shouldBeInstanceOf<AmplifyS3AccessDeniedException>()
+        freeBudget shouldBe RetryBudget(transient = 1, expiredCredentialsRetried = true, clockSkewRetries = 2)
+        uncounted.forEach { (it as RetryDecision.RetryAfter).counted shouldBe false }
+        uncountedBudget shouldBe RetryBudget(uncounted = 50)
+        refused.forEach {
+            it.shouldBeInstanceOf<RetryDecision.Fail>().error.message shouldBe
+                "The server's TLS certificate could not be trusted."
+        }
+        refusedBudget shouldBe RetryBudget()
+    }
+
+    @Test
     fun `a failure with no response counts only when its attempt was countable, else it never fails`() {
         // Given: a fresh budget
         val budget = RetryBudget()

@@ -30,7 +30,8 @@ import java.io.File
  * or RNG. Its rules:
  * - it returns exactly one [TransferAction.Finish] in its life; from then on its state is terminal and it absorbs every
  *   event (T1, T2);
- * - a transfer that wrote a record writes its terminal one before its Finish, and nothing after it (T3);
+ * - a transfer that wrote a record writes its terminal one before its Finish, and after it only its terminal one
+ *   again, as a multipart upload does as it finishes, with what it learned since the outcome was decided (T3);
  * - every attempt has a new [AttemptTag], and an event of any other attempt is stale (T5);
  * - [progress]'s bytes never decrease, across a resume, a restart or a rebuild (T9).
  */
