@@ -45,10 +45,10 @@ import kotlin.coroutines.cancellation.CancellationException
  */
 internal object S3ErrorMapper {
     /**
-     * The error for [error], which an SDK call for [action] threw. [providerFailure], what the app's credentials
-     * provider threw in its last call, if it failed, wins, as in Swift's perform; then an [AmplifyS3Exception] passes
-     * through and a [CancellationException] is rethrown. Check that the caller is still active first: a cancelled
-     * caller's cancellation wins over all of them.
+     * The error for [error], which an SDK call for [action] threw; [action] also picks a 403's suggestion.
+     * [providerFailure], what the app's credentials provider threw in its last call, if it failed, wins, as in Swift's
+     * perform; then an [AmplifyS3Exception] passes through and a [CancellationException] is rethrown. Check that the
+     * caller is still active first: a cancelled caller's cancellation wins over all of them.
      */
     fun map(error: Exception, action: S3Action, providerFailure: Throwable? = null): AmplifyS3Exception = when {
         providerFailure != null -> credentials(providerFailure)
@@ -66,7 +66,7 @@ internal object S3ErrorMapper {
                 "sets.",
             RedactedCause(error)
         )
-        else -> S3ResponseDetails.of(error)?.let { response(it, error) }
+        else -> S3ResponseDetails.of(error)?.let { response(it, error, action) }
             ?: withoutResponse(error)
             ?: AmplifyS3UnknownException("The client could not ${action.phrase}.", Text.RETRY, RedactedCause(error))
     }
@@ -125,12 +125,13 @@ internal object S3ErrorMapper {
     }
 
     // S3's responses: an unreadable body, then the codes that say more than their status, then the status.
-    private fun response(details: S3ResponseDetails, error: Exception): AmplifyS3Exception = if (details.isUnreadable) {
-        AmplifyS3UnknownException(Text.UNREADABLE_RESPONSE, Text.RETRY_LATER, RedactedCause(error))
-    } else {
-        val reply = Reply(details, RedactedCause(error))
-        byCode(details, reply) ?: byStatus(details, reply)
-    }
+    private fun response(details: S3ResponseDetails, error: Exception, action: S3Action): AmplifyS3Exception =
+        if (details.isUnreadable) {
+            AmplifyS3UnknownException(Text.UNREADABLE_RESPONSE, Text.RETRY_LATER, RedactedCause(error))
+        } else {
+            val reply = Reply(details, RedactedCause(error))
+            byCode(details, reply) ?: byStatus(details, reply, action)
+        }
 
     private fun byCode(details: S3ResponseDetails, reply: Reply): AmplifyS3Exception? {
         val summary = details.summary
@@ -167,7 +168,7 @@ internal object S3ErrorMapper {
         }
     }
 
-    private fun byStatus(details: S3ResponseDetails, reply: Reply): AmplifyS3Exception {
+    private fun byStatus(details: S3ResponseDetails, reply: Reply, action: S3Action): AmplifyS3Exception {
         val summary = details.summary
         val status = details.statusCode
         return when {
@@ -186,12 +187,9 @@ internal object S3ErrorMapper {
                 } else {
                     ""
                 }
-                reply.accessDenied(
-                    "S3 denied access. $summary",
-                    "Check that the IAM policy of the credentials, and the bucket policy, allow this action on this " +
-                        "path. S3 also answers 403 for an object that does not exist when the credentials cannot " +
-                        "list the bucket.$noCode"
-                )
+                // S3 answers an allowed delete of a missing key with success, so only a read's 403 can mean one.
+                val denied = if (action in deletes) Text.DELETE_DENIED else Text.DENIED
+                reply.accessDenied("S3 denied access. $summary", denied + noCode)
             }
             status == 400 && details.errorCode == null -> reply.service(
                 "S3 refused the request. $summary${regionSentence(details)}",
@@ -338,7 +336,17 @@ internal object S3ErrorMapper {
     /** The statuses that a later retry may not get. */
     private val transientStatuses = setOf(408, 429, 500, 502, 503, 504)
 
+    /** The actions that delete objects, whose 403 gets a delete's suggestion. */
+    private val deletes = setOf(S3Action.REMOVE, S3Action.REMOVE_MANY)
+
     private object Text {
+        const val DENIED =
+            "Check that the IAM policy of the credentials, and the bucket policy, allow this action on this path. S3 " +
+                "also answers 403 to a read of an object that does not exist when the credentials cannot list the " +
+                "bucket."
+        const val DELETE_DENIED =
+            "Check that the IAM policy of the credentials, and the bucket policy, allow s3:DeleteObject on this " +
+                "path. A missing object is not the cause: S3 answers an allowed delete of one with success."
         const val RETRY = "Retry the operation."
         const val RETRY_LATER = "This is usually temporary. Retry the operation later."
         const val UNREADABLE_RESPONSE = "S3's response could not be read."

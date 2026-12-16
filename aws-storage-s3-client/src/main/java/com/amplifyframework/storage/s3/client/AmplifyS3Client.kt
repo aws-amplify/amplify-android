@@ -172,7 +172,11 @@ class AmplifyS3Client internal constructor(
         options: S3ListAllOptions = S3ListAllOptions.defaults()
     ): Result<S3ListAllResult, AmplifyS3Exception> = listAllShell(path, options)
 
-    /** One DeleteObject; a missing object is success; the item carries the delete marker's version ID, if any. */
+    /**
+     * One DeleteObject; a missing object is success, as S3 answers it. The item holds the key and, in a versioned
+     * bucket, the version ID of the delete marker S3 adds. A cancelled caller gets `CancellationException`, though S3
+     * may have removed the object: to keep the outcome, call it in `withContext(NonCancellable)`.
+     */
     suspend fun remove(
         path: S3Path,
         options: S3RemoveOptions = S3RemoveOptions.defaults()

@@ -242,6 +242,15 @@ class ErrorPrivacyTest {
         listBody("<IsTruncated>true</IsTruncated><NextContinuationToken>$token</NextContinuationToken>")
     )
 
+    // remove's failure for the private key, built from the identity ID, whose engine answers with [answer].
+    private suspend fun removeFailure(answer: suspend (HttpRequest) -> HttpResponse): AmplifyS3Exception {
+        val client = testClient(
+            engine = CapturingHttpEngine(answer),
+            options = AmplifyS3ClientOptions { identityIdProvider = IdentityIdProvider { identityId } }
+        )
+        return client.remove(S3Path.fromIdentityId { "private/$it/photo.jpg" }).shouldBeFailure().error
+    }
+
     // A list of a prefix that [build] makes from the identity ID; the error must show neither the ID nor the prefix.
     private fun identityPrefix(name: String, build: (identityId: String) -> String): Source {
         val seen = mutableListOf<String>()
@@ -490,6 +499,17 @@ class ErrorPrivacyTest {
                 truncatedPage("token-2"),
                 s3Response(503, s3ErrorXml("SlowDown", "Please reduce your request rate for private/$identityId/"))
             )
+        },
+        // remove: S3's errors for the DELETE, a 403 with the delete's own suggestion among them.
+        Source("remove's AccessDenied, whose message names the principal and the object's ARN", "not authorized") {
+            removeFailure {
+                s3Response(403, s3ErrorXml("AccessDenied", accessDeniedMessage.replace("GetObject", "DeleteObject")))
+            }
+        },
+        Source("remove's NoSuchBucket, whose message names the key", "cannot be removed") {
+            removeFailure {
+                s3Response(404, s3ErrorXml("NoSuchBucket", "The bucket is gone, so $key cannot be removed"))
+            }
         },
         // Bucket resolution: the client's own errors, with nothing underneath.
         bucketReference("a fromOutputs name that buckets doesn't have", S3Bucket.fromOutputs("videos")),

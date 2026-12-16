@@ -566,9 +566,9 @@ class GetUrlTest {
                         AmplifyS3AccessDeniedException::class,
                         "S3 denied access. S3 returned HTTP 403 with no error code.",
                         "Check that the IAM policy of the credentials, and the bucket policy, allow this action on " +
-                            "this path. S3 also answers 403 for an object that does not exist when the credentials " +
-                            "cannot list the bucket. S3 sent no error code (a HEAD response never has one), so this " +
-                            "can also be a wrong device clock or rejected credentials.",
+                            "this path. S3 also answers 403 to a read of an object that does not exist when the " +
+                            "credentials cannot list the bucket. S3 sent no error code (a HEAD response never has " +
+                            "one), so this can also be a wrong device clock or rejected credentials.",
                         statusCode = 403
                     ),
                     "AmplifyS3AccessDeniedException, HTTP 403 with no error code, request REQHDR, cause " +
