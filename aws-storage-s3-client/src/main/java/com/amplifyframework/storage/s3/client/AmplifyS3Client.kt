@@ -162,7 +162,11 @@ class AmplifyS3Client internal constructor(
         options: S3ListOptions = S3ListOptions.defaults()
     ): Result<S3ListResult, AmplifyS3Exception> = listShell(path, options)
 
-    /** Every page under [path] until S3 sends no continuation token, in memory; any page failure fails the call. */
+    /**
+     * Reads every page for [path], a prefix used as given, as [list] does, until S3 sends no continuation token, and
+     * returns them together, held in memory; any page's failure fails the call. The pages are separate requests, so an
+     * object written or removed meanwhile may or may not be listed.
+     */
     suspend fun listAll(
         path: S3Path,
         options: S3ListAllOptions = S3ListAllOptions.defaults()
