@@ -6,6 +6,8 @@
 ./gradlew build
 ```
 
+Gradle needs the Android SDK location from `ANDROID_HOME` or from `sdk.dir` in `local.properties`. `local.properties` is gitignored, so a fresh clone or `git worktree` doesn't have one. Without either, every Gradle task fails with `SDK location not found`, and so does any git hook that runs Gradle, such as a pre-push check. In a new worktree, copy `local.properties` from the main checkout (or export `ANDROID_HOME`) before running Gradle or pushing. Never commit it.
+
 ## Project Coding Conventions & Patterns Summary
 
 ### Project Overview
