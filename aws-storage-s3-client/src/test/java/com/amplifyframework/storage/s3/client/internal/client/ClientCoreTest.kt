@@ -40,7 +40,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Test
 
 class ClientCoreTest {
-    private val core = ClientCore(mockk(), mockk(), ClientLifecycle(), ClientDependencies(logger = mockk()))
+    private val core = ClientCore(mockk(), mockk(), ClientLifecycle(), ClientDependencies(logger = mockk()), mockk())
     private val invalid = AmplifyS3ValidationException("The path is empty.", "Pass a key.")
 
     // A foreign error whose message names a local path, which no text or stack trace may repeat.

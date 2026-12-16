@@ -1,0 +1,102 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client.internal.coordinator
+
+import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
+import com.amplifyframework.storage.s3.client.S3Operation
+import com.amplifyframework.storage.s3.client.internal.TransferCommand
+import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
+import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
+import com.amplifyframework.storage.s3.client.internal.store.StoredTransfer
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
+import kotlinx.coroutines.CompletableDeferred
+
+/**
+ * Everything that reaches a coordinator: its pump applies each in inbox order, one at a time. The run gate's inputs
+ * come with the engine policy, the hold's with the hold work, and `listTransfers`' with that API.
+ */
+internal sealed interface CoordinatorInput {
+    /** A transfer API's new transfer. */
+    data class Submit(val request: TransferRequest) : CoordinatorInput
+
+    /** A client registered for the scope while the coordinator runs: a context for transfers no client submitted. */
+    data class Bind(val context: ServiceContext) : CoordinatorInput
+
+    /** A client was built for the scope: load the store, so transfers of an earlier launch resume (D50). */
+    data object WarmStart : CoordinatorInput
+
+    /** The store's records as load [epoch] read them, through the writer, in order with its writes. */
+    data class Loaded(val epoch: Int, val result: LoadResult) : CoordinatorInput
+
+    /** An operation's pause, resume or cancel, in the order the app called them. */
+    data class Command(val id: TransferId, val command: TransferCommand) : CoordinatorInput
+
+    /** A `result()` call returned transfer [id]'s result: delivered (D35), if its handle is the transfer's own. */
+    data class ResultTaken(val id: TransferId) : CoordinatorInput
+
+    /** Effect [id]'s one result. */
+    data class Effect(val id: EffectId, val outcome: EffectOutcome) : CoordinatorInput
+
+    /** Attempt [tag]'s counter changed. */
+    data class Progress(val tag: AttemptTag, val counter: ProgressCounter) : CoordinatorInput
+
+    /** The writer finished write [token], saved or not. */
+    data class Persisted(val token: StoreToken) : CoordinatorInput
+
+    /** Transfer [id]'s operation was collected. */
+    data class Released(val id: TransferId) : CoordinatorInput
+
+    /** Completes [done] once every write queued before it is acknowledged: `quiesce()`. */
+    data class Barrier(val done: CompletableDeferred<Unit>) : CoordinatorInput
+
+    /** Completes [reply] with what the coordinator holds now; tests only. */
+    data class Snapshot(val reply: CompletableDeferred<CoordinatorSnapshot>) : CoordinatorInput
+}
+
+/** A new transfer, as a transfer API submits it. */
+internal class TransferRequest(
+    val id: TransferId,
+    /** The kind its records are written as; null for a transfer that is never persisted: downloadData. */
+    val kind: TransferKind?,
+    val machine: TransferMachine,
+    val handle: HandleRef<*>,
+    /** Held strongly until the coordinator takes the transfer in, and only weakly from then on. */
+    val operation: S3Operation<*>,
+    /** The client that submitted it, whose credentials it runs with, even after that client is closed. */
+    val context: ServiceContext
+)
+
+/** Identifies one effect in its coordinator. */
+@JvmInline
+internal value class EffectId(val value: Long)
+
+/** Identifies one store write: the transfer it is of, and its number in its coordinator, from 1. */
+internal data class StoreToken(val transfer: TransferId, val write: Long)
+
+/** What a load read. */
+internal sealed interface LoadResult {
+    /** The store holds its file: these are its unsettled records, oldest first. */
+    data class Records(val transfers: List<StoredTransfer>) : LoadResult
+
+    /** The store keeps its records in memory for its life, so it has nothing of earlier launches. */
+    data class MemoryOnly(val reason: MemoryOnlyReason) : LoadResult
+
+    /** The store can't be opened or read now; the next need asks again. */
+    data class Unreadable(val error: AmplifyS3TransferException) : LoadResult
+}

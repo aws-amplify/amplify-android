@@ -1,0 +1,100 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client.internal.coordinator
+
+import android.content.Context
+import com.amplifyframework.foundation.logging.AmplifyLogging
+import com.amplifyframework.foundation.logging.Logger
+import com.amplifyframework.storage.s3.client.AmplifyS3Client
+import com.amplifyframework.storage.s3.client.internal.GcReleaseQueue
+import com.amplifyframework.storage.s3.client.internal.ReleaseQueue
+import com.amplifyframework.storage.s3.client.internal.TransferDelivery
+import com.amplifyframework.storage.s3.client.internal.client.EngineClock
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
+import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
+import com.amplifyframework.storage.s3.client.internal.store.TransferStore
+import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
+import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
+import com.amplifyframework.storage.s3.client.internal.transport.UnavailableTransport
+import java.io.File
+import kotlin.random.Random
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+
+/**
+ * What every coordinator of a runtime is built with: all of it injected (§5.3), so tests run the whole engine on one
+ * test dispatcher with virtual time and fakes.
+ */
+internal class EngineEnvironment(
+    val dispatchers: EngineDispatchers = EngineDispatchers(),
+    /** Where handles resume their waiters and collectors, never on the pump (T10). */
+    val delivery: TransferDelivery = TransferDelivery.shared,
+    val clock: EngineClock = EngineClock.Default,
+    /** The retry policy's jitter. */
+    val random: Random = Random.Default,
+    logger: Logger = AmplifyLogging.logger<AmplifyS3Client>(),
+    /**
+     * A scope's store, given the writer's lane, so the writer's calls don't switch threads; it opens nothing yet, and
+     * logs through [logger].
+     */
+    val stores: (scope: ScopeKey, writerLane: CoroutineDispatcher) -> TransferStore,
+    /**
+     * Where a scope's files go, its staging directory included. A call reads the app's directory, which creates it, so
+     * only effects make one. The default, for test engines that stage and sweep nothing, has no files.
+     */
+    val locations: (ScopeKey) -> TransferStoreLocation = { error("This engine keeps no files.") },
+    /** The transport a client context's transfers send through. */
+    val transports: (ServiceContext) -> TransferTransport = { UnavailableTransport },
+    /** A coordinator's own release queue, since a poll drains every release. */
+    val releaseQueues: () -> ReleaseQueue = ::GcReleaseQueue,
+    /** Runs an effect's body: a test seam, so a test can answer an effect whose body a later PR writes. */
+    val runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform
+) {
+    /** Where the engine logs, behind one guard: a sink of the app's that throws loses its log, and changes nothing. */
+    val logger: Logger = GuardedLogger.of(logger)
+
+    companion object {
+        /** The process's environment: each scope's store and files in [baseDirectory], else in `noBackupFilesDir`. */
+        fun production(
+            appContext: Context,
+            baseDirectory: File? = null,
+            clock: EngineClock = EngineClock.Default,
+            logger: Logger = AmplifyLogging.logger<AmplifyS3Client>()
+        ): EngineEnvironment {
+            // The stores log behind the coordinators' guard, since their warnings sit inside their opens and loads.
+            val guarded = GuardedLogger.of(logger)
+            return EngineEnvironment(
+                clock = clock,
+                logger = guarded,
+                stores = { scope, lane ->
+                    SQLiteTransferStore.create(appContext, baseDirectory, scope, lane, clock, guarded)
+                },
+                locations = { scope ->
+                    TransferStoreLocation(TransferStoreLocation.directory(appContext, baseDirectory), scope.hash16)
+                }
+            )
+        }
+    }
+}
+
+/**
+ * The dispatchers a coordinator derives its lanes from: [io] for SDK calls and its one-at-a-time writer and file lanes,
+ * [default] for its pump.
+ */
+internal class EngineDispatchers(
+    val io: CoroutineDispatcher = Dispatchers.IO,
+    val default: CoroutineDispatcher = Dispatchers.Default
+)

@@ -82,6 +82,10 @@ internal class TransferHandle<T : Any>(
     val state: S3TransferState
         get() = snapshot.state
 
+    /** Whether a result() call has told the control; set before its notice goes, so the notice can be told apart. */
+    val isTaken: Boolean
+        get() = lock.withLock { taken }
+
     /** The progress collectors subscribed now: a test hook, so tests can check that none outlives its collector. */
     val subscriptionCount: Int
         get() = snapshots.subscriptionCount.value

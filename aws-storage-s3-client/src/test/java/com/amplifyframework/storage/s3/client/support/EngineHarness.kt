@@ -1,0 +1,314 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client.support
+
+import com.amplifyframework.foundation.result.Result
+import com.amplifyframework.storage.s3.client.AmplifyS3CancelledException
+import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
+import com.amplifyframework.storage.s3.client.IdentityIdProvider
+import com.amplifyframework.storage.s3.client.S3Operation
+import com.amplifyframework.storage.s3.client.S3TransferProgress
+import com.amplifyframework.storage.s3.client.S3TransferState
+import com.amplifyframework.storage.s3.client.S3UploadResult
+import com.amplifyframework.storage.s3.client.internal.TransferDelivery
+import com.amplifyframework.storage.s3.client.internal.TransferHandle
+import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.ClientSettings
+import com.amplifyframework.storage.s3.client.internal.client.EngineClock
+import com.amplifyframework.storage.s3.client.internal.client.SdkClientCache
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.coordinator.EffectOutcome
+import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
+import com.amplifyframework.storage.s3.client.internal.coordinator.EngineDispatchers
+import com.amplifyframework.storage.s3.client.internal.coordinator.EngineEnvironment
+import com.amplifyframework.storage.s3.client.internal.coordinator.HandleRef
+import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
+import com.amplifyframework.storage.s3.client.internal.coordinator.TransferCoordinator
+import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRequest
+import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRuntime
+import com.amplifyframework.storage.s3.client.internal.coordinator.perform
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.MachineContext
+import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
+import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
+import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
+import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
+import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
+import com.amplifyframework.storage.s3.client.internal.store.TransferStore
+import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
+import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
+import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
+import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
+import io.kotest.assertions.withClue
+import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.shouldBe
+import io.mockk.mockk
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.random.Random
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.TestResult
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+
+/** A clock on [scheduler]'s virtual time: monotonic nanoseconds from 0, and a wall clock from [EPOCH_MS] on. */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal class SchedulerClock(private val scheduler: TestCoroutineScheduler) : EngineClock {
+    /** Moves the wall clock, and only it, as a clock change would. */
+    @Volatile
+    var wallOffsetMs = 0L
+
+    override fun now(): Long = scheduler.currentTime * 1_000_000
+
+    override fun wallNow(): Long = EPOCH_MS + scheduler.currentTime + wallOffsetMs
+}
+
+/** A client context with the test configuration and [identityIdProvider]; it sends nothing. */
+internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = ServiceContext(
+    settings = ClientSettings.validate(testConfiguration, AmplifyS3ClientOptions.defaults()),
+    identityIdProvider = identityIdProvider,
+    clients = SdkClientCache(mockk(), testConfiguration.region)
+)
+
+/**
+ * One coordinator test's engine (§7): a runtime whose every lane is one StandardTestDispatcher on [scheduler], with a
+ * fake transport, [stores] (a recording one for every scope unless a test passes its own, given the writer's lane), a
+ * manual release queue per coordinator, a clock on virtual time, a machine log, [logger], and effects that run as
+ * [runEffect] does, the real bodies unless a test answers one itself. Nothing runs until the test advances the
+ * scheduler.
+ */
+internal class EngineHarness(
+    scheduler: TestCoroutineScheduler,
+    val store: RecordingTransferStore = RecordingTransferStore(),
+    val logger: RecordingLogger = RecordingLogger(),
+    private val stores: EngineHarness.(ScopeKey, CoroutineDispatcher) -> TransferStore = { _, _ -> store },
+    runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform
+) {
+    val dispatcher = StandardTestDispatcher(scheduler)
+    val transport = FakeTransport()
+    val log = MachineLog()
+    val clock = SchedulerClock(scheduler)
+    val delivery = TransferDelivery(dispatcher)
+    val context = testContext()
+
+    /** The release queues the runtime gave its coordinators, one each, oldest first. */
+    val releaseQueues = CopyOnWriteArrayList<ManualReleaseQueue>()
+
+    val environment = EngineEnvironment(
+        dispatchers = EngineDispatchers(io = dispatcher, default = dispatcher),
+        delivery = delivery,
+        clock = clock,
+        random = Random(17),
+        logger = logger,
+        stores = { scope, lane -> stores(scope, lane) },
+        transports = { transport },
+        releaseQueues = { ManualReleaseQueue().also { releaseQueues += it } },
+        runEffect = runEffect
+    )
+
+    val runtime = TransferRuntime(environment)
+
+    /** The scope [photos]'s coordinator, built on first use. */
+    val coordinator: TransferCoordinator
+        get() = runtime.registry.coordinator(photos)
+
+    /** A test machine that logs into [log]. */
+    fun machine(
+        persists: Boolean = false,
+        startsAttempt: Boolean = true,
+        cancelsItsAttempts: Boolean = true,
+        id: TransferId = TransferId.random()
+    ) = TestTransferMachine(
+        log = log,
+        id = id,
+        persists = persists,
+        startsAttempt = startsAttempt,
+        cancelsItsAttempts = cancelsItsAttempts
+    )
+
+    /**
+     * Submits [machine]'s transfer to [coordinator] as a transfer API would: a handle and an operation of its own, and,
+     * when [persisted], records of [kind].
+     */
+    fun submit(
+        machine: TransferMachine,
+        id: TransferId,
+        persisted: Boolean = false,
+        context: ServiceContext = this.context,
+        coordinator: TransferCoordinator = this.coordinator,
+        kind: TransferKind = TransferKind.UPLOAD_FILE
+    ): Submitted {
+        val handle = TransferHandle<S3UploadResult>(id, WAITING, coordinator.control, delivery)
+        val operation = S3Operation(handle)
+        val persistedAs = kind.takeIf { persisted }
+        coordinator.submit(TransferRequest(id, persistedAs, machine, HandleRef.upload(handle), operation, context))
+        return Submitted(id, handle, operation)
+    }
+
+    /** Submits a test machine's transfer; see [submit]. */
+    fun submit(
+        machine: TestTransferMachine,
+        persisted: Boolean = false,
+        context: ServiceContext = this.context,
+        coordinator: TransferCoordinator = this.coordinator
+    ) = submit(machine, machine.id, persisted, context, coordinator)
+
+    /** Releases transfer [id]'s operation as a collection would, in the queue of the coordinator that tracks it. */
+    fun release(id: TransferId) = releaseQueues.forEach { it.release(id) }
+
+    companion object {
+        val WAITING = S3TransferProgress(0, 100, S3TransferState.WAITING)
+    }
+}
+
+/**
+ * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, bounded at [timeout] (D67),
+ * then stops the engine's runtime and checks what every engine test must: no machine call ran off its pump (§7 rule
+ * 4), and no transport call was unscripted. A body that fails releases the store's holds and kills the runtime
+ * instead, so a store call it left held, shielded or not, can't hide the failure.
+ */
+internal fun engineTest(
+    store: RecordingTransferStore = RecordingTransferStore(),
+    logger: RecordingLogger = RecordingLogger(),
+    timeout: Duration = 10.seconds,
+    runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform,
+    body: suspend TestScope.(EngineHarness) -> Unit
+): TestResult = runTest(timeout = timeout) {
+    val engine = EngineHarness(testScheduler, store, logger, runEffect = runEffect)
+    try {
+        body(engine)
+    } catch (e: Throwable) {
+        // Released first: the kill closes the store, and a close held at a gate the body left shut would never end.
+        engine.store.release()
+        engine.runtime.killForTests()
+        throw e
+    }
+    engine.runtime.shutdownForTests()
+    withClue("machine calls off the pump") { engine.log.offPumpCount shouldBe 0 }
+    withClue("unscripted transport calls") { engine.transport.unscripted.shouldBeEmpty() }
+}
+
+/** A submitted test transfer: its handle and operation, which the test holds. */
+internal class Submitted(
+    val id: TransferId,
+    val handle: TransferHandle<S3UploadResult>,
+    val operation: S3Operation<S3UploadResult>
+) {
+    /** The tag of its [attempt]-th attempt. */
+    fun tag(attempt: Int = 1) = AttemptTag(id, 0, attempt)
+}
+
+/** A 100-byte PutObject of [key] in [photos]. */
+internal fun testPut(key: String = "public/test.txt") = AttemptRequest.Put(
+    PutRequest(ObjectTarget(photos, key, accelerate = false), "text/plain", emptyMap(), null, 100),
+    UploadBody.FileRegion(File("/dev/null"), 0, 99)
+)
+
+/** A first GetObject of all of [key] in [photos], into [sink], one that keeps nothing unless a test passes its own. */
+internal fun testGet(key: String = "public/test.txt", sink: DownloadSink = DiscardingSink, from: Long = 0) =
+    AttemptRequest.Get(
+        GetRequest(ObjectTarget(photos, key, accelerate = false), null, null),
+        sink,
+        from = from,
+        expected = 100,
+        wholeObject = true
+    )
+
+/** A sink that keeps nothing. */
+internal object DiscardingSink : DownloadSink {
+    override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) = Unit
+
+    override fun truncate(size: Long) = Unit
+
+    override fun force() = Unit
+}
+
+/** An uploadFile record of transfer [id] in [status], as a machine gives it, before the coordinator dates it. */
+internal fun uploadRecord(id: TransferId, status: TransferStatus, uploadId: String? = null) = TransferRecord(
+    id = id,
+    revision = 0,
+    sequence = 0,
+    kind = TransferKind.UPLOAD_FILE,
+    status = status,
+    key = "public/test.txt",
+    createdAtMs = 0,
+    updatedAtMs = 0,
+    uploadId = uploadId
+)
+
+/** A file download's record of transfer [id] into [local], its partial file [partialName] beside it. */
+internal fun downloadRecord(id: TransferId, local: File, partialName: String) = TransferRecord(
+    id = id,
+    revision = 0,
+    sequence = 0,
+    kind = TransferKind.DOWNLOAD_FILE,
+    status = TransferStatus.IN_PROGRESS,
+    key = "public/test.txt",
+    createdAtMs = 0,
+    updatedAtMs = 0,
+    localPath = local,
+    partialName = partialName
+)
+
+/**
+ * A machine that answers each event with what [script] returns for it, and records each; it is finished, absorbing
+ * every event, once its script has returned a Finish. It checks that it runs on its coordinator's pump.
+ */
+internal class ScriptedMachine(
+    val id: TransferId = TransferId.random(),
+    private val script: (TransferEvent) -> List<TransferAction>
+) : TransferMachine {
+    /** Every event it was given, oldest first; read once the coordinator is quiet. */
+    val events = CopyOnWriteArrayList<TransferEvent>()
+
+    private var state = S3TransferState.IN_PROGRESS
+
+    override val progress: S3TransferProgress
+        get() {
+            PumpDispatcher.checkCurrent()
+            return S3TransferProgress(0, 100, state)
+        }
+
+    override val deadline: Long?
+        get() = null
+
+    override fun transition(event: TransferEvent, context: MachineContext): List<TransferAction> {
+        PumpDispatcher.checkCurrent()
+        events += event
+        if (state != S3TransferState.IN_PROGRESS) return emptyList()
+        val actions = script(event)
+        actions.filterIsInstance<TransferAction.Finish>().firstOrNull()?.let { finish ->
+            state = when (val outcome = finish.outcome) {
+                is Result.Success -> S3TransferState.COMPLETED
+                is Result.Failure ->
+                    S3TransferState.CANCELLED.takeIf { outcome.error is AmplifyS3CancelledException }
+                        ?: S3TransferState.FAILED
+            }
+        }
+        return actions
+    }
+
+    // Its only state is its script's, which tests share on purpose.
+    override fun deepCopy(): TransferMachine = this
+}

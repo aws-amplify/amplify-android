@@ -24,11 +24,13 @@ import aws.smithy.kotlin.runtime.io.SdkManaged
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.foundation.logging.LogLevel
 import com.amplifyframework.storage.s3.client.internal.client.ClientSettings
+import com.amplifyframework.storage.s3.client.internal.coordinator.EngineEnvironment
+import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRuntime
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
-import com.amplifyframework.storage.s3.client.internal.registry.CoordinatorRegistry
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
+import com.amplifyframework.storage.s3.client.support.isolatedRuntime
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testConfiguration
 import com.amplifyframework.storage.s3.client.support.testCredentials
@@ -356,15 +358,16 @@ class AmplifyS3ClientInitTest {
 
     @Test
     fun `a refused client runs no configureClient and registers nothing, nor does one its guard refuses`() {
-        // Given: a registry of the test's own, and a configureClient that counts its runs
-        val registry = CoordinatorRegistry()
+        // Given: a runtime of the test's own, and a configureClient that counts its runs
+        val runtime = isolatedRuntime()
+        val registry = runtime.registry
         var runs = 0
         val counting = options { configureClient { runs++ } }
         val moving = options { configureClient { region = "eu-west-1" } }
 
         // When: an empty region is refused, then a configureClient that moves the region
-        shouldThrow<AmplifyS3ValidationException> { testClient(region(""), counting, registry = registry) }
-        shouldThrow<AmplifyS3ValidationException> { testClient(options = moving, registry = registry) }
+        shouldThrow<AmplifyS3ValidationException> { testClient(region(""), counting, runtime = runtime) }
+        shouldThrow<AmplifyS3ValidationException> { testClient(options = moving, runtime = runtime) }
 
         // Then: validation ran before any SDK work, and neither client registered a context
         runs shouldBe 0
@@ -376,13 +379,14 @@ class AmplifyS3ClientInitTest {
         // Given: a malformed aws.frameworkMetadata, which the SDK reads when it builds a client and refuses
         val property = "aws.frameworkMetadata"
         val previous = System.getProperty(property)
-        val registry = CoordinatorRegistry()
+        val runtime = isolatedRuntime()
+        val registry = runtime.registry
         System.setProperty(property, "not-a-name-and-version")
         try {
             // When: a client is built, and one whose configureClient moves the region
-            val error = shouldThrow<AmplifyS3ConfigurationException> { testClient(registry = registry) }
+            val error = shouldThrow<AmplifyS3ConfigurationException> { testClient(runtime = runtime) }
             val guarded = shouldThrow<AmplifyS3ValidationException> {
-                testClient(options = options { configureClient { region = "eu-west-1" } }, registry = registry)
+                testClient(options = options { configureClient { region = "eu-west-1" } }, runtime = runtime)
             }
 
             // Then: a configuration error whose cause names only the SDK's error class; the guard came first
@@ -447,16 +451,19 @@ class AmplifyS3ClientInitTest {
         val base = directory.newFolder("base")
         val engine = CapturingHttpEngine()
 
-        // When / Then: with each, through contexts that answer nothing but applicationContext, the client kept the
-        // application context and called nothing else on either, so no WorkManager or file call
+        // When / Then: with each, through contexts that answer nothing but applicationContext, and a runtime whose
+        // stores would go there, the client kept the application context and called nothing else on either, so no
+        // WorkManager or file call
         listOf(base, null).forEach { baseDirectory ->
             val appContext = mockk<Context>()
             val context = mockk<Context> { every { applicationContext } returns appContext }
-            val client = testClient(context = context, baseDirectory = baseDirectory, engine = engine)
+            val runtime = TransferRuntime(EngineEnvironment.production(appContext, baseDirectory))
+            val client = testClient(context = context, runtime = runtime, engine = engine)
             withClue(baseDirectory) {
                 client.core.appContext shouldBeSameInstanceAs appContext
                 verify(exactly = 1) { context.applicationContext }
                 confirmVerified(context, appContext)
+                runtime.registry.all.shouldBeEmpty()
             }
         }
 
@@ -484,10 +491,11 @@ class AmplifyS3ClientInitTest {
         val photos = "photos" to S3BucketInfo("my-photos", "eu-west-1")
         val videos = "videos" to S3BucketInfo("my videos", "us-west-2")
         val buckets = ChangedOnFirstRead(first = mapOf(photos), later = mapOf(photos, videos))
-        val registry = CoordinatorRegistry()
+        val runtime = isolatedRuntime()
+        val registry = runtime.registry
 
         // When
-        val client = testClient(testConfiguration.copy(buckets = buckets), registry = registry)
+        val client = testClient(testConfiguration.copy(buckets = buckets), runtime = runtime)
 
         // Then: it keeps and registers the default bucket and photos only
         client.core.context.settings.configuration.buckets shouldBe mapOf(photos)
@@ -500,11 +508,12 @@ class AmplifyS3ClientInitTest {
         // Given: a configureClient credentials provider that the SDK shares once per client it builds, and that
         // refuses a second share, with a message naming a secret: s3Client builds, and its root copy doesn't
         val provider = SharedOnceCredentials()
-        val registry = CoordinatorRegistry()
+        val runtime = isolatedRuntime()
+        val registry = runtime.registry
         val options = options { configureClient { credentialsProvider = provider } }
 
         // When
-        val error = shouldThrow<AmplifyS3ConfigurationException> { testClient(options = options, registry = registry) }
+        val error = shouldThrow<AmplifyS3ConfigurationException> { testClient(options = options, runtime = runtime) }
 
         // Then: a configuration error whose cause names only the error's class; s3Client was closed, which released
         // its share, and nothing was registered
@@ -519,7 +528,8 @@ class AmplifyS3ClientInitTest {
     @Test
     fun `a client registers its context once for each configured scope`() {
         // Given: buckets that list the default bucket too, and two names for one other bucket
-        val registry = CoordinatorRegistry()
+        val runtime = isolatedRuntime()
+        val registry = runtime.registry
         val configuration = AmplifyS3ClientConfiguration(
             "us-east-1",
             "my-app-bucket",
@@ -531,9 +541,9 @@ class AmplifyS3ClientInitTest {
         )
 
         // When
-        val context = testClient(configuration, registry = registry).core.context
+        val context = testClient(configuration, runtime = runtime).core.context
 
-        // Then: two scopes, each with the context once, and no other scope
+        // Then: two scopes, each with the context once, and no other scope; registering built no coordinator (§5.4)
         val default = ScopeKey.of("my-app-bucket", "us-east-1")
         val photos = ScopeKey.of("my-photos", "eu-west-1")
         context.settings.configuredScopes shouldBe setOf(default, photos)
@@ -541,6 +551,7 @@ class AmplifyS3ClientInitTest {
         registry.contexts(default) shouldBe listOf(context)
         registry.contexts(photos) shouldBe listOf(context)
         registry.contexts(ScopeKey.of("my-photos", "us-east-1")).shouldBeEmpty()
+        registry.all.shouldBeEmpty()
     }
 
     @Test
@@ -552,7 +563,8 @@ class AmplifyS3ClientInitTest {
         val client = AmplifyS3Client(ApplicationProvider.getApplicationContext(), testCredentials, configuration)
 
         // Then
-        CoordinatorRegistry.shared.contexts(ScopeKey.of("my-public-constructor-bucket", "us-east-1")) shouldContain
+        TransferRuntime.get(ApplicationProvider.getApplicationContext())
+            .registry.contexts(ScopeKey.of("my-public-constructor-bucket", "us-east-1")) shouldContain
             client.core.context
         client.s3Client.config.region shouldBe "us-east-1"
     }

@@ -19,12 +19,12 @@ import com.amplifyframework.storage.s3.client.AmplifyS3ClientConfiguration
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.S3Bucket
 import com.amplifyframework.storage.s3.client.S3BucketInfo
-import com.amplifyframework.storage.s3.client.internal.registry.CoordinatorRegistry
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.S3Call
 import com.amplifyframework.storage.s3.client.support.authorization
 import com.amplifyframework.storage.s3.client.support.host
+import com.amplifyframework.storage.s3.client.support.isolatedRuntime
 import com.amplifyframework.storage.s3.client.support.testClient
 import io.kotest.assertions.withClue
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -181,13 +181,14 @@ class BucketRoutingTest {
 
     @Test
     fun `a resolved scope finds the client's registered context, however the bucket is spelled`() {
-        // Given: a client whose buckets entry's name has a precomposed é, registered in a registry of its own
+        // Given: a client whose buckets entry's name has a precomposed é, registered in a runtime of its own
         val composed = "caf${Char(0x00E9)}-uploads"
         val decomposed = "cafe${Char(0x0301)}-uploads"
-        val registry = CoordinatorRegistry()
+        val runtime = isolatedRuntime()
+        val registry = runtime.registry
         val client = testClient(
             configuration.copy(buckets = mapOf("uploads" to S3BucketInfo(composed, "eu-west-1"))),
-            registry = registry
+            runtime = runtime
         )
         val buckets = client.core.context.buckets
 

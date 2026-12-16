@@ -1,0 +1,348 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client.internal.coordinator
+
+import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
+import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
+import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
+import com.amplifyframework.storage.s3.client.IdentityIdProvider
+import com.amplifyframework.storage.s3.client.S3Path
+import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
+import com.amplifyframework.storage.s3.client.internal.transport.ContentRange
+import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
+import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
+import com.amplifyframework.storage.s3.client.internal.transport.ListPartsRequest
+import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
+import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
+import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PartsPage
+import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
+import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
+import com.amplifyframework.storage.s3.client.support.Answer
+import com.amplifyframework.storage.s3.client.support.FakeTransport
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.LIST_PARTS
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
+import com.amplifyframework.storage.s3.client.support.photos
+import com.amplifyframework.storage.s3.client.support.returning
+import com.amplifyframework.storage.s3.client.support.testContext
+import com.amplifyframework.storage.s3.client.support.testGet
+import com.amplifyframework.storage.s3.client.support.testPut
+import com.amplifyframework.storage.s3.client.support.throwing
+import io.kotest.assertions.withClue
+import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldNotContain
+import io.kotest.matchers.types.shouldBeInstanceOf
+import io.kotest.matchers.types.shouldBeSameInstanceAs
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Test
+
+/** The effects' one top-level runner, `perform`: what each effect comes back with, and what it does with a throw. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class EffectsTest {
+    private val tag = AttemptTag(TransferId("transfer"), 0, 1)
+    private val target = ObjectTarget(photos, "private/us-east-1:abcd/a.txt", accelerate = false)
+
+    private fun attempt(request: AttemptRequest, transport: FakeTransport) =
+        EffectRequest.Attempt(tag, request, transport, ProgressCounter(tag, null) {})
+
+    @Test
+    fun `a key resolves with its client's identity ID provider`() = runTest(timeout = 10.seconds) {
+        // Given
+        val context = testContext(IdentityIdProvider { "us-east-1:abcd" })
+
+        // When
+        val outcome = perform(EffectRequest.ResolveKey(S3Path.fromIdentityId { "private/$it/a.txt" }, context))
+
+        // Then
+        outcome shouldBe EffectOutcome.Resolved("private/us-east-1:abcd/a.txt")
+    }
+
+    @Test
+    fun `a provider's own CancellationException while the effect runs is a failure, not the effect's cancellation`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a provider that throws a CancellationException of its own, as a withTimeout inside it would
+            val context = testContext(IdentityIdProvider { throw CancellationException("Its own timeout.") })
+
+            // When
+            val outcome = perform(EffectRequest.ResolveKey(S3Path.fromIdentityId { "private/$it/a.txt" }, context))
+
+            // Then: the credentials failure path resolution makes of it
+            outcome.shouldBeInstanceOf<EffectOutcome.Failed>().error.shouldBeInstanceOf<AmplifyS3CredentialsException>()
+        }
+
+    @Test
+    fun `an Error from the app's code is an unexpected failure with a redacted cause`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a path function that throws an Error naming the identity ID, which path resolution lets through
+            val context = testContext(IdentityIdProvider { "us-east-1:abcd" })
+            val path = S3Path.fromIdentityId { throw StackOverflowError("Too deep for $it") }
+
+            // When
+            val outcome = perform(EffectRequest.ResolveKey(path, context))
+
+            // Then: an unknown error, its cause a surrogate that names only the class
+            val error = outcome.shouldBeInstanceOf<EffectOutcome.Failed>().error
+            error.shouldBeInstanceOf<AmplifyS3UnknownException>()
+            error.message shouldBe "The transfer's work failed unexpectedly."
+            error.cause.shouldBeInstanceOf<RedactedCause>().className shouldBe StackOverflowError::class.java.name
+            error.stackTraceToString() shouldNotContain "us-east-1:abcd"
+        }
+
+    @Test
+    fun `an effect whose own job is cancelled throws its cancellation, so it reports cancelled`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a provider that waits
+            val waiting = CompletableDeferred<String>()
+            val context = testContext(IdentityIdProvider { waiting.await() })
+
+            // When: the effect's job is cancelled while it waits
+            var returned: EffectOutcome? = null
+            var thrown: Throwable? = null
+            val effect = launch {
+                try {
+                    returned = perform(EffectRequest.ResolveKey(S3Path.fromIdentityId { "private/$it/a.txt" }, context))
+                } catch (e: CancellationException) {
+                    thrown = e
+                    throw e
+                }
+            }
+            runCurrent()
+            effect.cancel()
+            advanceUntilIdle()
+
+            // Then: perform returned nothing, failure or other, and threw the cancellation
+            returned.shouldBeNull()
+            thrown.shouldBeInstanceOf<CancellationException>()
+        }
+
+    @Test
+    fun `an attempt's own CancellationException, its job still running, is a foreign cancellation, not a stop`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a transport whose PutObject throws a CancellationException of its own, as a withTimeout in a
+            // credentials provider would, while the attempt's job runs
+            val timeout = CancellationException("Its own timeout.")
+            val transport = FakeTransport().apply { script(PUT, throwing(timeout)) }
+
+            // When
+            val outcome = perform(attempt(testPut(), transport))
+
+            // Then: a failure the retry policy counts, holding the transport's instance, for D6 to blame its provider
+            val error = outcome.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome
+                .shouldBeInstanceOf<AttemptOutcome.Failed>().error
+            error.shouldBeInstanceOf<ForeignCancellation>().cause shouldBeSameInstanceAs timeout
+            error.message shouldBe "The request was cancelled unexpectedly."
+        }
+
+    @Test
+    fun `a download attempt cuts its sink to the bytes it keeps before it sends`() = runTest(timeout = 10.seconds) {
+        // Given: a sink that records its cuts and writes, and a transport whose GetObject records the cuts made so far
+        val calls = mutableListOf<String>()
+        val sink = object : DownloadSink {
+            override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) {
+                calls += "write $position"
+            }
+
+            override fun truncate(size: Long) {
+                calls += "truncate $size"
+            }
+
+            override fun force() = Unit
+        }
+        val response = ObjectResponse(206, "\"pin\"", null, 60, ContentRange(40, 99, 100), null, null, emptyMap())
+        val transport = FakeTransport().apply {
+            script(GET, {
+                calls += "get"
+                checkNotNull(this.sink).write(40, ByteArray(60), 0, 60)
+                GetOutcome(response, 60)
+            })
+        }
+
+        // When: an attempt resumes with 40 bytes kept
+        val outcome = perform(attempt(testGet(sink = sink, from = 40), transport))
+
+        // Then: the sink was cut to 40 bytes before the request, and the body went on from there
+        calls shouldBe listOf("truncate 40", "get", "write 40")
+        outcome shouldBe EffectOutcome.Attempted(AttemptOutcome.Get(GetOutcome(response, 60)))
+    }
+
+    @Test
+    fun `a download sink that can't be cut or forced fails as a local file, never the network`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a partial file on storage the kernel remounted read-only, which can be neither cut nor forced,
+            // and a transport with nothing scripted
+            val readOnly = IOException("/data/user/0/com.example/files/.a.txt.part: Read-only file system")
+            val sink = object : DownloadSink {
+                override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) = Unit
+
+                override fun truncate(size: Long): Unit = throw readOnly
+
+                override fun force(): Unit = throw readOnly
+            }
+            val transport = FakeTransport()
+
+            // When: an attempt resumes into it, and a checkpoint forces it
+            val attempted = perform(attempt(testGet(sink = sink, from = 40), transport))
+            val checkpointed = perform(EffectRequest.Checkpoint(tag, sink, 40))
+
+            // Then: each failed as a local file, which the retry policy never takes for a request with no response;
+            // the cause is a surrogate of the sink's error, and the attempt sent nothing
+            val failures = listOf(
+                attempted.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome
+                    .shouldBeInstanceOf<AttemptOutcome.Failed>().error,
+                checkpointed.shouldBeInstanceOf<EffectOutcome.Failed>().error
+            )
+            failures.forEach { error ->
+                error.shouldBeInstanceOf<AmplifyS3LocalFileException>()
+                error.message shouldBe "The downloaded file could not be written."
+                error.cause.shouldBeInstanceOf<RedactedCause>().className shouldBe IOException::class.java.name
+            }
+            transport.calls.shouldBeEmpty()
+        }
+
+    @Test
+    fun `an attempt's failure is the transport's error as thrown, and its success is its call's value`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a transport whose first PutObject fails, as the network would, and whose second succeeds
+            val failure = IOException("Connection reset")
+            val transport = FakeTransport().apply {
+                script(PUT, throwing(failure), returning(PutOutcome("\"etag\"", "v1")))
+            }
+
+            // When
+            val failed = perform(attempt(testPut(), transport))
+            val succeeded = perform(attempt(testPut(), transport))
+
+            // Then: the same instance, for the retry policy to classify, and the success's value
+            failed.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome.shouldBeInstanceOf<AttemptOutcome.Failed>()
+                .error shouldBeSameInstanceAs failure
+            succeeded shouldBe EffectOutcome.Attempted(
+                AttemptOutcome.Put(PutOutcome("\"etag\"", "v1"))
+            )
+        }
+
+    @Test
+    fun `ListParts pages until the last page, a marker given before, or 10,000 pages`() =
+        runTest(timeout = 10.seconds) {
+            // Given: three transports: one whose second page is the last, one whose third page gives the first page's
+            // marker again, and one whose pages never end
+            val request = AttemptRequest.ListParts(ListPartsRequest(target, "upload-1"))
+            val ending = FakeTransport().apply {
+                script(
+                    LIST_PARTS,
+                    returning(PartsPage(listOf(part(1), part(2)), 2)),
+                    returning(PartsPage(listOf(part(3)), null))
+                )
+            }
+            val repeating = FakeTransport().apply {
+                script(
+                    LIST_PARTS,
+                    returning(PartsPage(listOf(part(1)), 1)),
+                    returning(PartsPage(listOf(part(2)), 2)),
+                    returning(PartsPage(listOf(part(3)), 1))
+                )
+            }
+            var page = 0
+            val endless = FakeTransport().apply {
+                script(LIST_PARTS, *Array<Answer>(MAXIMUM_PART_PAGES + 1) { { PartsPage(emptyList(), ++page) } })
+            }
+
+            // When
+            val ended = perform(attempt(request, ending))
+            val repeated = perform(attempt(request, repeating))
+            perform(attempt(request, endless))
+
+            // Then: every part of the pages read, each page asked after the last one's marker
+            ended shouldBe EffectOutcome.Attempted(AttemptOutcome.PartsListed(listOf(part(1), part(2), part(3))))
+            ending.calls.map { it.marker } shouldBe listOf(null, 2)
+            repeated shouldBe EffectOutcome.Attempted(AttemptOutcome.PartsListed(listOf(part(1), part(2), part(3))))
+            repeating.calls.size shouldBe 3
+            endless.calls.size shouldBe MAXIMUM_PART_PAGES
+        }
+
+    @Test
+    fun `a checkpoint forces its sink, a delete deletes its file, and an abort's failure is the transport's`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a sink that counts its forces, a file, and a transport whose abort fails
+            var forces = 0
+            val sink = object : DownloadSink {
+                override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) = Unit
+
+                override fun truncate(size: Long) = Unit
+
+                override fun force() {
+                    forces += 1
+                }
+            }
+            val file = Files.createTempFile("partial", ".part").toFile()
+            val refusal = IOException("Connection reset")
+            val transport = FakeTransport().apply { script(ABORT, throwing(refusal)) }
+
+            // When
+            val checkpointed = perform(EffectRequest.Checkpoint(tag, sink, 8_388_608))
+            val deleted = perform(EffectRequest.DeleteFile(file))
+            val aborted = perform(EffectRequest.Abort(AbortRequest(target, "upload-1"), transport))
+
+            // Then
+            checkpointed shouldBe EffectOutcome.Checkpointed(8_388_608)
+            forces shouldBe 1
+            deleted shouldBe EffectOutcome.Deleted
+            file.exists().shouldBeFalse()
+            aborted.shouldBeInstanceOf<EffectOutcome.AbortFailed>().error shouldBeSameInstanceAs refusal
+        }
+
+    @Test
+    fun `the effects later PRs fill fail as not implemented yet`() = runTest(timeout = 10.seconds) {
+        // Given: the effects whose bodies the SDK transport, downloadFile and uploadData PRs write
+        val unfilled = mapOf(
+            EffectRequest.Inspect(File("/data/a.txt")) to "Inspecting an upload's file",
+            EffectRequest.CheckDestination(File("/data/a.txt")) to "Checking a download's destination",
+            EffectRequest.FreeSpace(File("/data")) to "Checking free space",
+            EffectRequest.Stage(ByteArray(4)) { File("/data") } to "Staging uploadData's bytes",
+            EffectRequest.Move(File("/data/.a.part"), File("/data/a")) to "Moving a downloaded file"
+        )
+
+        // When / Then: each fails with its not-implemented error, which never names its path
+        unfilled.forEach { (request, what) ->
+            withClue(what) {
+                val error = perform(request).shouldBeInstanceOf<EffectOutcome.Failed>().error
+                error.message shouldBe "$what is not implemented yet."
+                listOf(error.message, error.recoverySuggestion).forEach { it.orEmpty() shouldNotContain "/data" }
+            }
+        }
+    }
+
+    private fun part(number: Int) = ListedPart(number, 5_242_880, "\"etag-$number\"")
+}
