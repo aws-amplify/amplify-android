@@ -32,6 +32,7 @@ import io.mockk.mockkConstructor
 import io.mockk.slot
 import io.mockk.unmockkConstructor
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
@@ -271,6 +272,34 @@ internal class EventsWebSocketClientTest {
 
             val error = client.subscribe(channel).testIn(backgroundScope).awaitError()
             error shouldBe ConnectionClosedException()
+        }
+    }
+
+    @Test
+    fun `event sent right after subscribe_success reaches the subscriber`() = runTest {
+        val client = createClient()
+        // Both frames arrive before the subscribing coroutine resumes, as when OkHttp reads them back to back
+        setupSendResult { _, id ->
+            websocketListenerSlot.captured.onMessage(websocket, """{"id":$id,"type":"subscribe_success"}""")
+            websocketListenerSlot.captured.onMessage(websocket, """{"id":$id,"type":"data","event":"\"hello\""}""")
+        }
+
+        client.subscribe("default/channel").test(timeout = 5.seconds) {
+            awaitItem().data shouldBe JsonPrimitive("hello")
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `close right after subscribe_success ends the subscription`() = runTest {
+        val client = createClient()
+        setupSendResult { _, id ->
+            websocketListenerSlot.captured.onMessage(websocket, """{"id":$id,"type":"subscribe_success"}""")
+            websocketListenerSlot.captured.onClosed(websocket, 1000, "closed")
+        }
+
+        client.subscribe("default/channel").test(timeout = 5.seconds) {
+            awaitError().shouldBeInstanceOf<ConnectionClosedException>()
         }
     }
 
