@@ -16,6 +16,8 @@ package com.amplifyframework.appsync
 
 import com.amplifyframework.api.graphql.GraphQLRequest
 import com.amplifyframework.api.graphql.GraphQLResponse
+import com.amplifyframework.foundation.logging.AmplifyLogging
+import com.amplifyframework.foundation.logging.Logger
 import com.amplifyframework.util.UserAgent
 import java.io.IOException
 import kotlin.coroutines.resume
@@ -39,6 +41,7 @@ import okhttp3.Response
  * @param client The OkHttp client to issue requests with.
  * @param authorization The client's authorizer configuration.
  * @param decorator Applies credentials to each request.
+ * @param logger Records what the caller is not told: auth modes abandoned on the way to the result.
  */
 internal class AppSyncHttpTransport(
     private val endpoint: String,
@@ -46,7 +49,8 @@ internal class AppSyncHttpTransport(
     private val authorization: AppSyncAuthorization,
     private val decorator: AppSyncRequestDecorator,
     private val deserializer: AppSyncResponseDeserializer,
-    private val authModeResolver: AppSyncAuthModeResolver = AppSyncAuthModeResolver(authorization)
+    private val authModeResolver: AppSyncAuthModeResolver = AppSyncAuthModeResolver(authorization),
+    private val logger: Logger = AmplifyLogging.logger<AppSyncHttpTransport>()
 ) {
 
     /**
@@ -66,6 +70,7 @@ internal class AppSyncHttpTransport(
 
         candidates.forEachIndexed { index, candidate ->
             val isLastAttempt = index == candidates.lastIndex
+            if (index > 0) logFallback(candidates[index - 1].authMode, candidate.authMode, lastAuthFailure)
 
             val decorated = try {
                 decorate(request, candidate.authorizer)
@@ -111,6 +116,15 @@ internal class AppSyncHttpTransport(
         // Unreachable in practice: the loop either returns or throws on its last iteration. Kept so
         // the function is total rather than relying on that reasoning holding after an edit.
         throw exhausted(attempted, lastAuthFailure)
+    }
+
+    /**
+     * A successful fallback returns only the final response, so this is the one trace that an earlier
+     * mode was refused — which is what explains a request that is slower than expected, or one answered
+     * under a different identity than the configured default.
+     */
+    private fun logFallback(from: AppSyncAuthMode, to: AppSyncAuthMode, cause: AppSyncException?) {
+        logger.debug(cause) { "The request could not be authorized with $from; retrying with $to." }
     }
 
     private suspend fun <T> decorate(request: GraphQLRequest<T>, authorizer: AppSyncClientAuthorizer): Request {
@@ -183,7 +197,12 @@ internal class AppSyncHttpTransport(
     }
 
     private fun <T> clientError(request: GraphQLRequest<T>, response: Response, body: String?): AppSyncException {
-        val parsed = runCatching { deserializer.deserialize(request, body) }.getOrNull()
+        val parsing = runCatching { deserializer.deserialize(request, body) }
+        // The caller still gets an exception for the status, but not for why its body said nothing.
+        parsing.exceptionOrNull()?.let { error ->
+            logger.debug(error) { "Could not read GraphQL errors from the HTTP ${response.code} response body." }
+        }
+        val parsed = parsing.getOrNull()
         val errors = parsed?.errors?.takeIf { it.isNotEmpty() }
 
         // A throttle is not a defect in the request, so it must not arrive as one — the advice to check

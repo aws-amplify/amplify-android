@@ -24,9 +24,12 @@ import com.amplifyframework.core.model.AuthRule
 import com.amplifyframework.core.model.AuthStrategy
 import com.amplifyframework.core.model.ModelOperation
 import com.amplifyframework.core.model.ModelSchema
+import com.amplifyframework.foundation.logging.LogLevel
+import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldNotContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.mockk.coVerify
 import io.mockk.every
@@ -81,14 +84,16 @@ class AppSyncSubscriberTest {
         // Deliberately NOT linked to runTest's scheduler: leaving it unadvanced keeps the subscriber's
         // disconnect watcher from running, which is what lets the tests below assert expectNoEvents().
         // The disconnect test opts into a linked dispatcher precisely to make the watcher run.
-        ioDispatcher: CoroutineDispatcher = StandardTestDispatcher()
+        ioDispatcher: CoroutineDispatcher = StandardTestDispatcher(),
+        logger: RecordingLogger = RecordingLogger()
     ) = AppSyncSubscriber(
         provider = AppSyncWebSocketProvider(UnconfinedTestDispatcher()) { socket },
         authorization = authorization,
         decorator = AppSyncRequestDecorator("us-east-1"),
         httpEndpoint = "https://abc123.appsync-api.us-east-1.amazonaws.com/graphql",
         deserializer = deserializer,
-        ioDispatcher = ioDispatcher
+        ioDispatcher = ioDispatcher,
+        logger = logger
     )
 
     private fun request(): GraphQLRequest<String> = SimpleGraphQLRequest(
@@ -423,6 +428,49 @@ class AppSyncSubscriberTest {
 
             messages.emit(AppSyncWebSocketMessage.StartAck(retry.id))
             awaitItem() shouldBe SubscriptionEvent.Connected
+
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `re-registering under the next auth mode is logged with both modes`() = runTest {
+        val logger = RecordingLogger()
+
+        subscriber(multiAuth(), logger = logger).subscribe(modelRequest()).test {
+            awaitItem() shouldBe SubscriptionEvent.Connecting
+            logger.entries.shouldBeEmpty()
+
+            messages.emit(AppSyncWebSocketMessage.Error(startedId, listOf(unauthorized())))
+
+            val entry = logger.entries.single()
+            entry.level shouldBe LogLevel.Debug
+            entry.message shouldContain "USER_POOLS"
+            entry.message shouldContain "API_KEY"
+            entry.message shouldNotContain OWNER_JWT
+
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `skipping a mode whose credentials cannot be obtained logs the reason`() = runTest {
+        val logger = RecordingLogger()
+        val subscriber = subscriber(
+            AppSyncAuthorization.Multi(
+                defaultAuthMode = AppSyncAuthMode.API_KEY,
+                authorizers = listOf(
+                    AppSyncClientAuthorizer.UserPools { error("session expired") },
+                    AppSyncClientAuthorizer.ApiKey("da2-fakekey")
+                )
+            ),
+            logger = logger
+        )
+
+        subscriber.subscribe(modelRequest()).test {
+            awaitItem() shouldBe SubscriptionEvent.Connecting
+
+            logger.entries.single().cause.shouldBeInstanceOf<AppSyncTokenFetchException>()
 
             cancelAndIgnoreRemainingEvents()
         }
