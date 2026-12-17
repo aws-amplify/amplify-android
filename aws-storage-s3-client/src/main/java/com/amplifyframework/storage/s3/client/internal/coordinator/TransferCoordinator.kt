@@ -23,6 +23,7 @@ import com.amplifyframework.storage.s3.client.internal.TransferControl
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
@@ -31,6 +32,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.MachineContext
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
+import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.GrantState
 import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
 import com.amplifyframework.storage.s3.client.internal.policy.RetryClass
@@ -79,8 +81,11 @@ import kotlinx.coroutines.selects.select
  * - **Writes.** `apply` queues every store write on the writer, in order; a terminal result reaches its handle only
  *   once the transfer's last write is acknowledged (T3), and a taken result's record is then deleted (D35).
  * - **The run gate (§5.8).** No request starts while the gate is closed: a data request's slot isn't granted, and a
- *   control request or an abort waits, its transfer shown `WAITING`; one in flight runs on. Each attempt keeps the gate
- *   it started under, so a failure with no response counts only if it ran wholly visible on a usable network (G1, G2).
+ *   control request or an abort waits, its transfer shown `WAITING`; one in flight runs on, unless the network has
+ *   been blocked for 2 s without a break, which cuts every attempt in flight short as an uncounted interruption, its
+ *   transfer shown `WAITING` from the cut. Each attempt keeps the gate it started under, so a failure with no response
+ *   counts only if it ran wholly visible on a usable network (G1, G2), and its transfer hears how the gate changes
+ *   under it, for its watchdog (§5.19).
  * - **Slots (D45).** At most four slots are held across the scope's transfers, one per running data request; a free
  *   slot goes to the transfer that wants one and holds fewest, then to the earliest submitted. A grant its machine
  *   doesn't use is offered to the transfer's next want; one that takes it for none of its wants, or asks again in a
@@ -188,6 +193,9 @@ internal class TransferCoordinator(
     // The 10 s release poll's next deadline, while a transfer that isn't persisted runs (D36).
     private var releasePollAt: Long? = null
     private var unpersistedRunning = 0
+
+    // When a block of the network that hasn't broken since it began cuts the attempts in flight short; null unblocked.
+    private var blockCutAt: Long? = null
 
     init {
         pumpScope.launch {
@@ -324,8 +332,8 @@ internal class TransferCoordinator(
             is CoordinatorInput.Released -> released(input.id)
             is CoordinatorInput.Tick -> ticked(input.generation, input.now)
             // settle() starts what the gate held back once it is open.
-            is CoordinatorInput.Grant -> gate = gate.with(input.state)
-            is CoordinatorInput.Network -> gate = gate.with(input.state)
+            is CoordinatorInput.Grant -> regate(gate.with(input.state))
+            is CoordinatorInput.Network -> regate(gate.with(input.state))
             is CoordinatorInput.Barrier -> barriers.addLast(PendingBarrier(lastWrite, input.done))
             is CoordinatorInput.Snapshot -> {
                 val snapshot = snapshotNow()
@@ -409,15 +417,15 @@ internal class TransferCoordinator(
         }
     }
 
-    // A changed snapshot only; a terminal one before Finish is the machine's bug, which publish refuses. While its
-    // control request waits for the gate and none of its attempts runs, a transfer its machine shows moving bytes is
-    // WAITING, which its machine can't see (§5.8 rule 1).
+    // A changed snapshot only; a terminal one before Finish is the machine's bug, which publish refuses. A transfer its
+    // machine shows moving bytes is WAITING, which its machine can't see, while its control request waits for the gate
+    // and none of its attempts runs (§5.8 rule 1), or while every attempt it has in flight is cut short, however long
+    // their effects take to end, such as a download's body read until its read timeout (spike S10).
     private fun publish(entry: TransferEntry) {
         val shown = entry.machine.progress
-        val progress = if (shown.state == S3TransferState.IN_PROGRESS &&
-            entry.parked.isNotEmpty() &&
-            entry.attempts.isEmpty()
-        ) {
+        val waits = (entry.parked.isNotEmpty() || entry.attempts.isNotEmpty()) &&
+            entry.attempts.values.all { it.interruption != null }
+        val progress = if (shown.state == S3TransferState.IN_PROGRESS && waits) {
             shown.copy(state = S3TransferState.WAITING)
         } else {
             shown
@@ -588,10 +596,11 @@ internal class TransferCoordinator(
         }
     }
 
-    // An attempt's result reaches its machine only while the attempt is its own: live, or stopped (T5, T6).
+    // An attempt's result reaches its machine only while the attempt is its own: live, stopped, or cut short (T5, T6,
+    // T7).
     private fun attemptEnded(entry: TransferEntry, tag: AttemptTag, outcome: EffectOutcome) {
         val attempt = entry.attempts.remove(tag) ?: return
-        val result = when (outcome) {
+        val ended = when (outcome) {
             is EffectOutcome.Attempted -> outcome.outcome
             // Cancelled without a stop: not the coordinator's doing, so a failure, never an interruption (§5.5).
             EffectOutcome.Cancelled ->
@@ -599,8 +608,17 @@ internal class TransferCoordinator(
             is EffectOutcome.Failed -> AttemptOutcome.Failed(outcome.error)
             else -> error("An attempt came back with another effect's outcome.")
         }
-        // Never a stopped attempt, and else one that ran wholly visible on a usable network, neither epoch changed (G2).
-        val countable = !attempt.stopping && RunGate.countable(attempt.start, gate)
+        // Cut short, it fails as its interruption, whatever its cancel threw, unless a 2xx had returned (T7) or its
+        // machine stopped it too.
+        val interruption = attempt.interruption
+        val result = if (interruption != null && !attempt.stopping && ended is AttemptOutcome.Failed) {
+            AttemptOutcome.Failed(interruption)
+        } else {
+            ended
+        }
+        // Never a stopped attempt or one cut short, and else one that ran wholly visible on a usable network, neither
+        // epoch changed (G2).
+        val countable = attempt.live && RunGate.countable(attempt.start, gate)
         if (result is AttemptOutcome.Failed && !attempt.stopping && !countable) noteUncounted(entry, result)
         step(entry, TransferEvent.AttemptEnded(tag, result, countable))
     }
@@ -609,11 +627,12 @@ internal class TransferCoordinator(
     private fun noteUncounted(entry: TransferEntry, failure: AttemptOutcome.Failed) {
         if (entry.loggedUncounted) return
         val retryClass = RetryPolicy.classify(failure)
-        if (retryClass != RetryClass.NO_RESPONSE && retryClass != RetryClass.CREDENTIALS_UNREACHABLE) return
+        if (retryClass !in loggedUncountedClasses) return
         entry.loggedUncounted = true
         logger.info {
-            "Transfer coordinator $hash16: transfer ${entry.id.value} got no response during an attempt that didn't " +
-                "run wholly visible on a usable network; it waits and retries without spending its budget."
+            "Transfer coordinator $hash16: transfer ${entry.id.value} got no response, or a request timeout, during " +
+                "an attempt that didn't run wholly visible on a usable network; it waits and retries without " +
+                "spending its budget."
         }
     }
 
@@ -655,10 +674,10 @@ internal class TransferCoordinator(
     // A counter of an attempt that isn't live stays undrained, its flag set, so its late bytes post nothing more (T5).
     private fun progressed(tag: AttemptTag, counter: ProgressCounter) {
         val entry = entries[tag.transfer] ?: return
-        if (entry.attempts[tag]?.stopping != false) return
+        if (entry.attempts[tag]?.live != true) return
         val bytes = counter.drain()
         counter.takeResponse()?.let { step(entry, TransferEvent.AttemptStarted(tag, it)) }
-        if (entry.attempts[tag]?.stopping == false) step(entry, TransferEvent.Progress(tag, bytes))
+        if (entry.attempts[tag]?.live == true) step(entry, TransferEvent.Progress(tag, bytes))
     }
 
     private fun persist(entry: TransferEntry, record: TransferRecord, reason: WriteReason, confirm: Boolean) {
@@ -858,8 +877,58 @@ internal class TransferCoordinator(
         }
         // settle() polls after this input, and arms the next poll.
         if (releasePollAt?.let { it <= now } == true) releasePollAt = null
+        if (blockCutAt?.let { it <= now } == true) {
+            blockCutAt = null
+            cutShort()
+        }
         entries.values.forEach { if (it.outcome == null) note(it.activeDeadline) }
         note(releasePollAt)
+        // A cut still to come, which a tick for an earlier deadline took the wake from.
+        note(blockCutAt)
+    }
+
+    // The gate as an input leaves it (§5.8): a block of the network is timed, and each transfer with an attempt in
+    // flight that its machine hasn't stopped, cut short or not, hears how the gate changed under it, so an upload's
+    // watchdog follows the gate, and a reopening re-arms one the closure held while a cut attempt's effect runs on
+    // (§5.19, spike S6).
+    private fun regate(next: RunGate) {
+        val previous = gate
+        gate = next
+        if (!next.network.blocked) {
+            blockCutAt = null
+        } else if (!previous.network.blocked) {
+            blockCutAt = clock.now().plusSaturating(BLOCK_CUT).also(::note)
+        }
+        val change = GateChange.of(previous, next) ?: return
+        entries.values.filter { entry -> entry.attempts.values.any { !it.stopping } }.forEach { entry ->
+            guarded(entry) { step(entry, TransferEvent.GateChanged(change)) }
+        }
+    }
+
+    // Every attempt in flight, once the network has been blocked for 2 s without a break: none moves a byte behind a
+    // block, so each is cancelled as a stop is, its result to follow as an uncounted interruption, which starts its
+    // request again once the gate reopens. Its transfer shows WAITING from the cut, even while an effect ignores the
+    // cancel, rather than IN_PROGRESS until a timeout or a freeze (§5.8 rule 2, spikes S6, S10). Shorter blocks, such
+    // as a job's end, leave them alone.
+    private fun cutShort() {
+        val touched = entries.values.filter { entry -> entry.attempts.values.any { it.live } }
+        var cut = 0
+        touched.forEach { entry ->
+            entry.attempts.values.filter { it.live }.forEach { attempt ->
+                attempt.interruption = AttemptInterruption.blocked()
+                if (attempt.freesSlotAtStop) releaseSlot(attempt.effect)
+                cancel(attempt.effect)
+                cut += 1
+            }
+        }
+        // Shown as the cut leaves them now: a machine hears of it only with its attempt's result.
+        touched.forEach { entry -> guarded(entry) { publish(entry) } }
+        if (cut > 0) {
+            logger.debug {
+                "Transfer coordinator $hash16: the network has been blocked for 2 s, so it stopped every attempt in " +
+                    "flight, $cut in all; each starts again, uncounted, once the gate is open."
+            }
+        }
     }
 
     // What waited for the gate, now that it is open: each transfer's control requests, in submission order, then aborts.
@@ -1026,7 +1095,8 @@ internal class TransferCoordinator(
         wakeGeneration = wake.generation,
         ticks = wake.ticks,
         staleTicks = wake.staleTicks,
-        releasePollAt = releasePollAt
+        releasePollAt = releasePollAt,
+        blockCutAt = blockCutAt
     )
 
     private class RunningEffect(
@@ -1053,7 +1123,17 @@ internal class TransferCoordinator(
         /** How often the release queue is polled while a transfer that isn't persisted runs: 10 s (D36). */
         const val RELEASE_POLL_INTERVAL = 10_000_000_000L
 
+        /**
+         * How long the network may stay blocked, without a break, before the attempts in flight are cut short: 2 s,
+         * past the 4-14 ms blips of a job's end (spike S6).
+         */
+        const val BLOCK_CUT = 2_000_000_000L
+
         private const val STOPPED = "The coordinator has stopped."
+
+        // The failures with no response the uncounted log is for, a request timeout among them (D43, spike S8).
+        private val loggedUncountedClasses =
+            setOf(RetryClass.NO_RESPONSE, RetryClass.CREDENTIALS_UNREACHABLE, RetryClass.REQUEST_TIMEOUT)
 
         // What a finished transfer still carries out: ending or cleaning up what it started.
         private val TransferAction.cleansUp: Boolean
@@ -1105,5 +1185,7 @@ internal data class CoordinatorSnapshot(
     val wakeGeneration: Long,
     val ticks: Long,
     val staleTicks: Long,
-    val releasePollAt: Long?
+    val releasePollAt: Long?,
+    /** When a block of the network cuts the attempts in flight short; null while it isn't blocked. */
+    val blockCutAt: Long?
 )

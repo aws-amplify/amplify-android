@@ -39,16 +39,16 @@ internal fun failed(error: Throwable, providerFailure: Throwable? = null) =
 /**
  * An `S3Exception` as S3's error deserializer leaves one (s3 `S3ErrorMetadata.kt:37-56`, over aws-protocol-core
  * `ProtocolErrors.kt:45-52`): S3's [status] in the response it keeps, and its request ID, the body's, else the
- * `x-amz-request-id` header's; with a [code], S3's message as the exception's own and as its `ErrorMessage`; without
- * a body, no message, and the status's own text as the code, such as "503: Service Unavailable", which the error
- * mapper reads as no code. Real SDK calls make these in `RetryClassificationTest`, which also checks that the two carry
- * and map alike.
+ * `x-amz-request-id` header's; with a [code], S3's message, [s3Message] if given, as the exception's own and as its
+ * `ErrorMessage`; without a body, no message, and the status's own text as the code, such as "503: Service
+ * Unavailable", which the error mapper reads as no code. Real SDK calls make these in `RetryClassificationTest`, which
+ * also checks that the two carry and map alike.
  */
 // Test-only: the attributes the deserializer sets, through its internal setter, so the pure policy tests need no SDK
 // client, which Robolectric would have to build.
 @OptIn(InternalApi::class)
-internal fun s3Failure(status: Int, code: String? = null): S3Exception {
-    val message = code?.let { "S3's message for $it" }
+internal fun s3Failure(status: Int, code: String? = null, s3Message: String? = null): S3Exception {
+    val message = code?.let { s3Message ?: "S3's message for $it" }
     return S3Exception(message).apply {
         val attributes = sdkErrorMetadata.attributes
         attributes[ServiceErrorMetadata.ProtocolResponse] =
@@ -59,6 +59,16 @@ internal fun s3Failure(status: Int, code: String? = null): S3Exception {
         attributes[ServiceErrorMetadata.RequestId] = if (code == null) "REQHDR" else "REQXML"
     }
 }
+
+/** S3's message with a `RequestTimeout`, as spike S8's fake S3 sent it, after S3's own. */
+internal const val REQUEST_TIMEOUT_MESSAGE = "Your socket connection to the server was not read from or written to " +
+    "within the timeout period. Idle connections will be closed."
+
+/**
+ * Spike S8's device failure: S3's 400 `RequestTimeout` for an upload whose bytes stopped coming, as a frozen process's
+ * do, which came back at the thaw as `S3Exception[status=400 code=RequestTimeout]` (`summary-s8-table.txt:2-3`).
+ */
+internal fun requestTimeout() = s3Failure(400, "RequestTimeout", REQUEST_TIMEOUT_MESSAGE)
 
 /** What the OkHttp engine throws for [failure]: `HttpException`, retryable, with OkHttpUtils.kt:254-260's code. */
 internal fun okHttpFailure(failure: IOException): HttpException = HttpException(failure, errorCode(failure), true)
