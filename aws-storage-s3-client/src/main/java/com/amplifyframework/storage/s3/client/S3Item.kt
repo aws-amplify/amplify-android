@@ -31,9 +31,9 @@ data class S3Item @JvmOverloads constructor(
     /** The object's content type. */
     val contentType: String? = null,
     /**
-     * User metadata without the `x-amz-meta-` prefix: an upload's as sent; a read's as S3 returns it, names lowercase,
-     * a value outside ASCII possibly an RFC 2047 encoded word, and no space at either end of a value, which a header
-     * drops.
+     * User metadata without the `x-amz-meta-` prefix: an upload's as its options gave it, which S3 may store otherwise
+     * (see the upload options' `metadata`); a read's as S3 returns it, names lowercase, a value outside ASCII possibly
+     * an RFC 2047 encoded word, and no space at either end of a value, which a header drops.
      */
     val metadata: Map<String, String> = emptyMap(),
     /** The version ID in a versioned bucket; from `remove`/`removeMany`, the delete marker's, "null" if suspended. */

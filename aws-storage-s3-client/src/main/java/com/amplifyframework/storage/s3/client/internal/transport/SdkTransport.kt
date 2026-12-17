@@ -32,6 +32,7 @@ import aws.smithy.kotlin.runtime.content.ByteStream
 import aws.smithy.kotlin.runtime.io.SdkBuffer
 import aws.smithy.kotlin.runtime.io.SdkSource
 import aws.smithy.kotlin.runtime.time.epochMilliseconds
+import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.S3ByteRange
 import com.amplifyframework.storage.s3.client.S3ServerSideEncryption
 import com.amplifyframework.storage.s3.client.internal.client.BucketResolver
@@ -44,13 +45,16 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.withContext
 
 /**
- * The transfer engine's requests through the SDK (§5.6), on [clients]' transfer clients: copies of the root with one
- * attempt per call and the progress interceptor (D41). A data request (PutObject, UploadPart, GetObject) goes through
- * S3 Transfer Acceleration when its target says so, after D33's name check; a control request never does. Every request
- * is signed when sent; nothing is presigned. Before sending, it refuses headers it can't carry (validation), D33's
- * buckets (configuration) and a content length that isn't its body's (a machine's bug); after, a failure is thrown as
- * the SDK threw it, for the retry policy, and a 2xx without what its call exists for is an
- * [UnreadableResponseException]. [openFile] opens an upload's file; a test seam.
+ * The transfer engine's requests through the SDK (§5.6), on [clients]' transfer clients, copies of the root with one
+ * attempt per call (D41). A data request (PutObject, UploadPart, GetObject) goes on a data client, which counts an
+ * upload's bytes and logs nothing, through S3 Transfer Acceleration when its target says so, after D33's name check; a
+ * control request (Create, Complete, Abort, ListParts, HeadObject) on a control client, which logs as `configureClient`
+ * says and is never accelerated. Every request is signed when sent; nothing is presigned. Below a call only OkHttp
+ * sends a request again, as [TransferTransport] says: after a stale pooled connection, or once more after a 408 that
+ * asks for no wait, a 503 with `Retry-After: 0` or a 421 on a coalesced HTTP/2 connection. Before sending, it refuses
+ * headers it can't carry (validation), D33's buckets (configuration) and a content length that isn't its body's (a
+ * machine's bug); after, a failure is thrown as the SDK threw it, for the retry policy, and a Create or a part answered
+ * without its upload ID or ETag is one of [TransportErrors]. [openFile] opens an upload's file; a test seam.
  */
 internal class SdkTransport(
     private val clients: SdkClientCache,
@@ -88,7 +92,9 @@ internal class SdkTransport(
                 this.body = body.toByteStream(openFile)
             }
         }
-        return response.eTag ?: throw UnreadableResponseException("UploadPart", "ETag")
+        val eTag = response.eTag
+        if (eTag.isNullOrEmpty()) throw TransportErrors.missingPartETag()
+        return eTag
     }
 
     override suspend fun getObject(request: GetRequest, sink: DownloadSink, counter: ProgressCounter): GetOutcome {
@@ -119,7 +125,9 @@ internal class SdkTransport(
             serverSideEncryption = request.sse?.algorithm()
             ssekmsKeyId = request.sse?.keyId
         }
-        return response.uploadId ?: throw UnreadableResponseException("CreateMultipartUpload", "UploadId")
+        val uploadId = response.uploadId
+        if (uploadId.isNullOrEmpty()) throw TransportErrors.missingUploadId()
+        return uploadId
     }
 
     override suspend fun completeMultipartUpload(request: CompleteRequest): CompleteOutcome {
@@ -137,9 +145,9 @@ internal class SdkTransport(
                 }
             }
         }
-        // An empty 200 deserializes to a result without an ETag (spike J4 1o): S3 may not have completed the upload.
-        val eTag = response.eTag ?: throw UnreadableResponseException("CompleteMultipartUpload", "ETag")
-        return CompleteOutcome(eTag, response.versionId)
+        // Its ETag is optional, as in Swift: a 2xx without one, such as an empty 200 (spike J4 1o), completes the
+        // upload.
+        return CompleteOutcome(response.eTag, response.versionId)
     }
 
     override suspend fun abortMultipartUpload(request: AbortRequest) {
@@ -167,31 +175,46 @@ internal class SdkTransport(
             bucket = request.target.scope.bucket
             key = request.target.key
         }
-        val size = response.contentLength ?: throw UnreadableResponseException("HeadObject", "Content-Length")
-        return HeadOutcome(size, response.eTag, response.lastModified?.epochMilliseconds, response.versionId)
+        // A header S3 didn't send is null, the size included, as in Swift.
+        return HeadOutcome(
+            response.contentLength,
+            response.eTag,
+            response.lastModified?.epochMilliseconds,
+            response.versionId
+        )
     }
 
     // PutObject, UploadPart and GetObject: accelerated when the target says so, once D33's check passes.
     private fun dataClient(target: ObjectTarget): S3Client {
         if (target.accelerate) BucketResolver.checkAcceleration(target.scope.bucket)
-        return clients.transferClient(target.scope.region, target.accelerate)
+        return clients.dataClient(target.scope.region, target.accelerate)
     }
 
     // Create, Complete, Abort, ListParts and HeadObject: never accelerated (D33).
-    private fun controlClient(target: ObjectTarget): S3Client =
-        clients.transferClient(target.scope.region, accelerate = false)
+    private fun controlClient(target: ObjectTarget): S3Client = clients.controlClient(target.scope.region)
 }
 
 /**
- * A 2xx response without what its call exists for, such as a CompleteMultipartUpload 200 with an empty body (spike J4
- * item 1x): S3 may not have done what was asked, so it is retried as a transient failure, not taken as a success. Its
- * message names the call and the missing field, never a key.
+ * Swift's errors for a 2xx without what its call exists for (spike J4): unknown, so the request fails at once, with no
+ * cause; neither names a key. Any other call reads what came: a listed part without its number or ETag is dropped, so
+ * the upload sends it again, and any other field S3 didn't send is null.
  */
-internal class UnreadableResponseException(call: String, field: String) :
-    Exception("S3's $call response had no $field.")
+internal object TransportErrors {
+    /** A CreateMultipartUpload 2xx without an upload ID, or with an empty one. */
+    fun missingUploadId() = AmplifyS3UnknownException(
+        "S3 created the multipart upload without returning its upload ID.",
+        "Start the upload again."
+    )
+
+    /** An UploadPart 2xx without an ETag, or with an empty one. */
+    fun missingPartETag() = AmplifyS3UnknownException(
+        "S3 took a part of the upload without returning its ETag.",
+        "Start the upload again."
+    )
+}
 
 /**
- * Runs [call] with [counter]'s [ProgressSink] in its context, for the transfer clients' interceptor. A stopped
+ * Runs [call] with [counter]'s [ProgressSink] in its context, for the data clients' interceptor. A stopped
  * attempt's 2xx wins (T7): `withContext`, and the SDK's own scope before it, end a call whose coroutine was cancelled
  * after its 2xx came with the cancellation, so the value [call] returned, else the one the interceptor or [call]
  * recorded in the sink, is returned. A call that got neither rethrows.
@@ -353,19 +376,18 @@ internal fun parseContentRange(header: String?): ContentRange? {
  * One ListParts page as the pager reads it (spike J4, gate 4.10): its parts, none for a page without any; and the
  * marker the next page starts after, while there are more: while `IsTruncated` is true, or, without `IsTruncated`,
  * while an integer `NextPartNumberMarker` comes. That marker, else the page's highest part number; a marker that isn't
- * an integer counts as absent. A part without its number, size or ETag, or a page without the upload ID, can't be read.
+ * an integer counts as absent. As in Swift, a part without its number or ETag is dropped, so the upload sends it again,
+ * one without its size is kept without one, and the page's upload ID isn't read.
  */
 internal fun ListPartsResponse.toPartsPage(): PartsPage {
-    if (uploadId == null) throw UnreadableResponseException("ListParts", "UploadId")
-    val listed = parts.orEmpty().map { part ->
-        ListedPart(
-            number = part.partNumber ?: throw UnreadableResponseException("ListParts", "PartNumber"),
-            size = part.size ?: throw UnreadableResponseException("ListParts", "Size"),
-            eTag = part.eTag ?: throw UnreadableResponseException("ListParts", "ETag")
-        )
+    val pageParts = parts.orEmpty()
+    val listed = pageParts.mapNotNull { part ->
+        val number = part.partNumber ?: return@mapNotNull null
+        val eTag = part.eTag ?: return@mapNotNull null
+        ListedPart(number, part.size, eTag)
     }
     val marker = nextPartNumberMarker?.toIntOrNull()
     val more = isTruncated ?: (marker != null)
-    val next = if (more) marker ?: listed.maxOfOrNull { it.number } else null
+    val next = if (more) marker ?: pageParts.mapNotNull { it.partNumber }.maxOrNull() else null
     return PartsPage(listed, next)
 }

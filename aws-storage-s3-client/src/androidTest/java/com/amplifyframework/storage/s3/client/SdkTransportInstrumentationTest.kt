@@ -62,6 +62,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -77,7 +78,13 @@ class SdkTransportInstrumentationTest : S3DeviceTestBase() {
     private val directory = File(
         ApplicationProvider.getApplicationContext<Context>().cacheDir,
         "s3-client-transport-${UUID.randomUUID()}"
-    ).apply { mkdirs() }
+    )
+
+    // Made for each attempt, since the retry rule runs this instance again after @After deleted it.
+    @Before
+    fun makeDirectory() {
+        directory.mkdirs()
+    }
 
     @After
     fun deleteFiles() {
@@ -85,8 +92,9 @@ class SdkTransportInstrumentationTest : S3DeviceTestBase() {
     }
 
     /**
-     * PutObject from a file stores its content type, its metadata, a value that isn't ASCII as RFC 2047's encoded word,
-     * and SSE-S3, counting the payload once; GetObject reads a range of it pinned to its ETag, and HeadObject its size.
+     * PutObject from a file stores its content type, its metadata, a value that isn't ASCII as RFC 2047's encoded word
+     * and a value with a space at either end without them, as a header carries it, and SSE-S3, counting the payload
+     * once; GetObject reads a range of it pinned to its ETag, and HeadObject its size.
      */
     @Test
     fun putObjectStoresItsHeadersAndGetObjectReadsARangeOfIt() = deviceTest {
@@ -108,7 +116,7 @@ class SdkTransportInstrumentationTest : S3DeviceTestBase() {
                 PutRequest(
                     target,
                     contentType = "image/jpeg",
-                    metadata = mapOf("camera" to "X100", "caption" to "Café"),
+                    metadata = mapOf("camera" to "X100", "caption" to "Café", "draft" to " Draft "),
                     sse = S3ServerSideEncryption.AES256,
                     contentLength = data.size.toLong()
                 ),
@@ -123,11 +131,13 @@ class SdkTransportInstrumentationTest : S3DeviceTestBase() {
             ReadBack(put, stored, got, transport.headObject(HeadRequest(target)))
         }
 
-        // Then: S3 stored the content type, the ASCII value as it is, the other as an encoded word of its UTF-8, and
-        // SSE-S3; the counter counted the payload once
+        // Then: S3 stored the content type, the ASCII values as they are, the padded one as OkHttp trimmed it, as
+        // Swift's Create sends one, the other as an encoded word of its UTF-8, and SSE-S3; the counter counted the
+        // payload once
         val (put, stored, got, head) = readBack
         stored.contentType shouldBe "image/jpeg"
         stored.metadata.orEmpty()["camera"] shouldBe "X100"
+        stored.metadata.orEmpty()["draft"] shouldBe "Draft"
         decodedWord(stored.metadata.orEmpty()["caption"].shouldNotBeNull()) shouldBe "Café"
         stored.serverSideEncryption shouldBe ServerSideEncryption.Aes256
         sent.drain() shouldBe data.size.toLong()

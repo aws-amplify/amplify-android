@@ -30,6 +30,7 @@ import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.failed
 import com.amplifyframework.storage.s3.client.support.fixedRandom
 import com.amplifyframework.storage.s3.client.support.s3Failure
@@ -71,18 +72,20 @@ class RetryPolicyTest {
             failed(socketTimeout()),
             failed(s3Failure(503)),
             failed(s3Failure(408)),
-            failed(s3Failure(500))
+            failed(DeviceFailures.unknownHost)
         )
 
-        // When: four attempts fail, with a timeout, a 503 and a 408 with no code, and a 500, all counted
+        // When: four attempts fail, with a timeout, a 503 and a 408 with no code, and a host lookup on the device,
+        // all counted
         val decisions = failures.map { policy.decide(it, budget) }
 
-        // Then: the first three are retried after 0.25 s, 0.5 s and 1 s, and the fourth fails with the 500's error; a
-        // bare 503 and a 408 are transient, as Swift's are, not throttling or permanent
+        // Then: the first three are retried after 0.25 s, 0.5 s and 1 s, and the fourth fails with the host lookup's
+        // error; a bare 503 and a 408 are transient, as Swift's are, not throttling or permanent, and a host lookup
+        // spends the same tier, as Swift's cannotFindHost does, so a wrong region fails fast (RetryPolicy.swift:13-21)
         decisions.take(3).map { it.delay() } shouldContainExactly listOf(second / 4, second / 2, second)
         decisions.take(3).forEach { (it as RetryDecision.RetryAfter).counted shouldBe true }
         val error = decisions[3].shouldBeInstanceOf<RetryDecision.Fail>().error
-        error.shouldBeInstanceOf<AmplifyS3ServiceException>().statusCode shouldBe 500
+        error.shouldBeInstanceOf<AmplifyS3UnknownException>().message shouldBe "S3's host could not be found."
         budget.transient shouldBe 4
         budget.throttled shouldBe 0
     }
@@ -391,8 +394,9 @@ class RetryPolicyTest {
     @Test
     fun `a permanent failure fails at once with its error, whatever is left of the budget`() {
         // Given: S3's 403 AccessDenied, a 404, the engine's own local file error, an Error, an
-        // IllegalArgumentException; the SDK's configuration, an endpoint rule and a closed engine; and the download and
-        // multipart specials, which their machines decide before asking
+        // IllegalArgumentException; the SDK's configuration, an endpoint rule and a closed engine; the download and
+        // multipart specials, which their machines decide before asking; and, on the device, an untrusted certificate
+        // and a certificate for another host (spike S10)
         val sinkFailed = CoordinatorErrors.sinkFailed(IOException("Read-only file system"))
         val failures = listOf(
             failed(s3Failure(403, "AccessDenied")) to RetryClass.REFUSED,
@@ -406,19 +410,32 @@ class RetryPolicyTest {
             failed(s3Failure(412, "PreconditionFailed")) to RetryClass.PRECONDITION_FAILED,
             failed(s3Failure(416, "InvalidRange")) to RetryClass.RANGE_NOT_SATISFIABLE,
             failed(s3Failure(404, "NoSuchUpload")) to RetryClass.NO_SUCH_UPLOAD,
-            failed(s3Failure(400, "InvalidPart")) to RetryClass.INVALID_PART
+            failed(s3Failure(400, "InvalidPart")) to RetryClass.INVALID_PART,
+            failed(DeviceFailures.untrusted) to RetryClass.UNKNOWN,
+            failed(DeviceFailures.hostnameMismatch) to RetryClass.UNKNOWN
         )
 
-        // When / Then: each fails the request with its own mapped error and counts nothing; the engine's own error as
-        // it is
+        // When / Then: each fails the request with its own mapped error and counts nothing, whether or not its attempt
+        // was countable; the engine's own error as it is
         failures.forEachIndexed { index, (failure, retryClass) ->
             withClue("$index $retryClass") {
                 RetryPolicy.classify(failure) shouldBe retryClass
-                val budget = RetryBudget()
-                policy.decide(failure, budget).shouldBeInstanceOf<RetryDecision.Fail>()
-                budget shouldBe RetryBudget()
+                listOf(true, false).forEach { countable ->
+                    val budget = RetryBudget()
+                    policy.decide(failure, budget, countable).shouldBeInstanceOf<RetryDecision.Fail>()
+                    budget shouldBe RetryBudget()
+                }
             }
         }
+        // The certificate failures with their own texts, as Swift's -1201 to -1204 fail (Swift's
+        // testAPermanentFailureFailsAtOnce, RetryPolicyTests.swift:357-375)
+        val certificates = failures.takeLast(2).map { (failure, _) ->
+            (policy.decide(failure, RetryBudget(), countable = false) as RetryDecision.Fail).error.message
+        }
+        certificates shouldContainExactly listOf(
+            "The server's TLS certificate could not be trusted.",
+            "The server's TLS certificate was not accepted for S3's host."
+        )
         (policy.decide(failures[2].first, RetryBudget()) as RetryDecision.Fail).error shouldBeSameInstanceAs sinkFailed
         (policy.decide(failures[2].first, RetryBudget()) as RetryDecision.Fail).error
             .shouldBeInstanceOf<AmplifyS3LocalFileException>()

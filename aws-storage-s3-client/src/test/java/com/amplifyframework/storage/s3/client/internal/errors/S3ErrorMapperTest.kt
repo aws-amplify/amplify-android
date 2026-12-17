@@ -50,7 +50,6 @@ import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3NotFoundException
 import com.amplifyframework.storage.s3.client.AmplifyS3ServiceException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
-import com.amplifyframework.storage.s3.client.internal.transport.UnreadableResponseException
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.PeerFailures
@@ -1128,17 +1127,4 @@ class S3ErrorMapperTest {
             // When / Then
             cases.forEach { (call, response, expected) -> fixture.failure(call, response).shouldMatch(expected) }
         }
-
-    @Test
-    fun `a 2xx the transport couldn't read is the unreadable-response error`() {
-        // Given: the transport's own failure for a CompleteMultipartUpload 200 without its ETag (spike J4 1o)
-        val unreadable = UnreadableResponseException("CompleteMultipartUpload", "ETag")
-
-        // When
-        val error = S3ErrorMapper.map(unreadable, S3Action.COMPLETE_MULTIPART)
-
-        // Then
-        error.shouldMatch(unknown("S3's response could not be read.", retryLater))
-        (error.cause as RedactedCause).className shouldBe UnreadableResponseException::class.java.name
-    }
 }

@@ -27,18 +27,23 @@ class UploadHeadersTest {
     private val nameSuggestion = "Use metadata names of ASCII letters, digits and hyphens, such as \"camera-model\"."
 
     @Test
-    fun `a value a header keeps goes as it is, and any other as one encoded word of its UTF-8`() {
-        // Given: printable ASCII from a space to a tilde, an empty value, and text that isn't an encoded word; then
-        // values outside it: Latin-1, a CR and an LF, a tab, DEL, a control character and a character outside the
-        // BMP; values a header would trim, with a space at either end; and values holding an encoded word, which S3
-        // would decode
+    fun `printable ASCII goes as it is, and any other value as one encoded word of its UTF-8`() {
+        // Given: printable ASCII from a space to a tilde, an empty value, and text that isn't an encoded word; values
+        // with a space at either end, which OkHttp trims, as Swift sends them; and values holding an encoded word,
+        // which S3 may decode, as Swift sends them too; then values outside printable ASCII: Latin-1, a CR and an LF,
+        // a tab, DEL, a control character and a character outside the BMP
         val asIs = listOf(
             "Canon EOS R5",
             "",
             "a !\"#\$%&'()*+,-./0123456789:;<=>?@AZ[\\]^_`az{|}~",
             "=?",
             "a=?b?c",
-            "=?UTF-8?X?SGk=?="
+            "=?UTF-8?X?SGk=?=",
+            " Draft",
+            "Draft ",
+            " ",
+            "=?UTF-8?B?SGk=?=",
+            "note: =?iso-8859-1?q?caf=E9?= here"
         )
         val encoded = listOf(
             "café",
@@ -46,12 +51,7 @@ class UploadHeadersTest {
             "tab\there",
             "del\u007F",
             "nul\u0000",
-            "camera 📷",
-            " Draft",
-            "Draft ",
-            " ",
-            "=?UTF-8?B?SGk=?=",
-            "note: =?iso-8859-1?q?caf=E9?= here"
+            "camera 📷"
         )
 
         // When / Then: the first as given; each other as =?UTF-8?B?…?= whose base64 decodes to its UTF-8
@@ -124,23 +124,20 @@ class UploadHeadersTest {
     }
 
     @Test
-    fun `names that differ only in case are validation, since header names ignore case`() {
-        // Given: two names a header would send as one, among others, inserted in either order
+    fun `names that differ only in case send one header, the first in sorted order`() {
+        // Given: two names a header can't tell apart, among others, inserted in either order
         val first = linkedMapOf("Author" to "Ana", "camera" to "X100", "author" to "Bo")
         val second = linkedMapOf("author" to "Bo", "camera" to "X100", "Author" to "Ana")
 
         // When
-        val errors = listOf(first, second).map { UploadHeaders.failure(it, null).shouldNotBeNull() }
+        val sent = listOf(first, second).map(UploadHeaders::encoded)
 
-        // Then: the same error either way, whose texts name neither name
-        errors.map { it.message }.distinct() shouldBe listOf(
-            "Two metadata names differ only in case, and metadata is sent as headers, whose names ignore case."
-        )
-        errors[0].recoverySuggestion shouldBe "Use metadata names that differ in more than letter case."
-        listOf(errors[0].message, errors[0].recoverySuggestion, errors[0].toString()).forEach {
-            it.orEmpty() shouldNotContain "uthor"
-        }
-        UploadHeaders.failure(mapOf("author" to "Ana", "camera-author" to "Bo"), null).shouldBeNull()
+        // Then: nothing fails, as in Swift, and either way only the name first in sorted order goes, with its value,
+        // as Swift keeps one of a response's headers; a name that only contains another differs from it
+        listOf(first, second).forEach { UploadHeaders.failure(it, null).shouldBeNull() }
+        sent.forEach { it shouldBe mapOf("Author" to "Ana", "camera" to "X100") }
+        UploadHeaders.encoded(mapOf("author" to "Ana", "camera-author" to "Bo")) shouldBe
+            mapOf("author" to "Ana", "camera-author" to "Bo")
     }
 
     @Test

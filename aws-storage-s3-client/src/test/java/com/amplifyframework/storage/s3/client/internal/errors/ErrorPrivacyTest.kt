@@ -69,12 +69,13 @@ import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
+import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
-import com.amplifyframework.storage.s3.client.internal.transport.UnreadableResponseException
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
 import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
 import com.amplifyframework.storage.s3.client.internal.transport.copyBody
@@ -1047,11 +1048,33 @@ class ErrorPrivacyTest {
                 )
             }
         },
-        Source("a 2xx without its result, which the transport can't read", "response had no", holdsSecret = false) {
-            RetryPolicy.mapped(
-                failed(UnreadableResponseException("CompleteMultipartUpload", "ETag")),
-                S3Action.COMPLETE_MULTIPART
-            )
+        Source(
+            "a Create of the private key answered without an upload ID",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(key) }
+        ) {
+            val transport = testClient(engine = CapturingHttpEngine()).core.context.transport
+            val target = ObjectTarget(ScopeKey.of("my-app-bucket", "us-east-1"), key, false)
+            shouldThrow<AmplifyS3Exception> {
+                transport.createMultipartUpload(CreateRequest(target, null, emptyMap(), null))
+            }
+        },
+        Source(
+            "a part of the private key answered without an ETag",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(key) }
+        ) {
+            val transport = testClient(engine = CapturingHttpEngine()).core.context.transport
+            val target = ObjectTarget(ScopeKey.of("my-app-bucket", "us-east-1"), key, false)
+            shouldThrow<AmplifyS3Exception> {
+                transport.uploadPart(
+                    PartRequest(target, uploadId, 1, 10),
+                    UploadBody.Bytes(ByteArray(10), 0, 10),
+                    ProgressCounter(AttemptTag(TransferId.random(), 1, 1), 10) {}
+                )
+            }
         },
         Source("an upload's file gone before the transport read it, named by its path", "No such file") {
             val gone = File(Files.createTempDirectory(identityId).toFile(), "photo.jpg")
@@ -1097,15 +1120,6 @@ class ErrorPrivacyTest {
         },
         Source("a metadata name a header can't hold", null, cause = Cause.NONE, given = { listOf("$key:") }) {
             checkNotNull(UploadHeaders.failure(mapOf("$key:" to "value"), null))
-        },
-        Source(
-            "metadata names that differ only in case",
-            null,
-            cause = Cause.NONE,
-            given = { listOf("Account-123456789012", "account-123456789012") }
-        ) {
-            val names = mapOf("Account-123456789012" to "a", "account-123456789012" to "b")
-            checkNotNull(UploadHeaders.failure(names, null))
         },
         Source("a content type outside printable ASCII", null, cause = Cause.NONE, given = { listOf(contentType) }) {
             checkNotNull(UploadHeaders.failure(emptyMap(), contentType))

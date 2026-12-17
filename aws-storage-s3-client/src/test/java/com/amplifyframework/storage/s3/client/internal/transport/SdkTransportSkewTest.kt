@@ -146,20 +146,24 @@ class SdkTransportSkewTest {
             wire.server.dispatcher = window
             val file = randomFile(10)
 
-            // When: a transfer's PutObject, then HEADs through the root and through a request copy for another
-            // region, which the endpoint override sends to the same server, and the transfer client's next PutObject
+            // When: a transfer's PutObject, on the data client, then HEADs through the root, through a request copy
+            // for another region, which the endpoint override sends to the same server, and through the transport's
+            // control client, and the data client's next PutObject
             val first = runCatching { wire.put(file) }.exceptionOrNull().shouldNotBeNull().asThrown()
             val clients = wire.client.core.context.clients
             clients.client(testConfiguration.region, accelerate = false).head()
             // Closed here, since the wire client closes only its own region's clients.
             clients.client("eu-west-1", accelerate = false).use { it.head() }
+            val control = wire.transport.headObject(HeadRequest(wire.target()))
             val second = wire.put(file)
 
             // Then: the first was S3's RequestTimeTooSkewed, which the policy calls clock skew; the SDK learned S3's
-            // time from it, and the root, the request copy and the transfer client all signed with it (PRB-A:E3)
+            // time from it, and the root, the request copy, the control client and the data client all signed with it
+            // (PRB-A:E3)
             RetryPolicy.classify(failed(first)) shouldBe RetryClass.CLOCK_SKEW
+            control.eTag shouldBe "\"in-window\""
             second.eTag shouldBe "\"in-window\""
-            window.skews.size shouldBe 4
+            window.skews.size shouldBe 5
             window.skews[0].abs().toMinutes() shouldBe 20
             window.skews.drop(1).forEach { it.abs() shouldBeLessThan JavaDuration.ofMinutes(1) }
         }
@@ -216,7 +220,8 @@ class SdkTransportSkewTest {
             val put = wire.put(randomFile(10))
             val head = wire.transport.headObject(HeadRequest(wire.target()))
 
-            // Then: both went through the transfer client, a copy of the root copy, whose engine is still shared
+            // Then: both went through, on the data client and the control client, copies of the root copy, whose
+            // engine is still shared
             put.eTag shouldBe "\"in-window\""
             head.eTag shouldBe "\"in-window\""
         }

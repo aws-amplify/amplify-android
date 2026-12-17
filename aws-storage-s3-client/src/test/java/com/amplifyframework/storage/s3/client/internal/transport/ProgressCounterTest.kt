@@ -95,6 +95,52 @@ class ProgressCounterTest {
     }
 
     @Test
+    fun `an attempt counts no more than its body`() {
+        // Given: a 100-byte upload's counter
+        val counter = ProgressCounter(tag, limit = 100) {}
+
+        // When: its pass reads 150 bytes, as a body's aws-chunked framing or a resend within the pass would add, then
+        // 50 more
+        counter.add(150)
+        val first = counter.drain()
+        counter.add(50)
+
+        // Then: the body's 100 bytes both times, as Swift counts a report past the total (Swift's
+        // testAnAttemptCountsNoMoreThanItsBody, UploadMachineTests.swift:598-617 on slot 21)
+        first shouldBe 100
+        counter.drain() shouldBe 100
+    }
+
+    @Test
+    fun `a part's progress is counted within its size`() {
+        // Given: an upload of two 5 MiB parts, each with an attempt's counter, whose counts the test adds as a
+        // multipart machine would
+        val mib = 1024L * 1024
+        val first = ProgressCounter(AttemptTag(TransferId("transfer"), 1, 1), limit = 5 * mib) {}
+        val second = ProgressCounter(AttemptTag(TransferId("transfer"), 2, 1), limit = 5 * mib) {}
+        val shown = mutableListOf<Long>()
+        fun show() {
+            shown += first.drain() + second.drain()
+        }
+
+        // When: part 1 sends 3 MiB, then sends its body again and reaches 1 MiB; part 2 sends 1 MiB, then 5 MiB more
+        // in the same pass
+        first.add(3 * mib)
+        show()
+        first.startPass()
+        first.add(mib)
+        show()
+        second.add(mib)
+        show()
+        second.add(5 * mib)
+        show()
+
+        // Then: 3, 3, 4, then 8 MiB of 10: each part at most its size, and never less than it counted before (Swift's
+        // testAPartsProgressIsCountedWithinItsSize, MultipartUploadMachineTests.swift:1757-1777 on slot 22)
+        shown shouldBe listOf(3 * mib, 3 * mib, 4 * mib, 8 * mib)
+    }
+
+    @Test
     fun `a download's response posts, is taken once, and only the first counts`() {
         // Given
         val posts = AtomicInteger()

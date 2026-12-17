@@ -29,7 +29,6 @@ import aws.smithy.kotlin.runtime.io.SdkSource
 import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.S3ByteRange
-import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
 import com.amplifyframework.storage.s3.client.internal.policy.RetryClass
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
@@ -51,6 +50,7 @@ import io.kotest.matchers.comparables.shouldBeLessThan
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.kotest.matchers.types.shouldBeSameInstanceAs
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -505,13 +505,22 @@ class SdkTransportFailureTest {
     }
 
     @Test
-    fun `an unreadable response is an unknown error that says so, with its cause redacted`() {
-        // Given / When: the transport's own failure for a 2xx without its result
-        val error = RetryPolicy.mapped(failed(UnreadableResponseException("UploadPart", "ETag")), S3Action.UPLOAD)
+    fun `the missing upload ID and part ETag errors name no key and carry no cause`() {
+        // Given / When: the transport's errors for a Create without its upload ID and a part without its ETag, as the
+        // retry policy fails a request with them
+        val errors = listOf(TransportErrors.missingUploadId(), TransportErrors.missingPartETag()).map { error ->
+            RetryPolicy.mapped(failed(error), S3Action.UPLOAD).also { it shouldBeSameInstanceAs error }
+        }
 
-        // Then: the unreadable-response text, and a surrogate cause that keeps the class, never the message
-        error.shouldBeInstanceOf<AmplifyS3UnknownException>().message shouldBe "S3's response could not be read."
-        error.recoverySuggestion shouldBe "This is usually temporary. Retry the operation later."
-        error.cause.shouldBeInstanceOf<RedactedCause>().className shouldBe UnreadableResponseException::class.java.name
+        // Then: Swift's unknown errors, their texts fixed phrases, with nothing underneath to print
+        // (MultipartUploadMachineTests.swift:871-893)
+        errors.map { it.shouldBeInstanceOf<AmplifyS3UnknownException>().message } shouldBe listOf(
+            "S3 created the multipart upload without returning its upload ID.",
+            "S3 took a part of the upload without returning its ETag."
+        )
+        errors.forEach {
+            it.recoverySuggestion shouldBe "Start the upload again."
+            it.cause shouldBe null
+        }
     }
 }

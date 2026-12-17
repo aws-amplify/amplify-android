@@ -22,43 +22,55 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
- * One client's SDK clients, one per region and acceleration setting, and one transfer client per pair too: [root], a
- * copy of `s3Client` made in the constructor, for the default region without acceleration, and a copy of [root] for
- * each other request pair, and for each transfer pair, made on first use. Request copies keep `configureClient`'s
- * settings; transfer copies replace its retry strategy, its attempt and call timeouts and its body logging. All keep
- * the user-agent interceptor, and share the engine, the credentials and the learned clock skew; none is `s3Client`, so
- * closing `s3Client` breaks none of them.
+ * One client's SDK clients, of three kinds, each one per region and acceleration setting: request clients for the
+ * request APIs; data clients for the transfer requests that carry an object's bytes, PutObject, UploadPart and
+ * GetObject; and control clients for a transfer's Create, Complete, Abort, ListParts and HeadObject, never accelerated.
+ * [root], a copy of `s3Client` made in the constructor, is the request client of the default region without
+ * acceleration; every other client is a copy of [root], made on first use. Request copies keep `configureClient`'s
+ * settings. Transfer copies replace its retry strategy and its attempt and call timeouts (D41); data copies also log
+ * nothing, since Swift's URLSession transfers log nothing, while control copies keep its log mode, as Swift's control
+ * calls do. All keep the user-agent interceptor, and share the engine, the credentials and the learned clock skew; none
+ * is `s3Client`, so closing `s3Client` breaks none of them.
  */
 internal class SdkClientCache(
     private val root: S3Client,
     defaultRegion: String,
-    // A test seam, as copy is: the client always copies transfer clients with transferCopyOf.
-    private val transferCopy: (root: S3Client, region: String, accelerate: Boolean) -> S3Client = ::transferCopyOf,
+    // Test seams, as copy is: the client always copies transfer clients with dataCopyOf and controlCopyOf.
+    private val dataCopy: (root: S3Client, region: String, accelerate: Boolean) -> S3Client = ::dataCopyOf,
+    private val controlCopy: (root: S3Client, region: String) -> S3Client = ::controlCopyOf,
     // A test seam: tests count or hold the copies; the client always copies with copyOf.
     private val copy: (root: S3Client, region: String, accelerate: Boolean) -> S3Client = ::copyOf
 ) {
-    private data class Key(val region: String, val accelerate: Boolean, val transfer: Boolean)
+    private enum class Kind { REQUEST, DATA, CONTROL }
+
+    private data class Key(val kind: Kind, val region: String, val accelerate: Boolean)
 
     private val lock = ReentrantLock()
-    private val clients = hashMapOf(Key(defaultRegion, accelerate = false, transfer = false) to root)
+    private val clients = hashMapOf(Key(Kind.REQUEST, defaultRegion, accelerate = false) to root)
 
     /** The client for [region], with acceleration or without; every call for one pair returns one instance. */
-    fun client(region: String, accelerate: Boolean): S3Client = lookup(Key(region, accelerate, transfer = false))
+    fun client(region: String, accelerate: Boolean): S3Client = lookup(Key(Kind.REQUEST, region, accelerate))
 
     /**
-     * The transfer client for [region], with acceleration or without (D41): one attempt per call, since the retry
-     * policy is the transfers' only budget, and the progress interceptor; every call for one pair returns one instance.
+     * The data client for [region], with acceleration or without (D41): one attempt per call, no timeout, no logging,
+     * and the progress interceptor; every call for one pair returns one instance.
      */
-    fun transferClient(region: String, accelerate: Boolean): S3Client = lookup(Key(region, accelerate, transfer = true))
+    fun dataClient(region: String, accelerate: Boolean): S3Client = lookup(Key(Kind.DATA, region, accelerate))
+
+    /**
+     * The control client for [region] (D41): one attempt per call and no timeout, with `configureClient`'s log mode,
+     * never accelerated (D33); every call for one region returns one instance.
+     */
+    fun controlClient(region: String): S3Client = lookup(Key(Kind.CONTROL, region, accelerate = false))
 
     private fun lookup(key: Key): S3Client {
         lock.withLock { clients[key] }?.let { return it }
         // Made outside the lock, which guards only the map; when two first calls race, the first stored wins and the
         // other copy is closed at once, so it holds no share of the engine.
-        val made = if (key.transfer) {
-            transferCopy(root, key.region, key.accelerate)
-        } else {
-            copy(root, key.region, key.accelerate)
+        val made = when (key.kind) {
+            Kind.REQUEST -> copy(root, key.region, key.accelerate)
+            Kind.DATA -> dataCopy(root, key.region, key.accelerate)
+            Kind.CONTROL -> controlCopy(root, key.region)
         }
         val stored = lock.withLock { clients.getOrPut(key) { made } }
         if (stored !== made) made.close()
@@ -71,25 +83,30 @@ internal class SdkClientCache(
             enableAccelerate = accelerate
         }
 
-        // configureClient's retries and timeouts stay with the request copies: a transfer retries by the engine's
-        // policy (D8, D41), and its stall watchdog and the engine's socket timeouts bound a part a request's timeout
-        // would cut. Body logging would read a counted body whole before OkHttp sends it, and a download's into memory.
-        fun transferCopyOf(root: S3Client, region: String, accelerate: Boolean): S3Client = root.withConfig {
+        // No logging, which would read a counted body whole before OkHttp sends it, and a download's into memory; set,
+        // since a copy keeps the log mode configureClient gave the root.
+        fun dataCopyOf(root: S3Client, region: String, accelerate: Boolean): S3Client = root.withConfig {
             this.region = region
             enableAccelerate = accelerate
-            retryStrategy { maxAttempts = 1 }
-            attemptTimeout = null
-            callTimeout = null
-            logMode = logMode?.withoutBodies()
+            transferPolicy()
+            logMode = LogMode.Default
             interceptors += TransferProgressInterceptor
         }
 
-        // Headers only, where configureClient asked for bodies too.
-        fun LogMode.withoutBodies(): LogMode {
-            var mode = this
-            if (isEnabled(LogMode.LogRequestWithBody)) mode = mode - LogMode.LogRequestWithBody + LogMode.LogRequest
-            if (isEnabled(LogMode.LogResponseWithBody)) mode = mode - LogMode.LogResponseWithBody + LogMode.LogResponse
-            return mode
+        // configureClient's log mode, bodies included, as Swift's control calls log by its clientLogMode.
+        fun controlCopyOf(root: S3Client, region: String): S3Client = root.withConfig {
+            this.region = region
+            enableAccelerate = false
+            transferPolicy()
+        }
+
+        // configureClient's retries and timeouts stay with the request copies: a transfer retries by the engine's
+        // policy (D8, D41), and its stall watchdog and the engine's socket timeouts bound a part a request's timeout
+        // would cut.
+        fun S3Client.Config.Builder.transferPolicy() {
+            retryStrategy { maxAttempts = 1 }
+            attemptTimeout = null
+            callTimeout = null
         }
     }
 }

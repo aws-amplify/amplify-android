@@ -107,8 +107,9 @@ internal class WireClient private constructor(
 
     override fun close() {
         val clients = client.core.context.clients
-        // The transfer client first: a test that sent nothing makes it here, which needs the root open.
-        clients.transferClient(testConfiguration.region, accelerate = false).close()
+        // The transfer clients first: a test that sent nothing makes them here, which needs the root open.
+        clients.dataClient(testConfiguration.region, accelerate = false).close()
+        clients.controlClient(testConfiguration.region).close()
         clients.client(testConfiguration.region, accelerate = false).close()
         client.s3Client.close()
         mockServer?.close()

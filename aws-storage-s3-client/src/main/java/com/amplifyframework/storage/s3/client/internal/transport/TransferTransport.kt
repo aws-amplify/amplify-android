@@ -21,14 +21,17 @@ import java.io.File
 
 /**
  * The transfer engine's S3 requests, one SDK call per attempt: one per client context. Below a call only OkHttp sends
- * a request again, a bodiless or replayable one on a new connection when a pooled one fails (spike J2). Before sending,
- * a call refuses what it can't send: headers it can't carry (`AmplifyS3ValidationException`), acceleration for a bucket
- * that can't have it (`AmplifyS3ConfigurationException`, D33), and a content length that isn't its body's
+ * a request again, a bodiless or replayable one: on a new connection when a pooled one fails (spike J2), or once more
+ * after a 408 that asks for no wait, a 503 with `Retry-After: 0` or a 421 on a coalesced HTTP/2 connection. Before
+ * sending, a call refuses what it can't send: headers it can't carry (`AmplifyS3ValidationException`), acceleration for
+ * a bucket that can't have it (`AmplifyS3ConfigurationException`, D33), and a content length that isn't its body's
  * (`IllegalArgumentException`, a machine's bug). Any other failure is thrown as it is, for the retry policy to
  * classify, with two exceptions: an `IOException` from [DownloadSink.write] is the local file's, so [getObject] throws
- * it as an `AmplifyS3LocalFileException`, as the effect does for the sink's cut and force (§5.7 step 7); and a 2xx
- * without what its call exists for, such as an upload ID or an ETag, is the transport's own
- * `UnreadableResponseException` (spike J4). Cancelling the calling coroutine cancels the call.
+ * it as an `AmplifyS3LocalFileException`, as the effect does for the sink's cut and force (§5.7 step 7); and a Create
+ * answered without an upload ID, or a part without an ETag, is Swift's `AmplifyS3UnknownException` for it, which fails
+ * its request at once (spike J4). Any other 2xx is read as it came: a listed part without its number or ETag is
+ * dropped, so the upload sends it again, and any other field S3 didn't send is null. Cancelling the calling coroutine
+ * cancels the call.
  */
 internal interface TransferTransport {
     /** One PutObject of [body], counting the bytes sent into [counter]; S3's ETag and version ID. */
@@ -125,11 +128,11 @@ internal data class CompleteOutcome(val eTag: String?, val versionId: String?)
 /** One ListParts page; [nextMarker] is null on the last. */
 internal data class PartsPage(val parts: List<ListedPart>, val nextMarker: Int?)
 
-/** A part S3 holds. */
-internal data class ListedPart(val number: Int, val size: Long, val eTag: String)
+/** A part S3 holds; [size] is null when ListParts didn't give it. */
+internal data class ListedPart(val number: Int, val size: Long?, val eTag: String)
 
-/** What HeadObject read. */
-internal data class HeadOutcome(val size: Long, val eTag: String?, val lastModifiedMs: Long?, val versionId: String?)
+/** What HeadObject read; each field is null when S3 didn't send it. */
+internal data class HeadOutcome(val size: Long?, val eTag: String?, val lastModifiedMs: Long?, val versionId: String?)
 
 /** What a download's response said before its body: its status and the headers the download machine checks. */
 internal data class ObjectResponse(

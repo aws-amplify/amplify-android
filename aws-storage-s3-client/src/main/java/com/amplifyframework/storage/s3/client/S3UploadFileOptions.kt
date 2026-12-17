@@ -20,9 +20,11 @@ import com.amplifyframework.annotations.ExperimentalAmplifyApi
 @ExperimentalAmplifyApi
 data class S3UploadFileOptions internal constructor(
     /**
-     * User metadata without `x-amz-meta-`, sent as headers: a value outside printable ASCII, with a space at either
-     * end, or holding an RFC 2047 encoded word, as one encoded word of its UTF-8; a name that isn't an HTTP token, or
-     * differs from another only in case, fails with a validation error; ASCII is the portable choice; default empty.
+     * User metadata without `x-amz-meta-`, sent as headers: a value outside printable ASCII as one RFC 2047 encoded
+     * word of its UTF-8, which S3 decodes; any other value as given, so spaces at either end are dropped, since a
+     * header can't keep them, and an RFC 2047 encoded word in a value is sent as it is, and S3 may decode it before
+     * storing it. Of names that differ only in case, only the first in sorted order is sent; a name that isn't an HTTP
+     * token fails with a validation error. ASCII is the portable choice; default empty.
      */
     val metadata: Map<String, String>,
     /** The bucket; default null, `clientConfiguration.bucket`. */

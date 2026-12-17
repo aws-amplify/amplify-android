@@ -41,8 +41,8 @@ import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
-import io.kotest.matchers.string.shouldEndWith
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.kotest.matchers.types.shouldBeSameInstanceAs
 import java.io.FileNotFoundException
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
@@ -237,6 +237,74 @@ class SdkTransportWireTest {
                 kms.headers["x-amz-server-side-encryption-aws-kms-key-id"] shouldBe "key-2"
                 kms.metadataHeaders().shouldBeEmpty()
                 kmsUploadId shouldBe "upload-2"
+            }
+        }
+
+    @Test
+    fun `a metadata value that isn't printable ASCII goes on the Create RFC 2047 encoded, as on a PutObject`() =
+        runTest(timeout = 60.seconds) {
+            WireClient().use { wire ->
+                // Given: Swift's four values (MultipartUploadTests.swift:152-191), and one with a space at either end;
+                // S3's answers to a Create and to a PutObject (D17)
+                val metadata = mapOf(
+                    "camera" to "X100",
+                    "city" to "Zürich",
+                    "tokyo" to "東京",
+                    "note" to "a\tb",
+                    "draft" to " Draft "
+                )
+                wire.server.enqueue(ok(initiated("upload-1")))
+                wire.server.enqueue(ok(null, "ETag" to "\"put\""))
+                val file = randomFile(10)
+
+                // When
+                wire.transport.createMultipartUpload(CreateRequest(wire.target(), null, metadata, null))
+                wire.transport.putObject(
+                    PutRequest(wire.target(), null, metadata, null, 10),
+                    UploadBody.FileRegion(file, 0, 9),
+                    counter()
+                )
+
+                // Then: both carry Swift's headers, printable ASCII as given and any other value as one encoded word
+                // of its UTF-8; the padded value went as given, and reached the server as OkHttp trimmed it
+                List(2) { wire.request() }.forEach { request ->
+                    withClue(request.method) {
+                        request.headers["x-amz-meta-camera"] shouldBe "X100"
+                        request.headers["x-amz-meta-city"] shouldBe "=?UTF-8?B?WsO8cmljaA==?="
+                        request.headers["x-amz-meta-tokyo"] shouldBe "=?UTF-8?B?5p2x5Lqs?="
+                        request.headers["x-amz-meta-note"] shouldBe "=?UTF-8?B?YQli?="
+                        request.headers["x-amz-meta-draft"] shouldBe "Draft"
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `metadata names that differ only in case reach S3 as one header, the first in sorted order`() =
+        runTest(timeout = 60.seconds) {
+            WireClient().use { wire ->
+                // Given: two names a header can't tell apart, among others, which the SDK would send as one header of
+                // both values, and S3's answers to a PutObject and to a Create
+                val metadata = linkedMapOf("author" to "Bo", "camera" to "X100", "Author" to "Ana")
+                wire.server.enqueue(ok(null, "ETag" to "\"put\""))
+                wire.server.enqueue(ok(initiated("upload-1")))
+                val file = randomFile(10)
+
+                // When: both are sent, as Swift's Create is, with no validation error
+                wire.transport.putObject(
+                    PutRequest(wire.target(), null, metadata, null, 10),
+                    UploadBody.FileRegion(file, 0, 9),
+                    counter()
+                )
+                wire.transport.createMultipartUpload(CreateRequest(wire.target(), null, metadata, null))
+
+                // Then: each carried one x-amz-meta-author line, with the value of the name first in sorted order
+                List(2) { wire.request() }.forEach { request ->
+                    withClue(request.method) {
+                        request.headers.values("x-amz-meta-author") shouldBe listOf("Ana")
+                        request.headers["x-amz-meta-camera"] shouldBe "X100"
+                    }
+                }
             }
         }
 
@@ -451,83 +519,136 @@ class SdkTransportWireTest {
         }
 
     @Test
-    fun `a 2xx without what its call exists for can't be read, and is retried as a transient failure`() =
+    fun `a Create without an upload ID, or a part without an ETag, fails at once with Swift's unknown error`() =
         runTest(timeout = 60.seconds) {
             WireClient().use { wire ->
-                // Given: empty 200s to a Create, a part, a Complete and a ListParts, which the SDK takes for results
-                // with null fields, and a Complete 200 holding only the XML declaration, which it can't parse (spike
-                // J4 1o, 1x, 1n)
-                repeat(4) { wire.server.enqueue(ok()) }
-                wire.server.enqueue(ok("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n"))
+                // Given: 200s to two Creates, an empty one, which the SDK takes for a result without an upload ID
+                // (spike J4 1x), and one with an empty upload ID; and to two parts, one without an ETag and one with
+                // an empty one
+                wire.server.enqueue(ok())
+                wire.server.enqueue(ok(initiated("")))
+                wire.server.enqueue(ok())
+                wire.server.enqueue(ok(null, "ETag" to ""))
                 val file = randomFile(10)
-                val names = listOf("Create", "UploadPart", "Complete", "ListParts", "Complete, unparsable")
-                val complete: suspend () -> Unit = {
-                    wire.transport.completeMultipartUpload(
-                        CompleteRequest(wire.target(), "upload-1", listOf(CompletedPart(1, "\"a\"")))
+                val create: suspend () -> Unit = {
+                    wire.transport.createMultipartUpload(CreateRequest(wire.target(), null, emptyMap(), null))
+                }
+                val part: suspend () -> Unit = {
+                    wire.transport.uploadPart(
+                        PartRequest(wire.target(), "upload-1", 1, 10),
+                        UploadBody.FileRegion(file, 0, 9),
+                        counter()
                     )
                 }
-                val calls: List<suspend () -> Unit> = listOf(
-                    { wire.transport.createMultipartUpload(CreateRequest(wire.target(), null, emptyMap(), null)) },
-                    {
-                        wire.transport.uploadPart(
-                            PartRequest(wire.target(), "upload-1", 1, 10),
-                            UploadBody.FileRegion(file, 0, 9),
-                            counter()
-                        )
-                    },
-                    complete,
-                    { wire.transport.listParts(ListPartsRequest(wire.target(), "upload-1"), null) },
-                    complete
+                val noUploadId = "S3 created the multipart upload without returning its upload ID."
+                val noETag = "S3 took a part of the upload without returning its ETag."
+                val cases = listOf(
+                    Triple("a Create's empty 200", create, noUploadId),
+                    Triple("a Create's empty upload ID", create, noUploadId),
+                    Triple("a part's 200 without an ETag", part, noETag),
+                    Triple("a part's empty ETag", part, noETag)
                 )
 
-                // When / Then: each fails; the first four with the transport's own error, the last with the SDK's;
-                // each is transient, counted, and an unknown error that says S3's response couldn't be read
-                calls.forEachIndexed { index, call ->
-                    withClue(names[index]) {
+                // When / Then: each fails after its one request with Swift's unknown error and suggestion, with no
+                // cause, which the policy fails at once and the mapper passes on as it is (MultipartEffect.swift:60-63,
+                // MultipartUploadMachine+Ending.swift:114-117)
+                cases.forEach { (name, call, message) ->
+                    withClue(name) {
+                        val before = wire.server.requestCount
                         val thrown = runCatching { call() }.exceptionOrNull().shouldNotBeNull().asThrown()
-                        if (index < 4) thrown.shouldBeInstanceOf<UnreadableResponseException>()
-                        RetryPolicy.classify(failed(thrown)) shouldBe RetryClass.TRANSIENT
-                        val mapped = RetryPolicy.mapped(failed(thrown), S3Action.COMPLETE_MULTIPART)
-                        mapped.shouldBeInstanceOf<AmplifyS3UnknownException>()
-                        mapped.message shouldBe "S3's response could not be read."
+                        val error = thrown.shouldBeInstanceOf<AmplifyS3UnknownException>()
+                        error.message shouldBe message
+                        error.recoverySuggestion shouldBe "Start the upload again."
+                        error.cause.shouldBeNull()
+                        wire.server.requestCount shouldBe before + 1
+                        RetryPolicy.classify(failed(thrown)) shouldBe RetryClass.UNKNOWN
+                        RetryPolicy.mapped(failed(thrown), S3Action.UPLOAD) shouldBeSameInstanceAs thrown
                     }
                 }
             }
         }
 
     @Test
-    fun `a listed part without its number, size or ETag, or a HEAD without its length, can't be read`() =
+    fun `a Complete without an ETag completes, as Swift's does, and one the SDK can't parse is transient`() =
         runTest(timeout = 60.seconds) {
             WireClient().use { wire ->
-                // Given: ListParts pages whose one part lacks one of its fields, as an endpoint other than S3 might
-                // send, and a HEAD's 200 without Content-Length
-                val fields = mapOf(
-                    "PartNumber" to "<PartNumber>1</PartNumber>",
-                    "Size" to "<Size>5242880</Size>",
-                    "ETag" to "<ETag>\"e1\"</ETag>"
-                )
-                fields.keys.forEach { missing ->
-                    val part = fields.filterKeys { it != missing }.values.joinToString("")
-                    val page = "<UploadId>upload-1</UploadId><IsTruncated>false</IsTruncated><Part>$part</Part>"
-                    wire.server.enqueue(ok(xml("ListPartsResult", page)))
+                // Given: an empty 200 to a Complete, with a version ID, which the SDK takes for a result without an
+                // ETag (spike J4 1o), and a Complete 200 holding only the XML declaration, which it can't parse (1n)
+                wire.server.enqueue(ok(null, "x-amz-version-id" to "v9"))
+                wire.server.enqueue(ok("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n"))
+                val complete: suspend () -> CompleteOutcome = {
+                    wire.transport.completeMultipartUpload(
+                        CompleteRequest(wire.target(), "upload-1", listOf(CompletedPart(1, "\"a\"")))
+                    )
                 }
-                wire.server.enqueue(MockResponse.Builder().code(200).removeHeader("Content-Length").build())
-                val list: suspend () -> Unit = { wire.transport.listParts(ListPartsRequest(wire.target(), "u"), null) }
-                val head: suspend () -> Unit = { wire.transport.headObject(HeadRequest(wire.target())) }
-                val calls = fields.keys.map { it to list } + ("Content-Length" to head)
 
-                // When / Then: each is the transport's own failure, never a part or an object of 0 bytes, and the
-                // policy retries it as transient
-                calls.forEach { (missing, call) ->
-                    withClue(missing) {
-                        val thrown = runCatching { call() }.exceptionOrNull().shouldNotBeNull().asThrown()
-                        thrown.shouldBeInstanceOf<UnreadableResponseException>().message.orEmpty() shouldEndWith
-                            "had no $missing."
-                        RetryPolicy.classify(failed(thrown)) shouldBe RetryClass.TRANSIENT
-                    }
-                }
+                // When
+                val outcome = complete()
+                val thrown = runCatching { complete() }.exceptionOrNull().shouldNotBeNull().asThrown()
+
+                // Then: the first completed the upload without an ETag (TransferCoordinator+Multipart.swift:336); the
+                // second is the SDK's own failure, transient, so counted, and an unknown error that says S3's response
+                // couldn't be read
+                outcome shouldBe CompleteOutcome(null, "v9")
+                RetryPolicy.classify(failed(thrown)) shouldBe RetryClass.TRANSIENT
+                val mapped = RetryPolicy.mapped(failed(thrown), S3Action.COMPLETE_MULTIPART)
+                mapped.shouldBeInstanceOf<AmplifyS3UnknownException>()
+                mapped.message shouldBe "S3's response could not be read."
+                wire.server.requestCount shouldBe 2
             }
         }
+
+    @Test
+    fun `a listed part without its number or ETag is dropped, and one without its size kept without one`() =
+        runTest(timeout = 60.seconds) {
+            WireClient().use { wire ->
+                // Given: ListParts pages without the upload ID, as an endpoint other than S3 might send them: the
+                // last, whose parts lack their number, their ETag or their size, but one; and a truncated one with no
+                // marker, whose highest-numbered part lacks its ETag
+                val last = "<IsTruncated>false</IsTruncated>" +
+                    "<Part><ETag>\"e1\"</ETag><Size>5242880</Size></Part>" +
+                    "<Part><PartNumber>2</PartNumber><Size>5242880</Size></Part>" +
+                    "<Part><PartNumber>3</PartNumber><ETag>\"e3\"</ETag></Part>" +
+                    "<Part><PartNumber>4</PartNumber><ETag>\"e4\"</ETag><Size>5242880</Size></Part>"
+                val truncated = "<IsTruncated>true</IsTruncated>" +
+                    "<Part><PartNumber>5</PartNumber><ETag>\"e5\"</ETag><Size>5242880</Size></Part>" +
+                    "<Part><PartNumber>6</PartNumber><Size>5242880</Size></Part>"
+                wire.server.enqueue(ok(xml("ListPartsResult", last)))
+                wire.server.enqueue(ok(xml("ListPartsResult", truncated)))
+
+                // When
+                val first = wire.transport.listParts(ListPartsRequest(wire.target(), "u"), null)
+                val second = wire.transport.listParts(ListPartsRequest(wire.target(), "u"), 4)
+
+                // Then: as Swift reads a page (MultipartEffect.swift:178-185), each read whole, one request each: a
+                // part without a number or an ETag dropped, so the upload sends it again, and one without a size kept
+                // without one; a dropped part's number still the next marker, so the pager doesn't go back
+                first shouldBe PartsPage(
+                    listOf(ListedPart(3, null, "\"e3\""), ListedPart(4, 5_242_880, "\"e4\"")),
+                    nextMarker = null
+                )
+                second shouldBe PartsPage(listOf(ListedPart(5, 5_242_880, "\"e5\"")), nextMarker = 6)
+                wire.server.requestCount shouldBe 2
+            }
+        }
+
+    @Test
+    fun `a HEAD without Content-Length reads no size`() = runTest(timeout = 60.seconds) {
+        WireClient().use { wire ->
+            // Given: a HEAD's 200 without Content-Length, with an ETag
+            wire.server.enqueue(
+                MockResponse.Builder().code(200).removeHeader("Content-Length").setHeader("ETag", "\"h\"").build()
+            )
+
+            // When
+            val head = wire.transport.headObject(HeadRequest(wire.target()))
+
+            // Then: a size it doesn't know, never 0, after one request and nothing to retry, as Swift's HEAD reads one
+            // (TransferCoordinator+Reconcile.swift:39-58)
+            head shouldBe HeadOutcome(null, "\"h\"", null, null)
+            wire.server.requestCount shouldBe 1
+        }
+    }
 
     @Test
     fun `a file that ends before its region fails the attempt with no response, though its body is aws-chunked`() =
@@ -626,6 +747,45 @@ class SdkTransportWireTest {
                 wire.server.requestCount shouldBe 3
             }
         }
+
+    @Test
+    fun `a 408 is sent once more by OkHttp, below the call's one attempt`() = runTest(timeout = 60.seconds) {
+        WireClient().use { wire ->
+            // Given: a proxy's 408 to a HEAD, then S3's answer; two 408s to another HEAD; and a 408 to a part of
+            // 1.5 MiB, whose aws-chunked body is one-shot
+            fun timedOut() = MockResponse.Builder().code(408).build()
+            wire.server.enqueue(timedOut())
+            wire.server.enqueue(ok(null, "Content-Length" to "3"))
+            repeat(3) { wire.server.enqueue(timedOut()) }
+            val size = 3 * MIB / 2
+            val file = randomFile(size)
+
+            // When
+            val head = wire.transport.headObject(HeadRequest(wire.target()))
+            val afterAnswer = wire.server.requestCount
+            val twice = runCatching { wire.transport.headObject(HeadRequest(wire.target())) }
+                .exceptionOrNull().shouldNotBeNull().asThrown()
+            val afterTwice = wire.server.requestCount
+            val part = runCatching {
+                wire.transport.uploadPart(
+                    PartRequest(wire.target(), "u", 1, size),
+                    UploadBody.FileRegion(file, 0, size - 1),
+                    counter(size)
+                )
+            }.exceptionOrNull().shouldNotBeNull().asThrown()
+
+            // Then: OkHttp sent the first HEAD again by itself, and the call got S3's answer; it gave up at a second
+            // 408, which the call threw and the policy calls transient, as Swift's 408 row has it; it never sent the
+            // one-shot body again (RetryAndFollowUpInterceptor.kt:232-255)
+            head.size shouldBe 3
+            afterAnswer shouldBe 2
+            afterTwice shouldBe 4
+            S3ResponseDetails.of(twice).shouldNotBeNull().statusCode shouldBe 408
+            RetryPolicy.classify(failed(twice)) shouldBe RetryClass.TRANSIENT
+            S3ResponseDetails.of(part).shouldNotBeNull().statusCode shouldBe 408
+            wire.server.requestCount shouldBe 5
+        }
+    }
 
     @Test
     fun `S3's error responses come as the SDK made them, and the policy classifies each by code then status`() =

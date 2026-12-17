@@ -33,8 +33,8 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.currentCoroutineContext
 
 /**
- * One transfer call's link to its attempt, in the call's coroutine context, where the transfer clients' interceptor
- * finds it (PRB-A:E1): the counter an upload's body counts into, the HTTP status the response came with, which the
+ * One data call's link to its attempt, in the call's coroutine context, where the data clients' interceptor finds
+ * it (PRB-A:E1): the counter an upload's body counts into, the HTTP status the response came with, which the
  * SDK's outputs don't carry, and the call's result once it came.
  */
 internal class ProgressSink(val counter: ProgressCounter) : AbstractCoroutineContextElement(ProgressSink) {
@@ -50,7 +50,7 @@ internal class ProgressSink(val counter: ProgressCounter) : AbstractCoroutineCon
 }
 
 /**
- * The transfer clients' interceptor (D41, D46): it wraps a PutObject's or an UploadPart's body as OkHttp gets it, in
+ * The data clients' interceptor (D41, D46): it wraps a PutObject's or an UploadPart's body as OkHttp gets it, in
  * `modifyBeforeTransmit`, after every read the SDK makes first (the ≤ 1 MiB CRC32, and over http:// the payload's
  * SHA-256), and counts what OkHttp takes into the call's [ProgressSink], one pass per write. It also records each
  * response's status, and an upload's result in its last hook. A call without a sink is left as it is.

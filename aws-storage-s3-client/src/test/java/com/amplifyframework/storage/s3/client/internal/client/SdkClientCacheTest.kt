@@ -65,15 +65,20 @@ class SdkClientCacheTest {
     }
 
     @Test
-    fun `transfer clients are copies of the root of their own, one per pair, the default pair's included`() {
-        // Given: a cache whose transfer copies and request copies are recorded apart
-        val transferCopies = Collections.synchronizedList(mutableListOf<Triple<S3Client, String, Boolean>>())
+    fun `data and control clients are copies of the root, one per pair or region, the default's included`() {
+        // Given: a cache whose data, control and request copies are recorded apart
+        val dataCopies = Collections.synchronizedList(mutableListOf<Triple<S3Client, String, Boolean>>())
+        val controlCopies = Collections.synchronizedList(mutableListOf<Pair<S3Client, String>>())
         val requestCopies = Collections.synchronizedList(mutableListOf<Triple<S3Client, String, Boolean>>())
         val cache = SdkClientCache(
             root,
             "us-east-1",
-            transferCopy = { from, region, accelerate ->
-                transferCopies += Triple(from, region, accelerate)
+            dataCopy = { from, region, accelerate ->
+                dataCopies += Triple(from, region, accelerate)
+                mockk(relaxed = true)
+            },
+            controlCopy = { from, region ->
+                controlCopies += from to region
                 mockk(relaxed = true)
             }
         ) { from, region, accelerate ->
@@ -81,20 +86,29 @@ class SdkClientCacheTest {
             mockk(relaxed = true)
         }
 
-        // When: the transfer clients of two pairs, each looked up twice, and the default pair's request client
-        val first = listOf(cache.transferClient("us-east-1", false), cache.transferClient("eu-west-1", true))
-        val second = listOf(cache.transferClient("us-east-1", false), cache.transferClient("eu-west-1", true))
+        // When: the data clients of two pairs and the control clients of two regions, each looked up twice, and the
+        // default pair's request client
+        fun lookUp() = listOf(
+            cache.dataClient("us-east-1", false),
+            cache.dataClient("eu-west-1", true),
+            cache.controlClient("us-east-1"),
+            cache.controlClient("eu-west-1")
+        )
+        val first = lookUp()
+        val second = lookUp()
         val request = cache.client("us-east-1", accelerate = false)
 
-        // Then: each pair's transfer client was copied from the root once, even the default pair's, which isn't the
-        // root; the request client is still the root, and no request copy was made (D41)
+        // Then: each was copied from the root once, by its own kind's copy, even the default region's, which isn't
+        // the root; the four are distinct; the request client is still the root, and no request copy was made (D41)
         first.zip(second).forEach { (made, found) -> found shouldBeSameInstanceAs made }
+        first.forEachIndexed { index, client -> first.drop(index + 1).forEach { it shouldNotBeSameInstanceAs client } }
         first.forEach { it shouldNotBeSameInstanceAs root }
         request shouldBeSameInstanceAs root
-        transferCopies shouldContainExactlyInAnyOrder listOf(
+        dataCopies shouldContainExactlyInAnyOrder listOf(
             Triple(root, "us-east-1", false),
             Triple(root, "eu-west-1", true)
         )
+        controlCopies shouldContainExactlyInAnyOrder listOf(root to "us-east-1", root to "eu-west-1")
         requestCopies shouldBe emptyList()
     }
 

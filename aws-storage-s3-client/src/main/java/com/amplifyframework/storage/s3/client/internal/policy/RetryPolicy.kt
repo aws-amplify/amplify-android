@@ -32,7 +32,6 @@ import com.amplifyframework.storage.s3.client.internal.errors.S3ErrorMapper
 import com.amplifyframework.storage.s3.client.internal.errors.S3ResponseDetails
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
-import com.amplifyframework.storage.s3.client.internal.transport.UnreadableResponseException
 import java.io.FileNotFoundException
 import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
@@ -52,7 +51,9 @@ import kotlinx.coroutines.TimeoutCancellationException
  *   retry is signed that far off and fails too (spike J4.3b);
  * - with no response from an attempt that wasn't countable (G2): not counted and never failing, equal jitter, half to
  *   all of the bound, as Swift's connectivity tier draws it;
- * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error.
+ * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error. A
+ *   certificate a TLS check refused is permanent, as in Swift for the default checks' refusals, and also for a check
+ *   set in `configureClient`, such as a certificate pinner, which Swift's data requests never apply.
  * The download and multipart specials are classes their machines decide before asking; [decide] fails them.
  */
 internal class RetryPolicy(private val random: Random) {
@@ -146,7 +147,8 @@ internal class RetryPolicy(private val random: Random) {
          * §5.7's order, but for three: the app's credentials provider (step 2) comes first, as it wins in the mapper
          * (D6); the engine's own errors (step 7's) and a foreign cancellation come next; and a `configureClient`
          * provider, by type, before configuration (3). Then S3's response, by code then status (4), a missing file (5),
-         * a timeout or an I/O failure with no response (6), a closed engine (8), and the rest (9).
+         * a timeout, a certificate a TLS check refused, which is permanent, or another I/O failure with no response
+         * (6), a response the SDK couldn't parse, a closed engine (8), and the rest (9).
          */
         fun classify(failure: AttemptOutcome.Failed): RetryClass {
             val error = failure.error
@@ -212,18 +214,22 @@ internal class RetryPolicy(private val random: Random) {
             }
         }
 
-        // Steps 5, 6, 8 and 9: a file that vanished, a timeout or an I/O failure, a response that couldn't be read, the
-        // closed engine, and the rest.
+        // Steps 5, 6, 8 and 9: a file that vanished, a timeout, a refused certificate or another I/O failure, a
+        // response that couldn't be read, the closed engine, and the rest.
         private fun withoutResponse(error: Throwable): RetryClass {
             val chain = error.causeChain()
             return when {
                 chain.any { it is FileNotFoundException || it.javaClass.name == NO_SUCH_FILE } -> RetryClass.LOCAL_FILE
                 // An attempt or call timeout set in configureClient: the request got no whole response.
                 error is ClientTimeoutException -> RetryClass.NO_RESPONSE
+                // Fails again on every attempt, so permanent whatever the attempt's countability, as Swift's -1201 to
+                // -1204 are for the default checks; before the I/O test, since each is an IOException's cause or one
+                // itself.
+                S3ErrorMapper.isCertificateFailure(error) -> RetryClass.UNKNOWN
                 chain.any { it is IOException } || error.isNetworkHttpError() -> RetryClass.NO_RESPONSE
-                // A 2xx without its result, or one the SDK couldn't parse (spike J4): counted, since a malformed body
-                // repeats, and after the I/O test, so a parser's I/O failure stays one with no response.
-                error is UnreadableResponseException || error.isDeserializationFailure() -> RetryClass.TRANSIENT
+                // One the SDK couldn't parse (spike J4): counted, since a malformed body repeats, as Swift's SDK calls
+                // count one, and after the I/O test, so a parser's I/O failure stays one with no response.
+                error.isDeserializationFailure() -> RetryClass.TRANSIENT
                 error is HttpClientEngineClosedException -> RetryClass.CONFIGURATION
                 else -> RetryClass.UNKNOWN
             }
@@ -287,7 +293,7 @@ internal enum class RetryClass {
 
     /**
      * 408, 500, 502, 503 and 504, `RequestTimeout`, `InternalError`, `ServiceUnavailable`, `OperationAborted`, a 200
-     * carrying an error, and a 2xx without its result or that couldn't be parsed: 1 + 3 attempts.
+     * carrying an error, and a 2xx that couldn't be parsed: 1 + 3 attempts.
      */
     TRANSIENT,
 
@@ -309,13 +315,19 @@ internal enum class RetryClass {
     /** A file the upload reads vanished, or the engine's own local file failed: permanent `localFile`. */
     LOCAL_FILE,
 
-    /** No response: a network or TLS failure, a truncated body, a timeout; counted only when countable (G2). */
+    /**
+     * No response: a network failure, a TLS one but a refused certificate, a truncated body, a timeout; counted only
+     * when countable (G2).
+     */
     NO_RESPONSE,
 
     /** A `CancellationException` the coordinator didn't cause: counted transient, then `unknown` (§5.5). */
     FOREIGN_CANCELLATION,
 
-    /** Anything else: permanent `unknown`. */
+    /**
+     * Anything else, a certificate a TLS check refused and a Create or a part answered without its upload ID or ETag
+     * among them: permanent `unknown`.
+     */
     UNKNOWN
 }
 

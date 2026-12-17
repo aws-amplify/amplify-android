@@ -19,12 +19,13 @@ import com.amplifyframework.storage.s3.client.AmplifyS3ValidationException
 import java.util.Locale
 
 /**
- * D17's header rules, for every upload route: PutObject and CreateMultipartUpload send the content type and metadata as
- * headers. A metadata name must be an HTTP token, which OkHttp alone doesn't ensure (`:` and `;` pass and corrupt the
- * request, spike J1), and differ from the others in more than case, since header names ignore it; a value a header
- * wouldn't keep as it is goes as one RFC 2047 encoded word of its UTF-8, since S3 would store raw UTF-8 as its
- * ISO-8859-1 reading, a CR or LF can't be sent, OkHttp trims spaces at the ends, and S3 decodes an encoded word; a
- * content type must be printable ASCII. No text names a metadata name, a value or the content type, only a code point.
+ * D17's header rules, as Swift's multipart route has them, for every upload route: PutObject and CreateMultipartUpload
+ * send the content type and metadata as headers. A metadata name must be an HTTP token, which OkHttp alone doesn't
+ * ensure (`:` and `;` pass and corrupt the request, spike J1); of names that differ only in case, which headers can't
+ * tell apart, only the first in sorted order is sent. A value outside printable ASCII goes as one RFC 2047 encoded word
+ * of its UTF-8, since S3 would store raw UTF-8 as its ISO-8859-1 reading and a CR or LF can't be sent; any other goes
+ * as given, an encoded word in it included, which S3 may decode before storing it. A content type must be printable
+ * ASCII. No text names a metadata name, a value or the content type, only a code point.
  */
 internal object UploadHeaders {
     /** What an upload sends without a content type of its own. */
@@ -38,7 +39,6 @@ internal object UploadHeaders {
      * names sorted so the same metadata always reports the same one, then the content type; null if all can be sent.
      */
     fun failure(metadata: Map<String, String>, contentType: String?): AmplifyS3ValidationException? {
-        val seen = HashSet<String>()
         for (name in metadata.keys.sorted()) {
             if (name.isEmpty()) {
                 return AmplifyS3ValidationException(
@@ -53,13 +53,6 @@ internal object UploadHeaders {
                     NAME_SUGGESTION
                 )
             }
-            // A token is ASCII, so this is its ASCII lower case; the SDK would send both names as one header.
-            if (!seen.add(name.lowercase(Locale.ROOT))) {
-                return AmplifyS3ValidationException(
-                    "Two metadata names differ only in case, and metadata is sent as headers, whose names ignore case.",
-                    "Use metadata names that differ in more than letter case."
-                )
-            }
         }
         contentType?.firstCodePoint { !it.isPrintableAscii() }?.let { codePoint ->
             return AmplifyS3ValidationException(
@@ -71,26 +64,31 @@ internal object UploadHeaders {
         return null
     }
 
-    /** The metadata as its `x-amz-meta-` headers carry it: each value as [headerValue] has it. */
-    fun encoded(metadata: Map<String, String>): Map<String, String> = metadata.mapValues { headerValue(it.value) }
-
     /**
-     * [value] as its header carries it: as given if a header keeps it as it is, else one RFC 2047 encoded word of its
-     * UTF-8, `=?UTF-8?B?<base64>?=`, which S3 decodes to store, and encodes again when it returns a value outside
-     * ASCII. A header keeps printable ASCII that neither starts nor ends with a space, which OkHttp would trim, and holds
-     * no encoded word of its own, which S3 would decode.
+     * The metadata as its `x-amz-meta-` headers carry it: each value as [headerValue] has it, and of names that differ
+     * only in case only the first in sorted order, with its value, as Swift keeps a response's headers. The SDK would
+     * send the others as more values of one header, which S3 would store joined.
      */
-    fun headerValue(value: String): String {
-        val kept = value.firstCodePoint { !it.isPrintableAscii() } == null &&
-            !value.startsWith(' ') &&
-            !value.endsWith(' ') &&
-            !encodedWord.containsMatchIn(value)
-        if (kept) return value
-        return "=?UTF-8?B?" + value.encodeToByteArray().encodeBase64String() + "?="
+    fun encoded(metadata: Map<String, String>): Map<String, String> {
+        val sent = LinkedHashMap<String, String>()
+        val names = HashSet<String>()
+        for (name in metadata.keys.sorted()) {
+            // A token is ASCII, so this is its ASCII lower case, as a header's name is compared.
+            if (names.add(name.lowercase(Locale.ROOT))) sent[name] = headerValue(metadata.getValue(name))
+        }
+        return sent
     }
 
-    // RFC 2047's encoded word: =?charset?encoding?text?=, the encoding B or Q.
-    private val encodedWord = Regex("=\\?[^?\\s]+\\?[BbQq]\\?[^?\\s]*\\?=")
+    /**
+     * [value] as its header carries it, as Swift's `headerValue` has it: as given if it is printable ASCII, else one
+     * RFC 2047 encoded word of its UTF-8, `=?UTF-8?B?<base64>?=`, which S3 decodes to store, and encodes again when it
+     * returns a value outside ASCII. A value sent as given loses a space at either end: OkHttp trims it, and the
+     * signature, over the trimmed value, still holds (spike J1).
+     */
+    fun headerValue(value: String): String {
+        if (value.firstCodePoint { !it.isPrintableAscii() } == null) return value
+        return "=?UTF-8?B?" + value.encodeToByteArray().encodeBase64String() + "?="
+    }
 
     private const val NAME_SUGGESTION =
         "Use metadata names of ASCII letters, digits and hyphens, such as \"camera-model\"."
