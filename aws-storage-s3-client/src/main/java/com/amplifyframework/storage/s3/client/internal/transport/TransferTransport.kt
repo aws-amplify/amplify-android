@@ -26,12 +26,12 @@ import java.io.File
  * sending, a call refuses what it can't send: headers it can't carry (`AmplifyS3ValidationException`), acceleration for
  * a bucket that can't have it (`AmplifyS3ConfigurationException`, D33), and a content length that isn't its body's
  * (`IllegalArgumentException`, a machine's bug). Any other failure is thrown as it is, for the retry policy to
- * classify, with two exceptions: an `IOException` from [DownloadSink.write] is the local file's, so [getObject] throws
- * it as an `AmplifyS3LocalFileException`, as the effect does for the sink's cut and force (§5.7 step 7); and a Create
- * answered without an upload ID, or a part without an ETag, is Swift's `AmplifyS3UnknownException` for it, which fails
- * its request at once (spike J4). Any other 2xx is read as it came: a listed part without its number or ETag is
- * dropped, so the upload sends it again, and any other field S3 didn't send is null. Cancelling the calling coroutine
- * cancels the call.
+ * classify, with two exceptions: an `IOException` from [DownloadSink.respond] or [DownloadSink.write] is the local
+ * file's, so [getObject] throws it as an `AmplifyS3LocalFileException`, as the effect does for the sink's cut and force
+ * (§5.7 step 7); and a Create answered without an upload ID, or a part without an ETag, is Swift's
+ * `AmplifyS3UnknownException` for it, which fails its request at once (spike J4). Any other 2xx is read as it came: a
+ * listed part without its number or ETag is dropped, so the upload sends it again, and any other field S3 didn't send
+ * is null. Cancelling the calling coroutine cancels the call.
  */
 internal interface TransferTransport {
     /** One PutObject of [body], counting the bytes sent into [counter]; S3's ETag and version ID. */
@@ -41,8 +41,9 @@ internal interface TransferTransport {
     suspend fun uploadPart(request: PartRequest, body: UploadBody, counter: ProgressCounter): String
 
     /**
-     * One GetObject into [sink], reporting the response to [counter] before its body, then the bytes it wrote; the
-     * attempt's first byte goes at [sink]'s position 0, so the effect gives it the sink from where the attempt resumes.
+     * One GetObject into [sink], reporting the response to [counter], then to [sink], before its body, then the bytes
+     * it wrote; the attempt's first byte goes at [sink]'s position 0, so the effect gives it the attempt's sink, which
+     * places the body by the response.
      */
     suspend fun getObject(request: GetRequest, sink: DownloadSink, counter: ProgressCounter): GetOutcome
 
@@ -184,26 +185,22 @@ internal sealed interface UploadBody {
 internal interface DownloadSink {
     /**
      * Writes [length] bytes of [buffer] from [offset] at [position], counted from this sink's first byte: the
-     * transfer's for a partial file or array, the attempt's for the [OffsetSink] the transport is given.
+     * transfer's for a partial file or array, the attempt's for the attempt's sink the transport is given.
      */
     fun write(position: Long, buffer: ByteArray, offset: Int, length: Int)
 
     /** Cuts the sink to [size] bytes, before an attempt that resumes from there. */
     fun truncate(size: Long)
 
-    /** Makes every byte written so far durable: an fsync for a file. */
+    /** Makes every byte written so far durable: an fsync for a file, the array cut to them for a downloadData's. */
     fun force()
-}
 
-/**
- * [sink] from its byte [base] on: a write at position p goes to [base] + p, so an attempt that resumes after [base]
- * bytes writes its body's bytes at their place in the transfer (§5.13, G10).
- */
-internal class OffsetSink(private val sink: DownloadSink, private val base: Long) : DownloadSink {
-    override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) =
-        sink.write(base + position, buffer, offset, length)
+    /** Told the attempt's 2xx response before its body's first write, which the attempt's sink places by it (§5.14). */
+    fun respond(response: ObjectResponse) = Unit
 
-    override fun truncate(size: Long) = sink.truncate(base + size)
+    /** Makes room for [size] bytes in all, the transfer's whole length as a response gives it: a downloadData's array. */
+    fun reserve(size: Long) = Unit
 
-    override fun force() = sink.force()
+    /** Lets go of what it holds once its transfer has ended without taking it: a downloadData's array. */
+    fun discard() = Unit
 }

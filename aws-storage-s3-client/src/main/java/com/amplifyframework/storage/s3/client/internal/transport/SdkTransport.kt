@@ -37,6 +37,7 @@ import com.amplifyframework.storage.s3.client.S3ByteRange
 import com.amplifyframework.storage.s3.client.S3ServerSideEncryption
 import com.amplifyframework.storage.s3.client.internal.client.BucketResolver
 import com.amplifyframework.storage.s3.client.internal.client.SdkClientCache
+import com.amplifyframework.storage.s3.client.internal.coordinator.CoordinatorErrors
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
@@ -109,6 +110,12 @@ internal class SdkTransport(
             client.getObject(input) { response ->
                 val received = response.toObjectResponse(progress.status)
                 counter.respond(received)
+                // The sink's own I/O, as its writes are: the local file's (§5.7 step 7).
+                try {
+                    sink.respond(received)
+                } catch (e: IOException) {
+                    throw CoordinatorErrors.sinkFailed(e)
+                }
                 // Kept in the sink, so a stop that lands while the SDK closes the response still returns it (T7).
                 GetOutcome(received, copyBody(response.body, sink, counter)).also { progress.result = Returned(it) }
             }

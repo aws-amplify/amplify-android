@@ -147,6 +147,11 @@ internal object S3ErrorMapper {
     private fun byCode(details: S3ResponseDetails, reply: Reply): AmplifyS3Exception? {
         val summary = details.summary
         return when (val code = details.errorCode) {
+            // Only a resumed download sends a precondition: If-Match on the version it started with.
+            "PreconditionFailed" -> reply.service(
+                "The object changed while it was being downloaded. $summary",
+                "Start the download again."
+            )
             "NoSuchKey" -> reply.notFound(
                 "The object does not exist. $summary",
                 "Check the path, and that the object was uploaded to this bucket."
@@ -217,6 +222,12 @@ internal object S3ErrorMapper {
             status == 304 -> reply.service(
                 "S3 reported the object as not modified. $summary",
                 "Retry the operation without a conditional header."
+            )
+            // A download's first byte at or past the object's end; a resumed one's restarts before it gets here.
+            status == 416 -> reply.service(
+                "The byte range starts at or past the object's end. $summary",
+                "Check bytesRange against the object's size: a range must start at or before the object's last " +
+                    "byte, so an empty object has none; pass no bytesRange to download a whole object."
             )
             status in 300..399 -> reply.service(
                 "S3 redirected the request, which the client does not follow. $summary${regionSentence(details)}",

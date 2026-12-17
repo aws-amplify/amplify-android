@@ -460,6 +460,56 @@ class SdkTransportWireTest {
         }
 
     @Test
+    fun `a GetObject tells its sink the response after its counter and before the body, and a sink's I-O is local`() =
+        runTest(timeout = 60.seconds) {
+            WireClient().use { wire ->
+                // Given: S3's 206 for bytes 100 to 199, twice; a sink that records what it is told, in order, and one
+                // whose response handling fails with an I/O error, as a partial file's would
+                repeat(2) {
+                    wire.server.enqueue(
+                        MockResponse.Builder()
+                            .code(206)
+                            .setHeader("ETag", "\"pin\"")
+                            .setHeader("Content-Range", "bytes 100-199/300")
+                            .body("x".repeat(100))
+                            .build()
+                    )
+                }
+                val recording = RecordingCounter(100)
+                val events = mutableListOf<String>()
+                val sink = object : DownloadSink {
+                    override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) {
+                        events += "write $position"
+                    }
+
+                    override fun truncate(size: Long) = Unit
+
+                    override fun force() = Unit
+
+                    override fun respond(response: ObjectResponse) {
+                        events +=
+                            "respond ${response.status}, counter told: ${recording.counter.takeResponse() != null}"
+                    }
+                }
+                val failing = object : DownloadSink by MemorySink() {
+                    override fun respond(response: ObjectResponse): Unit = throw java.io.IOException("Read-only")
+                }
+                val request = GetRequest(wire.target(), S3ByteRange.Closed(100, 199), "\"pin\"")
+
+                // When
+                wire.transport.getObject(request, sink, recording.counter)
+                val error = runCatching { wire.transport.getObject(request, failing, counter()) }.exceptionOrNull()
+
+                // Then: the response reached the counter, then the sink, before the body's first byte went at its
+                // position 0; a sink's failure there is the local file's, as its writes' are (§5.7 step 7)
+                events.first() shouldBe "respond 206, counter told: true"
+                events.drop(1).first() shouldBe "write 0"
+                error.shouldNotBeNull().asThrown().shouldBeInstanceOf<AmplifyS3LocalFileException>().message shouldBe
+                    "The downloaded file could not be written."
+            }
+        }
+
+    @Test
     fun `a GetObject reports the status that came, whatever its Content-Range implies`() =
         runTest(timeout = 60.seconds) {
             WireClient().use { wire ->
