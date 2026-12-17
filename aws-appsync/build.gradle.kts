@@ -19,7 +19,7 @@ plugins {
 }
 
 android {
-    namespace = "com.amazonaws.appsync"
+    namespace = "com.amplifyframework.appsync.client"
 }
 
 dependencies {
