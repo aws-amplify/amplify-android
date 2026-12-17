@@ -16,6 +16,7 @@ package com.amplifyframework.appsync
 
 import com.amplifyframework.api.graphql.GraphQLRequest
 import com.amplifyframework.foundation.logging.AmplifyLogging
+import com.amplifyframework.foundation.logging.Logger
 import java.util.UUID
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -61,10 +62,10 @@ internal class AppSyncSubscriber(
     private val authModeResolver: AppSyncAuthModeResolver = AppSyncAuthModeResolver(authorization),
     private val claimInjector: AppSyncClaimInjector = AppSyncClaimInjector(),
     private val registrationTimeout: Duration = DEFAULT_REGISTRATION_TIMEOUT,
-    ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val logger: Logger = AmplifyLogging.logger<AppSyncSubscriber>()
 ) {
 
-    private val logger = AmplifyLogging.logger<AppSyncSubscriber>()
     private val connectionEvents = MutableSharedFlow<ConnectionState>(replay = 1)
     private val scope = CoroutineScope(ioDispatcher + SupervisorJob())
 
@@ -163,9 +164,19 @@ internal class AppSyncSubscriber(
          * @throws AppSyncException if no remaining mode can produce a usable `start` message.
          */
         suspend fun register(socket: AppSyncWebSocket) {
+            // Set only when this call skipped a mode for want of credentials. A retry the service asked
+            // for arrives with none: the rejection is in the frame that triggered it, not in failures.
+            var skipped: AppSyncException? = null
             while (index < candidates.lastIndex) {
                 index++
                 val (mode, authorizer) = candidates[index]
+                // A successful retry reaches the collector as an ordinary Connected, so this is the one
+                // trace that an earlier mode was refused.
+                if (index > 0) {
+                    logger.debug(skipped) {
+                        "The subscription could not be registered with ${authModes[index - 1]}; retrying with $mode."
+                    }
+                }
                 // A fresh id per attempt: the previous one was rejected, so the service considers it
                 // spent, and reusing it would conflate the two attempts' replies.
                 id = UUID.randomUUID().toString()
@@ -197,6 +208,7 @@ internal class AppSyncSubscriber(
                 } catch (error: AppSyncAuthException) {
                     // Credentials or claims for this mode could not be obtained; another may still work.
                     failures += error
+                    skipped = error
                 }
             }
             throw exhausted()
