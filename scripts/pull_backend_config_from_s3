@@ -88,3 +88,19 @@ for config_file in ${config_files[@]}; do
     ln -s "$dest_dir/$config_file" "$config_file" &
 done
 wait
+
+# The AppSync client's e2e tests (aws-appsync) run against the same backends as the API plugin's, so
+# they get no config files of their own: link the plugin's downloaded copies into the client's
+# androidTest resources as well. Keep this list in step with what aws-appsync's TestBackends and
+# TestCognito read.
+readonly appsync_client_raw_dir="aws-appsync/src/androidTest/res/raw"
+readonly appsync_client_shared_configs=(
+    "amplifyconfiguration.json"
+    "amplifyconfigurationlazy.json"
+    "awsconfiguration.json"
+    "credentials.json"
+)
+mkdir -p "$appsync_client_raw_dir"
+for config_name in ${appsync_client_shared_configs[@]}; do
+    ln -s "$dest_dir/aws-api/src/androidTest/res/raw/$config_name" "$appsync_client_raw_dir/$config_name"
+done
