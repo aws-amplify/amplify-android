@@ -21,6 +21,8 @@ import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
+import com.amplifyframework.storage.s3.client.internal.policy.GrantState
+import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
 import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
 import com.amplifyframework.storage.s3.client.internal.store.StoredTransfer
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
@@ -28,8 +30,8 @@ import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import kotlinx.coroutines.CompletableDeferred
 
 /**
- * Everything that reaches a coordinator: its pump applies each in inbox order, one at a time. The run gate's inputs
- * come with the engine policy, the hold's with the hold work, and `listTransfers`' with that API.
+ * Everything that reaches a coordinator: its pump applies each in inbox order, one at a time. The hold's inputs come
+ * with the hold work, and `listTransfers`' with that API.
  */
 internal sealed interface CoordinatorInput {
     /** A transfer API's new transfer. */
@@ -61,6 +63,15 @@ internal sealed interface CoordinatorInput {
 
     /** Transfer [id]'s operation was collected. */
     data class Released(val id: TransferId) : CoordinatorInput
+
+    /** The wake of [generation] woke at [now], the clock's monotonic nanoseconds; any other generation's is stale. */
+    data class Tick(val generation: Long, val now: Long) : CoordinatorInput
+
+    /** The process's grant changed (§5.8). */
+    data class Grant(val state: GrantState) : CoordinatorInput
+
+    /** The process's default network changed (§5.8). */
+    data class Network(val state: NetworkState) : CoordinatorInput
 
     /** Completes [done] once every write queued before it is acknowledged: `quiesce()`. */
     data class Barrier(val done: CompletableDeferred<Unit>) : CoordinatorInput

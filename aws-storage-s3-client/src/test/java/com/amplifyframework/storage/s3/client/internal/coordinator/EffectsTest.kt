@@ -14,12 +14,16 @@
  */
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
+import aws.smithy.kotlin.runtime.collections.emptyAttributes
+import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
 import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
+import com.amplifyframework.storage.s3.client.internal.client.RecordingCredentialsProvider
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
@@ -67,6 +71,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Test
 
 /** The effects' one top-level runner, `perform`: what each effect comes back with, and what it does with a throw. */
@@ -251,6 +256,32 @@ class EffectsTest {
             succeeded shouldBe EffectOutcome.Attempted(
                 AttemptOutcome.Put(PutOutcome("\"etag\"", "v1"))
             )
+        }
+
+    @Test
+    fun `an attempt's failure carries what the credentials provider threw in it, from its effect's own recorder`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a client's credentials provider that fails, which a PutObject calls as the SDK does, and a
+            // transport whose second PutObject fails on its own
+            val unreachable = IllegalStateException("Cognito is unreachable.", IOException("reset"))
+            val provider = RecordingCredentialsProvider(AwsCredentialsProvider { throw unreachable })
+            val transport = FakeTransport().apply {
+                script(PUT, { provider.resolve(emptyAttributes()) }, throwing(IOException("Connection reset")))
+            }
+
+            // When: each runs with a recorder of its own in its context, as the coordinator launches an attempt
+            val recorded = withContext(CredentialsRecorder()) { perform(attempt(testPut(), transport)) }
+            val ownFailure = withContext(CredentialsRecorder()) { perform(attempt(testPut(), transport)) }
+
+            // Then: the first carries the provider's failure besides the request's, the same instance; the second, whose
+            // provider wasn't called, none
+            recorded.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome.shouldBeInstanceOf<AttemptOutcome.Failed>()
+                .run {
+                    error shouldBeSameInstanceAs unreachable
+                    providerFailure shouldBeSameInstanceAs unreachable
+                }
+            ownFailure.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome.shouldBeInstanceOf<AttemptOutcome.Failed>()
+                .providerFailure.shouldBeNull()
         }
 
     @Test

@@ -16,7 +16,8 @@ package com.amplifyframework.storage.s3.client.internal.errors
 
 /**
  * What one SDK call does, as a fixed phrase that reads after "could not"; texts and logs show it, so it is a constant
- * and never holds a key, a path or an identity ID. Swift's phrases, one per request API's SDK call.
+ * and never holds a key, a path or an identity ID. Swift's phrases: one per request API's SDK call, one for each
+ * direction of the transfers' data requests, and one for each multipart control request.
  */
 internal enum class S3Action(val phrase: String) {
     GET_PROPERTIES("get the object's properties"),
@@ -25,5 +26,26 @@ internal enum class S3Action(val phrase: String) {
     LIST("list the objects"),
     REMOVE("remove the object"),
     REMOVE_MANY("remove the objects"),
-    COPY("copy the object")
+    COPY("copy the object"),
+
+    /** uploadFile's and uploadData's PutObject and UploadPart requests. */
+    UPLOAD("upload the file"),
+
+    /** downloadFile's and downloadData's GetObject requests. */
+    DOWNLOAD("download the object"),
+
+    /** A multipart upload's CreateMultipartUpload. */
+    CREATE_MULTIPART("create the multipart upload"),
+
+    /** A multipart upload's CompleteMultipartUpload. */
+    COMPLETE_MULTIPART("complete the multipart upload"),
+
+    /** A multipart upload's AbortMultipartUpload. */
+    ABORT_MULTIPART("abort the multipart upload"),
+
+    /** A multipart upload's ListParts. */
+    LIST_PARTS("list the multipart upload's parts"),
+
+    /** The HeadObject that confirms what a multipart upload made. */
+    HEAD_UPLOADED("read the uploaded object's properties")
 }

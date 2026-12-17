@@ -35,7 +35,8 @@ import kotlinx.serialization.json.put
 
 /**
  * An [AmplifyS3Exception] as the store keeps it: its subtype as [case], its texts, and S3's [status] and [code];
- * never its cause (D25 (4)). Its texts are the error's own, which name no key, path or S3 message.
+ * never its cause (D25 (4)). Its texts are the error's own, which name no key, path or S3 message, less a suggestion's
+ * pointer to the cause it doesn't keep.
  */
 internal data class StoredError(
     val case: String,
@@ -90,7 +91,10 @@ internal data class StoredError(
         private const val KEY_STATUS = "status"
         private const val KEY_SUGGESTION = "suggestion"
 
-        /** [error] as the store keeps it. */
+        // The provider errors' closing clause, which sends the reader to a cause that a restored error doesn't have.
+        private const val CAUSE_CLAUSE = "; the cause is the error it threw."
+
+        /** [error] as the store keeps it: a suggestion that ends by pointing at the cause ends without that clause. */
         fun of(error: AmplifyS3Exception) = StoredError(
             case = when (error) {
                 is AmplifyS3AccessDeniedException -> ACCESS_DENIED
@@ -105,10 +109,13 @@ internal data class StoredError(
                 is AmplifyS3UnknownException -> UNKNOWN
             },
             description = error.message.orEmpty(),
-            suggestion = error.recoverySuggestion,
+            suggestion = withoutCauseClause(error.recoverySuggestion),
             status = error.statusCode,
             code = error.s3ErrorCode
         )
+
+        private fun withoutCauseClause(suggestion: String) =
+            if (suggestion.endsWith(CAUSE_CLAUSE)) suggestion.removeSuffix(CAUSE_CLAUSE) + "." else suggestion
 
         /**
          * The error [json] holds; null unless it is an object with a string case, description and suggestion, and an

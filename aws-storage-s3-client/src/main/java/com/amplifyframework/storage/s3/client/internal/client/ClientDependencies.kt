@@ -19,6 +19,10 @@ import com.amplifyframework.foundation.logging.AmplifyLogging
 import com.amplifyframework.foundation.logging.Logger
 import com.amplifyframework.storage.s3.client.AmplifyS3Client
 import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRuntime
+import kotlin.time.Duration.Companion.nanoseconds
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 
 /** What a client takes from its environment; tests pass their own through the client's internal constructor. */
 internal class ClientDependencies(
@@ -38,13 +42,26 @@ internal class ClientDependencies(
     val logger: Logger = AmplifyLogging.logger<AmplifyS3Client>()
 )
 
-/** The client's two clocks: [now] for in-process deadlines, [wallNow] for stored dates and getUrl's signing time. */
+/**
+ * The client's two clocks (D52), the plan's `TransferClock`: [now] for in-process deadlines, [wallNow] for stored
+ * dates and getUrl's signing time.
+ */
 internal interface EngineClock {
     /** Monotonic nanoseconds, the clock `delay` uses; never compared across processes or after a restart. */
     fun now(): Long
 
     /** Milliseconds since the epoch, for record dates, the 7-day rules and getUrl's signing time. */
     fun wallNow(): Long
+
+    /**
+     * Returns at [deadline], in [now]'s nanoseconds, or later, and at once if it has passed; a cancel ends it with a
+     * `CancellationException`, as `delay` does. It delays on the caller's dispatcher, whose clock [now] must be: the
+     * system's, or a test's virtual time.
+     */
+    suspend fun sleepUntil(deadline: Long) {
+        val wait = deadline - now()
+        if (wait > 0) delay(wait.nanoseconds) else currentCoroutineContext().ensureActive()
+    }
 
     /** The system's clocks. */
     object Default : EngineClock {

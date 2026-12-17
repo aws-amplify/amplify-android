@@ -21,6 +21,7 @@ import com.amplifyframework.storage.s3.client.S3DownloadResult
 import com.amplifyframework.storage.s3.client.S3TransferProgress
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import java.io.File
 
 /**
@@ -37,7 +38,10 @@ internal interface TransferMachine {
     /** What the transfer's handle shows; terminal once it has returned [TransferAction.Finish]. */
     val progress: S3TransferProgress
 
-    /** When it next wants [TransferEvent.Due], in the clock's monotonic nanoseconds; null for never. */
+    /**
+     * When it next wants [TransferEvent.Due], in the clock's monotonic nanoseconds; null for never. The coordinator
+     * reads it after each event; one left at or before the `Due` it was just given waits for its next event (§5.19).
+     */
     val deadline: Long?
 
     /**
@@ -67,7 +71,9 @@ internal class MachineContext(
     /** The clock's monotonic nanoseconds; for [TransferEvent.Due], when the wake woke. */
     val now: Long,
     /** Wall-clock milliseconds, to compare with a record's dates. */
-    val wallNow: Long
+    val wallNow: Long,
+    /** How a failed attempt's request is retried, with the engine's jitter (§5.7). */
+    val retry: RetryPolicy
 )
 
 /**

@@ -48,9 +48,10 @@ internal object S3ErrorMapper {
      * The error for [error], which an SDK call for [action] threw; [action] also picks a 403's suggestion.
      * [providerFailure], what the app's credentials provider threw in its last call, if it failed, wins, as in Swift's
      * perform; then an [AmplifyS3Exception] passes through and a [CancellationException] is rethrown. Check that the
-     * caller is still active first: a cancelled caller's cancellation wins over all of them.
+     * caller is still active first: a cancelled caller's cancellation wins over all of them. A transfer's attempt can
+     * end with any throwable, an `Error` included, which is the generic unknown error.
      */
-    fun map(error: Exception, action: S3Action, providerFailure: Throwable? = null): AmplifyS3Exception = when {
+    fun map(error: Throwable, action: S3Action, providerFailure: Throwable? = null): AmplifyS3Exception = when {
         providerFailure != null -> credentials(providerFailure)
         error is AmplifyS3Exception -> error
         error is CancellationException -> throw error
@@ -125,7 +126,7 @@ internal object S3ErrorMapper {
     }
 
     // S3's responses: an unreadable body, then the codes that say more than their status, then the status.
-    private fun response(details: S3ResponseDetails, error: Exception, action: S3Action): AmplifyS3Exception =
+    private fun response(details: S3ResponseDetails, error: Throwable, action: S3Action): AmplifyS3Exception =
         if (details.isUnreadable) {
             AmplifyS3UnknownException(Text.UNREADABLE_RESPONSE, Text.RETRY_LATER, RedactedCause(error))
         } else {
@@ -254,7 +255,7 @@ internal object S3ErrorMapper {
         details.namedRegion?.let { " The bucket is in $it." }.orEmpty()
 
     // Failures with no S3 response, by what the cause chain holds; null for the generic unknown error.
-    private fun withoutResponse(error: Exception): AmplifyS3Exception? {
+    private fun withoutResponse(error: Throwable): AmplifyS3Exception? {
         val chain = error.causeChain()
         // OkHttp's fast fallback throws the first route's failure, with the other routes' as suppressed exceptions.
         val related = chain + chain.flatMap { it.suppressed.take(RedactedCause.MAX_DEPTH) }.flatMap { it.causeChain() }
@@ -303,10 +304,10 @@ internal object S3ErrorMapper {
     private fun Throwable.causeChain() = generateSequence(this) { it.cause }.take(RedactedCause.MAX_DEPTH).toList()
 
     // An engine failure with an HTTP error code but no I/O cause, such as a connect timeout.
-    private fun Exception.isNetworkHttpError() = this is HttpException && errorCode != HttpErrorCode.SDK_UNKNOWN
+    private fun Throwable.isNetworkHttpError() = this is HttpException && errorCode != HttpErrorCode.SDK_UNKNOWN
 
     // The SDK's deserialization failure for a response it couldn't read; not on this module's compile classpath.
-    private fun Exception.isUnreadableResponse() =
+    private fun Throwable.isUnreadableResponse() =
         generateSequence<Class<*>>(javaClass) { it.superclass }.any { it.name == DESERIALIZATION_EXCEPTION }
 
     private const val NO_SUCH_FILE = "java.nio.file.NoSuchFileException"

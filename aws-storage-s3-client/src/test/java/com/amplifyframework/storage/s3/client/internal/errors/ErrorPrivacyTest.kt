@@ -45,6 +45,7 @@ import com.amplifyframework.storage.s3.client.S3GetUrlOptions
 import com.amplifyframework.storage.s3.client.S3Item
 import com.amplifyframework.storage.s3.client.S3ListOptions
 import com.amplifyframework.storage.s3.client.S3Path
+import com.amplifyframework.storage.s3.client.S3StallTimeout
 import com.amplifyframework.storage.s3.client.S3SubpathStrategy
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
@@ -54,9 +55,13 @@ import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
 import com.amplifyframework.storage.s3.client.internal.coordinator.perform
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
+import com.amplifyframework.storage.s3.client.internal.policy.RetryBudget
+import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
+import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
@@ -72,6 +77,8 @@ import com.amplifyframework.storage.s3.client.support.ScriptedMachine
 import com.amplifyframework.storage.s3.client.support.Submitted
 import com.amplifyframework.storage.s3.client.support.TestDriver
 import com.amplifyframework.storage.s3.client.support.TestTransferMachine
+import com.amplifyframework.storage.s3.client.support.asThrown
+import com.amplifyframework.storage.s3.client.support.failed
 import com.amplifyframework.storage.s3.client.support.javaNull
 import com.amplifyframework.storage.s3.client.support.moves
 import com.amplifyframework.storage.s3.client.support.putSucceeds
@@ -102,6 +109,8 @@ import java.nio.file.NoSuchFileException
 import java.security.cert.CertificateException
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
@@ -119,10 +128,10 @@ import org.robolectric.RobolectricTestRunner
 
 /**
  * The privacy suite (D25): for every error source in [sources], SDK calls, path resolution, bucket resolution,
- * getUrl, the transfer store and the coordinator, no key, identity ID, presigned-URL parameter, local path or foreign
- * message reaches an error's message, recovery suggestion, `toString()` or stack trace, except that the app's own
- * provider's throwable stays the cause, so the stack trace, and only the stack trace, prints its message as the
- * provider wrote it (D25 (2)). A PR that adds an error source adds its rows to [sources].
+ * getUrl, the transfer store, the coordinator and its retry policy, no key, identity ID, presigned-URL parameter,
+ * local path or foreign message reaches an error's message, recovery suggestion, `toString()` or stack trace, except
+ * that the app's own provider's throwable stays the cause, so the stack trace, and only the stack trace, prints its
+ * message as the provider wrote it (D25 (2)). A PR that adds an error source adds its rows to [sources].
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -908,8 +917,56 @@ class ErrorPrivacyTest {
         },
         Source("a download sink that can't be forced at a checkpoint", "Read-only file system") {
             sinkFailure(checkpoint = true)
+        },
+        // The engine policy: what a transfer's request fails with once the retry policy has spent its budget, and an
+        // upload's stall.
+        Source("a transfer's request S3 throttles until its budget is spent, whose message names the key", "Slow on") {
+            policyFailure(failed(sdkFailure(s3Response(503, s3ErrorXml("SlowDown", "Slow on $key")))))
+        },
+        Source("a download's request with no response, quoting a URL, until its budget is spent", "end of stream on") {
+            val dropped = IOException("unexpected end of stream on $presignedUrl")
+            policyFailure(failed(HttpException(dropped, HttpErrorCode.CONNECTION_CLOSED, true)), S3Action.DOWNLOAD)
+        },
+        Source("a transfer's request cancelled from outside, whose cancellation names the key", "Cancelled sending") {
+            policyFailure(failed(ForeignCancellation(CancellationException("Cancelled sending $key"))))
+        },
+        Source(
+            "a credentials provider that can't reach its service, until the budget is spent",
+            "Cognito is unreachable",
+            holdsSecret = false,
+            cause = Cause.RAW
+        ) {
+            val unreachable = IllegalStateException("Cognito is unreachable.", UnknownHostException("cognito-identity"))
+            policyFailure(failed(unreachable, providerFailure = unreachable))
+        },
+        Source("an upload that stalled", null, cause = Cause.NONE, given = { listOf(key) }) {
+            transferFailure { engine ->
+                engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()))
+                engine.submit(
+                    TestTransferMachine(engine.log, key = key, stallTimeout = S3StallTimeout.Interval(1.seconds))
+                )
+            }
         }
     )
+
+    // What the retry policy fails a transfer's request for [action] with once [failure], each attempt's, counted, has
+    // spent the request's budget.
+    private fun policyFailure(failure: AttemptOutcome.Failed, action: S3Action = S3Action.UPLOAD): AmplifyS3Exception {
+        val policy = RetryPolicy(Random(5))
+        val budget = RetryBudget()
+        repeat(20) {
+            val decision = policy.decide(failure, action, countable = true, budget)
+            if (decision is RetryDecision.Fail) return decision.error
+        }
+        error("The policy never failed the request.")
+    }
+
+    // What a real SDK call of the private key throws, as the SDK made it, when S3 answers each attempt with [response].
+    private suspend fun sdkFailure(response: HttpResponse): Throwable {
+        val client = testClient(engine = CapturingHttpEngine { response })
+        val own = client.core.context.clients.client("us-east-1", accelerate = false)
+        return shouldThrow<Exception> { S3Call.PUT.send(own, key) }.asThrown()
+    }
 
     @Test
     fun `no error source puts a key, an identity ID, a presigned URL, a path or a foreign message in any rendering`() =
