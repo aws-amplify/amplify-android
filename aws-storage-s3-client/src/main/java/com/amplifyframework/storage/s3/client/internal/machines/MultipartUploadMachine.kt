@@ -27,6 +27,7 @@ import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
+import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.RetryBudget
 import com.amplifyframework.storage.s3.client.internal.policy.RetryClass
 import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
@@ -63,7 +64,11 @@ import java.security.MessageDigest
  *   paused Create, gives each a full one (D41, D42): a Complete that fails for a reason that may pass is sent again
  *   from the Complete's own count, `NoSuchUpload` is confirmed by HeadObject and `InvalidPart` repaired once through
  *   ListParts (§5.7); any other failure aborts the upload, and so does one ListParts can't repair;
- * - its stall watchdog watches only while a running part has bytes left to send, and a stall ends the upload (§5.19);
+ * - its stall watchdog watches only while a running part has bytes left to send, and a stall ends the upload (§5.19).
+ *   Meanwhile it follows the run gate (§5.8, spike S6): held while the gate is closed, armed for a full interval when
+ *   it opens again or the network's epoch grows, and a stall after any change cancels the running parts, each backing
+ *   off uncounted. A block's cut leaves every budget as it was: a part is pending again at once, and a control request
+ *   sent again, for the closed gate to hold;
  * - a pause stops the running parts, a stopped part's 2xx still counting, and is a no-op once S3 holds every part
  *   (T6, T7); a cancel, a failure, a stall or cleanup's `Fail` stops them and finishes once each has reported, or after
  *   30 s, aborting the upload (T4, T6); a cancel while the Create is in flight waits for it (T8); one while completing,
@@ -171,7 +176,7 @@ internal class MultipartUploadMachine private constructor(
             phase, key, uploadId, uploadIdSaved, want, control, controlAttempts,
             listOf(createBudget, completeBudget, listBudget, headBudget).map { it.copy() }, relisted,
             ending?.let(StoredError::of), item, transferred, startedAtMs, watchdog?.deadline, watchdog?.isObserving,
-            parts.all
+            watchdog?.isHeld, watchdog?.isInterrupted, parts.all
         )
 
     override fun transition(event: TransferEvent, context: MachineContext): List<TransferAction> {
@@ -192,6 +197,7 @@ internal class MultipartUploadMachine private constructor(
             is TransferEvent.Progress -> progressed(event.tag, event.bytes, context)
             is TransferEvent.AttemptEnded -> attemptEnded(event, context)
             is TransferEvent.Saved -> saved(event.reason)
+            is TransferEvent.GateChanged -> gateChanged(event.change, context)
             TransferEvent.Due -> due(context)
             is TransferEvent.Fail -> fail(event.error, context)
             // Its route inspected its source and checked its headers; it stages, downloads and moves nothing, and a
@@ -615,6 +621,28 @@ internal class MultipartUploadMachine private constructor(
         if (!parts.isSending) watchdog?.disarm()
     }
 
+    // Only the parts are watched, and only while uploading: the watchdog, armed while a part sends, follows the gate;
+    // one every body's end disarmed stays so, and a control request's result decides alone (§5.19, spike S6).
+    private fun gateChanged(change: GateChange, context: MachineContext): List<TransferAction> {
+        if (phase == Phase.Uploading) watchdog?.gateChanged(change, context.now)
+        return emptyList()
+    }
+
+    // A stall after the gate changed under the parts in flight is the engine's doing, not theirs: each running part is
+    // cancelled and backs off, uncounted, and the next attempts start clean (§5.19, spike S6).
+    private fun interrupted(context: MachineContext): List<TransferAction> {
+        watchdog?.disarm()
+        val stall = AttemptOutcome.Failed(AttemptInterruption.stalled())
+        val cancelled = parts.unsettledNumbers.flatMap { number ->
+            val part = parts[number]
+            val running = part?.state as? PartState.Running ?: return@flatMap emptyList()
+            listOf(TransferAction.CancelAttempt(running.tag)) + partFailed(part, stall, countable = false, context)
+        }
+        wakeBackoffs(context)
+        expireStops(context)
+        return cancelled + askSlot()
+    }
+
     private fun countProgress() {
         transferred = maxOf(transferred, parts.uploadedBytes + parts.sentBytes)
     }
@@ -877,12 +905,14 @@ internal class MultipartUploadMachine private constructor(
     private fun due(context: MachineContext): List<TransferAction> = when (val current = phase) {
         Phase.Uploading -> {
             val stalled = watchdog?.takeIf { it.check(context.now) }
-            if (stalled != null) {
-                end(stalled.stalled(), context)
-            } else {
-                wakeBackoffs(context)
-                expireStops(context)
-                askSlot()
+            when {
+                stalled == null -> {
+                    wakeBackoffs(context)
+                    expireStops(context)
+                    askSlot()
+                }
+                stalled.isInterrupted -> interrupted(context)
+                else -> end(stalled.stalled(), context)
             }
         }
         // So that a stopped attempt that never reports keeps its part stopped no longer than 30 s (T6).
@@ -1159,11 +1189,14 @@ internal data class MultipartView(
     val startedAtMs: Long?,
     val watchdogDeadline: Long?,
     val watchdogObserving: Boolean?,
+    val watchdogHeld: Boolean?,
+    val watchdogInterrupted: Boolean?,
     val parts: List<Part>
 ) {
     // Never the key (D25).
     override fun toString(): String = "MultipartView(phase=$phase, uploadId=$uploadId, uploadIdSaved=$uploadIdSaved, " +
         "want=$want, control=$control, controlAttempts=$controlAttempts, controlBudgets=$controlBudgets, " +
         "relisted=$relisted, ending=$ending, eTag=${item?.eTag}, transferred=$transferred, startedAtMs=$startedAtMs, " +
-        "watchdogDeadline=$watchdogDeadline, watchdogObserving=$watchdogObserving, parts=$parts)"
+        "watchdogDeadline=$watchdogDeadline, watchdogObserving=$watchdogObserving, watchdogHeld=$watchdogHeld, " +
+        "watchdogInterrupted=$watchdogInterrupted, parts=$parts)"
 }

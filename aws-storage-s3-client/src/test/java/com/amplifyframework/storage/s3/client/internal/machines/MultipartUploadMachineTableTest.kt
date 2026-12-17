@@ -18,6 +18,8 @@ import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3ValidationException
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
+import com.amplifyframework.storage.s3.client.internal.policy.GateChange
+import com.amplifyframework.storage.s3.client.internal.policy.StallWatchdog
 import com.amplifyframework.storage.s3.client.internal.transport.CompleteOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.HeadOutcome
@@ -61,10 +63,11 @@ import org.junit.Test
 
 /**
  * The multipart upload machine's whole state × event table (§5.14): 29 fixtures, at least one in each phase it can
- * reach, built from the events a real upload would have had, by every kind of event in PR 17's vocabulary, with the
- * engine's retry policy at a jitter of one half. Each has the deadline its phase sets; each cell is given to a fresh
- * fixture and checked for its next phase and actions, and a cell the table leaves out must ask for nothing and change
- * nothing. Cells cover §5.7's budgets and multipart specials, T2, T5-T8, and a cancel while completing or confirming.
+ * reach, built from the events a real upload would have had, by every kind of event in PR 17's vocabulary, gate 0c's
+ * `GateChanged` among them, with the engine's retry policy at a jitter of one half and a 60 s stall watchdog. Each has
+ * the deadline its phase sets; each cell is given to a fresh fixture and checked for its next phase and actions, and a
+ * cell the table leaves out must ask for nothing and change nothing. Cells cover §5.7's budgets and multipart specials,
+ * T2, T5-T8, a cancel while completing or confirming, and the run gate's changes and a block's cut (§5.8).
  */
 class MultipartUploadMachineTableTest {
     private class Cell(val next: String?, val actions: List<String>)
@@ -90,6 +93,9 @@ class MultipartUploadMachineTableTest {
     private val changed = AmplifyS3LocalFileException("The file to upload changed.", "Start the upload again.")
     private val invalidPath = AmplifyS3ValidationException("The path is empty.", "Pass the object's key.")
     private val response = ObjectResponse(200, null, null, 0, null, null, null, emptyMap())
+
+    // An attempt the coordinator cut short once the network had been blocked for 2 s (§5.8 rule 2).
+    private val cut = AttemptOutcome.Failed(AttemptInterruption.blocked())
 
     // S3's parts: every part at the plan's size, part 3's ETag from a late write; and one part short.
     private val listed = (1..8).map { ListedPart(it, PART_SIZE, if (it == 3) "\"etag-3-late\"" else hexETag(it)) }
@@ -192,6 +198,15 @@ class MultipartUploadMachineTableTest {
             ended(it.controlTag(), AttemptOutcome.Get(GetOutcome(response, 0)))
         },
         TableEvent("created stale") { ended(tag(0, 99), AttemptOutcome.Created("mpu-3")) },
+        // The run gate at 10 s: closed under the attempts in flight, opened again, and the network's or the grant's
+        // epoch grown under an open gate (§5.8); and a block's cut of part 4's attempt or of the control request in
+        // flight, never countable
+        TableEvent("gate closed", 10.0) { TransferEvent.GateChanged(GateChange.CLOSED) },
+        TableEvent("gate opened", 10.0) { TransferEvent.GateChanged(GateChange.OPENED) },
+        TableEvent("network changed", 10.0) { TransferEvent.GateChanged(GateChange.NETWORK_CHANGED) },
+        TableEvent("grant changed", 10.0) { TransferEvent.GateChanged(GateChange.GRANT_CHANGED) },
+        TableEvent("part cut short") { ended(it.partTag(4), cut, countable = false) },
+        TableEvent("control cut short") { ended(it.controlTag(), cut, countable = false) },
         // Time: part 3's backoff and the Create's, the Complete's, ListParts' and HeadObject's end at 0.25 s, the
         // stopped attempts' bounds at 30 s
         TableEvent("due") { TransferEvent.Due },
@@ -199,16 +214,17 @@ class MultipartUploadMachineTableTest {
         TableEvent("due at 30 s", 30.0) { TransferEvent.Due }
     )
 
-    // The fixtures by name, each built from the events a real upload would have had; all of 8 parts of 5 MiB.
+    // The fixtures by name, each built from the events a real upload would have had; all of 8 parts of 5 MiB, watched
+    // for 60 s.
     private val fixtures: Map<String, () -> MultipartUploadMachine> = linkedMapOf(
-        "idle" to { machine(parts = 8) },
-        "resolving" to { machine(parts = 8).apply { give(TransferEvent.Start) } },
-        "resolving paused" to { machine(parts = 8).apply { give(TransferEvent.Start, pauseEvent) } },
+        "idle" to { watched() },
+        "resolving" to { watched().apply { give(TransferEvent.Start) } },
+        "resolving paused" to { watched().apply { give(TransferEvent.Start, pauseEvent) } },
         "creating" to ::creating,
         "creating paused" to { creating().apply { give(pauseEvent) } },
         "creating backoff" to { creating().apply { answer(failed(500, "InternalError")) } },
         "paused before the Create" to {
-            machine(parts = 8).apply { give(TransferEvent.Start, pauseEvent, TransferEvent.Resolved(KEY)) }
+            watched().apply { give(TransferEvent.Start, pauseEvent, TransferEvent.Resolved(KEY)) }
         },
         "uploading unsaved" to { creating().apply { answer(AttemptOutcome.Created(UPLOAD_ID)) } },
         "uploading" to ::uploading,
@@ -261,7 +277,7 @@ class MultipartUploadMachineTableTest {
             completing().apply { answer(AttemptOutcome.Completed(CompleteOutcome("\"0123-8\"", null))) }
         },
         "failed" to { creating().apply { answer(failed(403, "AccessDenied")) } },
-        "cancelled" to { machine(parts = 8).apply { give(TransferEvent.Start, cancelEvent) } }
+        "cancelled" to { watched().apply { give(TransferEvent.Start, cancelEvent) } }
     )
 
     private val finished = setOf("completed", "failed", "cancelled")
@@ -323,6 +339,7 @@ class MultipartUploadMachineTableTest {
             "created blank" to cell("failed", "persist failed TERMINAL", "finish unknown"),
             "control failed 500" to cell("creating backoff"),
             "control failed ExpiredToken" to cell("creating", "create"),
+            "control cut short" to cell("creating", "create"),
             "control failed 403" to cell("failed", "persist failed TERMINAL", "finish access_denied"),
             "control failed NoSuchUpload" to cell("failed", "persist failed TERMINAL", "finish not_found"),
             "control failed InvalidPart" to cell("failed", "persist failed TERMINAL", "finish service"),
@@ -339,6 +356,7 @@ class MultipartUploadMachineTableTest {
             "created blank" to cell("failed", "persist failed TERMINAL", "finish unknown"),
             "control failed 500" to cell("paused"),
             "control failed ExpiredToken" to cell("paused"),
+            "control cut short" to cell("paused"),
             "control failed 403" to cell("failed", "persist failed TERMINAL", "finish access_denied"),
             "control failed NoSuchUpload" to cell("failed", "persist failed TERMINAL", "finish not_found"),
             "control failed InvalidPart" to cell("failed", "persist failed TERMINAL", "finish service"),
@@ -386,6 +404,13 @@ class MultipartUploadMachineTableTest {
             "stopped part uploaded with a blank ETag" to stays(),
             "stopped part interrupted" to stays(),
             "created another" to stays("abort mpu-2"),
+            // Part 4's watchdog follows the gate, held, armed until 60 s or left running, each change making its stall
+            // an uncounted interruption; a cut makes part 4 pending again, the want for part 5 standing
+            "gate closed" to stays(),
+            "gate opened" to stays(),
+            "network changed" to stays(),
+            "grant changed" to stays(),
+            "part cut short" to stays(),
             "due at 0.25 s" to stays(),
             "due at 30 s" to stays()
         ),
@@ -405,6 +430,7 @@ class MultipartUploadMachineTableTest {
             "stopped part uploaded with a blank ETag" to stays(),
             "stopped part interrupted" to stays(),
             "created another" to stays("abort mpu-2"),
+            "part cut short" to stays(),
             "due at 30 s" to stays()
         ),
         "completing" to mapOf(
@@ -413,6 +439,7 @@ class MultipartUploadMachineTableTest {
             "completed" to cell("completed", "persist completed TERMINAL", "finish completed"),
             "control failed 500" to cell("completing backoff"),
             "control failed ExpiredToken" to cell("completing", "complete 1,2,3,4,5,6,7,8"),
+            "control cut short" to cell("completing", "complete 1,2,3,4,5,6,7,8"),
             "control failed 403" to cell("failed", "persist failed TERMINAL", "abort mpu-1", "finish access_denied"),
             "control failed NoSuchUpload" to cell("confirming", "head object"),
             "control failed InvalidPart" to cell("relisting", "list parts"),
@@ -426,6 +453,7 @@ class MultipartUploadMachineTableTest {
             "completed" to cell("completed", "persist completed TERMINAL", "finish completed"),
             "control failed 500" to cell("completing backoff cancelled"),
             "control failed ExpiredToken" to cell("completing after the cancel", "complete 1,2,3,4,5,6,7,8"),
+            "control cut short" to cell("completing after the cancel", "complete 1,2,3,4,5,6,7,8"),
             "control failed 403" to cancelledWithAbort,
             "control failed NoSuchUpload" to cell("confirming after the cancel", "head object"),
             "control failed InvalidPart" to cancelledWithAbort,
@@ -437,6 +465,7 @@ class MultipartUploadMachineTableTest {
             "completed" to cell("completed", "persist completed TERMINAL", "finish completed"),
             "control failed 500" to cancelledWithAbort,
             "control failed ExpiredToken" to cancelledWithAbort,
+            "control cut short" to cancelledWithAbort,
             "control failed 403" to cancelledWithAbort,
             "control failed NoSuchUpload" to cell("confirming after the cancel", "head object"),
             "control failed InvalidPart" to cancelledWithAbort,
@@ -467,6 +496,7 @@ class MultipartUploadMachineTableTest {
             "parts listed short" to failedWithInvalidPart,
             "control failed 500" to cell("relisting backoff"),
             "control failed ExpiredToken" to cell("relisting", "list parts"),
+            "control cut short" to cell("relisting", "list parts"),
             "control failed 403" to failedWithInvalidPart,
             "control failed NoSuchUpload" to cell("failed", "persist failed TERMINAL", "finish service"),
             "control failed InvalidPart" to failedWithInvalidPart,
@@ -487,6 +517,7 @@ class MultipartUploadMachineTableTest {
             "headed other" to failedNotFound,
             "control failed 500" to cell("confirming backoff"),
             "control failed ExpiredToken" to cell("confirming", "head object"),
+            "control cut short" to cell("confirming", "head object"),
             "control failed 403" to failedNotFound,
             "control failed NoSuchUpload" to failedNotFound,
             "control failed InvalidPart" to failedNotFound,
@@ -503,6 +534,7 @@ class MultipartUploadMachineTableTest {
             "headed other" to failedNotFound,
             "control failed 500" to cell("confirming backoff paused"),
             "control failed ExpiredToken" to cell("confirming paused", "head object"),
+            "control cut short" to cell("confirming paused", "head object"),
             "control failed 403" to failedNotFound,
             "control failed NoSuchUpload" to failedNotFound,
             "control failed InvalidPart" to failedNotFound,
@@ -516,6 +548,7 @@ class MultipartUploadMachineTableTest {
             "headed other" to cancelledWithoutAbort,
             "control failed 500" to cell("confirming backoff cancelled"),
             "control failed ExpiredToken" to cell("confirming after the cancel", "head object"),
+            "control cut short" to cell("confirming after the cancel", "head object"),
             "control failed 403" to cancelledWithoutAbort,
             "control failed NoSuchUpload" to cancelledWithoutAbort,
             "control failed InvalidPart" to cancelledWithoutAbort,
@@ -550,6 +583,7 @@ class MultipartUploadMachineTableTest {
             "headed other" to cancelledWithoutAbort,
             "control failed 500" to cancelledWithoutAbort,
             "control failed ExpiredToken" to cancelledWithoutAbort,
+            "control cut short" to cancelledWithoutAbort,
             "control failed 403" to cancelledWithoutAbort,
             "control failed NoSuchUpload" to cancelledWithoutAbort,
             "control failed InvalidPart" to cancelledWithoutAbort,
@@ -563,6 +597,7 @@ class MultipartUploadMachineTableTest {
             "created blank" to cancelledWithoutAbort,
             "control failed 500" to cancelledWithoutAbort,
             "control failed ExpiredToken" to cancelledWithoutAbort,
+            "control cut short" to cancelledWithoutAbort,
             "control failed 403" to cancelledWithoutAbort,
             "control failed NoSuchUpload" to cancelledWithoutAbort,
             "control failed InvalidPart" to cancelledWithoutAbort,
@@ -581,6 +616,7 @@ class MultipartUploadMachineTableTest {
             "stopped part uploaded with a blank ETag" to stays(),
             "stopped part interrupted" to stays(),
             "created another" to stays("abort mpu-2"),
+            "part cut short" to stays(),
             "due at 30 s" to cancelledWithAbort
         ),
         "completed" to emptyMap(),
@@ -798,11 +834,14 @@ class MultipartUploadMachineTableTest {
 
     private fun fixture(name: String): MultipartUploadMachine = fixtures.getValue(name)()
 
-    private fun creating() = machine(parts = 8).apply { give(TransferEvent.Start, TransferEvent.Resolved(KEY)) }
+    // Eight parts of 5 MiB, watched for 60 s: part 4's watchdog, armed at 0 s, waits until 50 s.
+    private fun watched() = machine(parts = 8, watchdog = StallWatchdog(nanos(60.0)))
+
+    private fun creating() = watched().apply { give(TransferEvent.Start, TransferEvent.Resolved(KEY)) }
 
     // Eight parts, one in each state: 1 uploaded; 2 stopped by a pause and a resume at 0 s, its attempt not yet ended,
     // bound at 30 s; 3 backing off after a 500, until 0.25 s; 4 running; 5 pending, its slot wanted; 6 to 8 pending.
-    private fun uploading() = machine(parts = 8).apply {
+    private fun uploading() = watched().apply {
         create()
         startPart(1)
         startPart(2)
@@ -815,7 +854,7 @@ class MultipartUploadMachineTableTest {
     }
 
     // Its parts' ETags are S3's hex, so HeadObject can tell its object.
-    private fun completing() = machine(parts = 8).apply {
+    private fun completing() = watched().apply {
         create()
         uploadEveryPart(hexETags = true)
     }
