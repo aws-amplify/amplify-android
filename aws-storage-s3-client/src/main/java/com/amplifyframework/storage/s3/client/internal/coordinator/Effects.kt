@@ -19,6 +19,7 @@ import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
+import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
@@ -30,6 +31,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.placement
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
+import com.amplifyframework.storage.s3.client.internal.transport.DataSink
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.ListPartsRequest
@@ -184,13 +186,19 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
 // The transport's failure as it threw it, for the retry policy, and the sink's own as a local file's; only the effect's
 // own cancellation propagates, and another CancellationException is marked as foreign, so the policy counts it rather
 // than taking it for a stop (§5.5). The recorder the coordinator puts in each effect's own context, not a withContext,
-// whose cancelled scope would drop a 2xx that had returned (T7), tells the policy what the credentials provider threw.
+// whose cancelled scope would drop a 2xx that had returned (T7), tells the policy what the credentials provider threw;
+// but downloadData's OutOfMemoryError, the provider's too, is its sink's validation error alone (gate S15).
 private suspend fun attempt(effect: EffectRequest.Attempt): AttemptOutcome = try {
     send(effect)
 } catch (e: Throwable) {
     rethrowIfOwnCancellation(e)
-    val providerFailure = currentCoroutineContext()[CredentialsRecorder]?.lastFailure
-    AttemptOutcome.Failed(if (e is CancellationException) ForeignCancellation(e) else e, providerFailure)
+    val outOfMemory = outOfMemory(effect.request, e)
+    if (outOfMemory != null) {
+        AttemptOutcome.Failed(outOfMemory)
+    } else {
+        val providerFailure = currentCoroutineContext()[CredentialsRecorder]?.lastFailure
+        AttemptOutcome.Failed(if (e is CancellationException) ForeignCancellation(e) else e, providerFailure)
+    }
 }
 
 private suspend fun send(effect: EffectRequest.Attempt): AttemptOutcome {
@@ -255,6 +263,20 @@ internal class AttemptSink(private val request: AttemptRequest.Get) : DownloadSi
     }
 
     override fun force() = sink.force()
+}
+
+// downloadData's OutOfMemoryError anywhere in its attempt while its sink has an array, thrown or in the first
+// RedactedCause.MAX_DEPTH throwables of the cause chain, the credentials provider's included, as its sink's validation
+// error, which no retry repeats (gate S15). With no array, the download's memory isn't the cause, as when a thread
+// can't start, and another sink's failure is as it was thrown. The sink keeps its bytes: a stopped attempt's failure
+// leaves them for the resume, and a failed download's array goes with its result.
+private fun outOfMemory(request: AttemptRequest, error: Throwable): AmplifyS3Exception? {
+    val sink = (request as? AttemptRequest.Get)?.sink as? DataSink ?: return null
+    if (!sink.hasArray) return null
+    val outOfMemory = generateSequence(error) { it.cause }.take(RedactedCause.MAX_DEPTH)
+        .filterIsInstance<OutOfMemoryError>()
+        .firstOrNull() ?: return null
+    return DataSink.outOfMemoryDuring(sink.held, outOfMemory)
 }
 
 // A sink's own I/O, which no transport runs: its IOException is the local file's, never the network's (§5.7 step 7).

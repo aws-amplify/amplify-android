@@ -635,6 +635,43 @@ class DownloadDataResumeTest {
     }
 
     @Test
+    fun `an OutOfMemoryError as a paused attempt stops keeps its bytes for the resume`() = engineTest { engine ->
+        // Given: a download of a 1,000-byte object, into a sink whose arrays the test sees, whose first attempt holds
+        // after 500 bytes and, once stopped, runs out of memory, as a buffer its close allocates might; then the rest
+        val object1000 = objectBytes(1_000)
+        val held = servesHeld(wholeObject(1_000), object1000, before = 500)
+        engine.transport.gets(
+            {
+                try {
+                    held()
+                } catch (e: CancellationException) {
+                    throw OutOfMemoryError("Failed to allocate a 8208 byte allocation with 0 free bytes")
+                }
+            },
+            serves(partialObject(500, 999, 1_000), object1000.copyOfRange(500, 1_000))
+        )
+        val recording = RecordingSink()
+        val download = engine.submitDownload(sink = recording.sink)
+        advanceUntilIdle()
+
+        // When: it is paused, so its attempt stops and fails so, then resumed
+        download.operation.pause()
+        advanceUntilIdle()
+        val paused = download.handle.snapshot
+        download.operation.resume()
+        val result = download.operation.result().shouldBeSuccess().data
+
+        // Then: paused at 500 of 1,000, the stopped attempt's failure, whatever its class, ending nothing, and the
+        // sink kept its bytes: the resume asked for the rest with If-Match, alone, and wrote it on in the one array
+        paused shouldBe S3TransferProgress(500, 1_000, PAUSED)
+        engine.transport.gets.map { it.range } shouldBe listOf(null, S3ByteRange.From(500))
+        engine.transport.gets.map { it.ifMatch } shouldBe listOf(null, ETAG_1)
+        result.data shouldBe object1000
+        recording.arrays.map { it.size } shouldBe listOf(1_000)
+        alone shouldBe listOf(true, true)
+    }
+
+    @Test
     fun `a resume while the stopped attempt reports starts the next one only after its report`() =
         engineTest { engine ->
             // Given: a download whose GetObject, once stopped, writes one more chunk before it ends (G10)

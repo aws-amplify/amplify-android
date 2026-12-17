@@ -19,6 +19,7 @@ import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
 import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
+import com.amplifyframework.storage.s3.client.AmplifyS3ValidationException
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3ByteRange
 import com.amplifyframework.storage.s3.client.S3Path
@@ -94,6 +95,10 @@ class EffectsTest {
 
     private fun attempt(request: AttemptRequest, transport: FakeTransport) =
         EffectRequest.Attempt(tag, request, transport, ProgressCounter(tag, null) {})
+
+    // The error an attempt failed with.
+    private fun EffectOutcome.failure(): Throwable =
+        shouldBeInstanceOf<EffectOutcome.Attempted>().outcome.shouldBeInstanceOf<AttemptOutcome.Failed>().error
 
     @Test
     fun `a key resolves with its client's identity ID provider`() = runTest(timeout = 10.seconds) {
@@ -302,6 +307,110 @@ class EffectsTest {
                 error.cause.shouldBeInstanceOf<RedactedCause>().className shouldBe IOException::class.java.name
             }
             transport.calls.shouldBeEmpty()
+        }
+
+    @Test
+    fun `an OutOfMemoryError in a downloadData attempt, thrown or a cause, is its sink's validation error`() =
+        runTest(timeout = 10.seconds) {
+            // Given: GetObjects that run out of memory: the error thrown, the cause of an I/O error, the
+            // RedactedCause.MAX_DEPTH-th throwable of its chain, and the one after it
+            val outOfMemory = OutOfMemoryError("Failed to allocate a 8208 byte allocation with 0 free bytes")
+            val nested = { depth: Int ->
+                (1 until depth).fold<Int, Throwable>(outOfMemory) { cause, level ->
+                    IllegalStateException("Level $level.", cause)
+                }
+            }
+            val found = listOf(
+                outOfMemory,
+                IOException("unexpected end of stream", outOfMemory),
+                nested(RedactedCause.MAX_DEPTH)
+            )
+            val tooDeep = nested(RedactedCause.MAX_DEPTH + 1)
+
+            // When: each fails an attempt into a downloadData sink that keeps 400 bytes, and the error thrown fails one
+            // into another sink, which stands for a file's
+            val sinks = List(4) {
+                DataSink().apply {
+                    reserve(1_000)
+                    write(0, objectBytes(1_000), 0, 400)
+                }
+            }
+            val failures = (found + tooDeep).zip(sinks) { failure, sink ->
+                val transport = FakeTransport().apply { script(GET, throwing(failure)) }
+                perform(attempt(testGet(sink = sink, from = 400), transport)).failure()
+            }
+            val otherSink = perform(attempt(testGet(), FakeTransport().apply { script(GET, throwing(outOfMemory)) }))
+                .failure()
+
+            // Then: the first three are the sink's validation error pointing to downloadFile, naming the bytes it
+            // holds, the OutOfMemoryError redacted under it, so never retried; the one past the depth, and the other
+            // sink's, are as thrown; and each sink keeps its bytes for a stopped attempt's resume
+            failures.take(3).forEach { error ->
+                error.shouldBeInstanceOf<AmplifyS3ValidationException>()
+                error.message shouldBe "The app ran out of memory during the download, after its first 400 bytes."
+                error.recoverySuggestion shouldBe "Use downloadFile for an object this large, or download a smaller " +
+                    "bytesRange of it."
+                error.cause.shouldBeInstanceOf<RedactedCause>().className shouldBe OutOfMemoryError::class.java.name
+            }
+            failures.last() shouldBeSameInstanceAs tooDeep
+            otherSink shouldBeSameInstanceAs outOfMemory
+            sinks.map { it.held } shouldBe List(4) { 400L }
+        }
+
+    @Test
+    fun `an OutOfMemoryError while a downloadData sink has no array is as thrown, as when a thread can't start`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a first attempt's GetObject that runs out of memory before any response, as an engine's thread
+            // that can't start would, into a sink no response sized yet, and into one sized for an empty object
+            val outOfMemory = OutOfMemoryError("pthread_create (1040KB stack) failed: Try again")
+            val sinks = listOf(DataSink(), DataSink().apply { reserve(0) })
+
+            // When
+            val failures = sinks.map { sink ->
+                val transport = FakeTransport().apply { script(GET, throwing(outOfMemory)) }
+                perform(attempt(testGet(sink = sink), transport)).failure()
+            }
+
+            // Then: each is the error as thrown, which the retry policy takes for an unknown one: the download holds no
+            // memory to blame, so downloadFile would fail the same way
+            failures.forEach { it shouldBeSameInstanceAs outOfMemory }
+        }
+
+    @Test
+    fun `the credentials provider's OutOfMemoryError while a DataSink has an array is the sink's error alone`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a client's credentials provider that runs out of memory, which each GetObject calls as the SDK
+            // does; a resumed attempt's sink that holds 400 bytes, and a first attempt's that has no array yet
+            val outOfMemory = OutOfMemoryError("Failed to allocate a 8208 byte allocation with 0 free bytes")
+            val provider = RecordingCredentialsProvider(AwsCredentialsProvider { throw outOfMemory })
+            val transport = FakeTransport().apply {
+                script(GET, { provider.resolve(emptyAttributes()) }, { provider.resolve(emptyAttributes()) })
+            }
+            val holding = DataSink().apply {
+                reserve(1_000)
+                write(0, objectBytes(1_000), 0, 400)
+            }
+
+            // When: each runs with a recorder of its own in its context, as the coordinator launches an attempt
+            val resumed = withContext(CredentialsRecorder()) {
+                perform(attempt(testGet(sink = holding, from = 400), transport))
+            }
+            val first = withContext(CredentialsRecorder()) { perform(attempt(testGet(sink = DataSink()), transport)) }
+
+            // Then: the resumed one is the sink's validation error with no provider's failure beside it, which would
+            // win in the policy and the mapper as a credentials error (D6); the first, whose download holds no memory,
+            // keeps the provider's failure
+            resumed.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome.shouldBeInstanceOf<AttemptOutcome.Failed>()
+                .run {
+                    error.shouldBeInstanceOf<AmplifyS3ValidationException>().message shouldBe
+                        "The app ran out of memory during the download, after its first 400 bytes."
+                    providerFailure.shouldBeNull()
+                }
+            first.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome.shouldBeInstanceOf<AttemptOutcome.Failed>()
+                .run {
+                    error shouldBeSameInstanceAs outOfMemory
+                    providerFailure shouldBeSameInstanceAs outOfMemory
+                }
         }
 
     @Test

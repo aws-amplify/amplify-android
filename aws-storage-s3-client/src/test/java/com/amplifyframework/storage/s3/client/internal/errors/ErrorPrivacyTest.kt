@@ -109,6 +109,7 @@ import com.amplifyframework.storage.s3.client.support.s3DeleteResult
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.serves
+import com.amplifyframework.storage.s3.client.support.servesCut
 import com.amplifyframework.storage.s3.client.support.submitDownload
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testConfiguration
@@ -1191,6 +1192,20 @@ class ErrorPrivacyTest {
                 engine.transport.script(GET, serves(wholeObject(10, contentLength = null), ByteArray(10)))
                 val sink = DataSink { size -> throw OutOfMemoryError("Failed to allocate $size bytes for $key") }
                 engine.submitDownload(path = S3Path.fromString(key), sink = sink)
+            }
+        },
+        // Gate S15: an OutOfMemoryError after the allocation, and the device's ceiling.
+        Source("an OutOfMemoryError in downloadData's copy, whose message names the key", "Failed to allocate") {
+            downloadFailure { engine ->
+                val outOfMemory = OutOfMemoryError("Failed to allocate 8208 bytes reading $key")
+                engine.transport.script(GET, servesCut(wholeObject(10), ByteArray(10), before = 4, outOfMemory))
+                engine.submitDownload(path = S3Path.fromString(key))
+            }
+        },
+        Source("a downloadData object past its sink's ceiling", null, cause = Cause.NONE, given = { listOf(key) }) {
+            downloadFailure { engine ->
+                engine.transport.script(GET, serves(wholeObject(10), ByteArray(10)))
+                engine.submitDownload(path = S3Path.fromString(key), sink = DataSink(ceiling = { 5 }))
             }
         },
         // The SDK transport tells a GetObject's sink its response before the body: a partial file's I/O there.
