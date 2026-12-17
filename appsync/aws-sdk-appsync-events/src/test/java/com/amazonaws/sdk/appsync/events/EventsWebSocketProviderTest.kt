@@ -14,7 +14,9 @@
  */
 package com.amazonaws.sdk.appsync.events
 
+import com.amazonaws.sdk.appsync.events.data.UserClosedConnectionException
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.matchers.types.shouldBeSameInstanceAs
 import io.kotest.matchers.types.shouldNotBeSameInstanceAs
 import io.mockk.coEvery
@@ -26,14 +28,21 @@ import io.mockk.unmockkAll
 import java.net.SocketTimeoutException
 import junit.framework.TestCase.fail
 import kotlin.random.Random
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class EventsWebSocketProviderTest {
     private val provider = EventsWebSocketProvider(
         mockk(),
@@ -141,5 +150,69 @@ class EventsWebSocketProviderTest {
         coVerify(exactly = 2) {
             anyConstructed<EventsWebSocket>().connect()
         }
+    }
+
+    @Test
+    fun `cancelling the first caller does not cancel the attempt others joined`() = runTest {
+        val provider = EventsWebSocketProvider(
+            mockk(),
+            mockk(),
+            mockk(),
+            mockk(),
+            null,
+            StandardTestDispatcher(testScheduler)
+        )
+        val connectGate = CompletableDeferred<Unit>()
+        every { anyConstructed<EventsWebSocket>().isClosed } returns false
+        coEvery { anyConstructed<EventsWebSocket>().connect() } coAnswers { connectGate.await() }
+
+        // The first caller triggers the connection attempt; the second joins the same attempt.
+        val first = launch { provider.getConnectedWebSocket() }
+        val second = async { provider.getConnectedWebSocket() }
+        runCurrent()
+
+        // Cancelling the caller that started the attempt must not cancel the attempt itself.
+        first.cancel()
+        connectGate.complete(Unit)
+        advanceUntilIdle()
+
+        second.await().isClosed shouldBe false
+        coVerify(exactly = 1) {
+            anyConstructed<EventsWebSocket>().connect()
+        }
+    }
+
+    @Test
+    fun `close cancels in progress attempt and next call reconnects`() = runTest {
+        val provider = EventsWebSocketProvider(
+            mockk(),
+            mockk(),
+            mockk(),
+            mockk(),
+            null,
+            StandardTestDispatcher(testScheduler)
+        )
+        val firstConnectGate = CompletableDeferred<Unit>()
+        every { anyConstructed<EventsWebSocket>().isClosed } returns false
+        coEvery { anyConstructed<EventsWebSocket>().connect() } coAnswers { firstConnectGate.await() }
+
+        val firstAttempt = async { runCatching { provider.getConnectedWebSocket() } }
+        runCurrent()
+        val joinedAttempt = async { runCatching { provider.getConnectedWebSocket() } }
+        runCurrent()
+
+        // Closing the provider cancels the in-progress attempt. Callers awaiting it are not themselves cancelled;
+        // they are told the connection was closed by the user.
+        provider.close()
+        firstConnectGate.complete(Unit)
+        advanceUntilIdle()
+        firstAttempt.isCancelled shouldBe false
+        joinedAttempt.isCancelled shouldBe false
+        firstAttempt.await().exceptionOrNull().shouldBeInstanceOf<UserClosedConnectionException>()
+        joinedAttempt.await().exceptionOrNull().shouldBeInstanceOf<UserClosedConnectionException>()
+
+        // A subsequent call succeeds on a fresh scope.
+        coEvery { anyConstructed<EventsWebSocket>().connect() } answers {}
+        provider.getConnectedWebSocket().isClosed shouldBe false
     }
 }

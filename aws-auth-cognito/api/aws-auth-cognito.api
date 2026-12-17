@@ -749,3 +749,14 @@ public final class com/amplifyframework/auth/cognito/result/RevokeTokenError {
 	public final fun getRefreshToken ()Ljava/lang/String;
 }
 
+public final class com/amplifyframework/cognito/contextdata/CognitoUserContextData {
+	public fun <init> (Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V
+	public final fun encodedData (Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun encodedData$default (Lcom/amplifyframework/cognito/contextdata/CognitoUserContextData;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun getUserPoolClientId ()Ljava/lang/String;
+	public final fun getUserPoolId ()Ljava/lang/String;
+	public final fun interceptor ()Laws/smithy/kotlin/runtime/client/Interceptor;
+	public final fun interceptor (Lkotlin/jvm/functions/Function2;)Laws/smithy/kotlin/runtime/client/Interceptor;
+	public static synthetic fun interceptor$default (Lcom/amplifyframework/cognito/contextdata/CognitoUserContextData;Lkotlin/jvm/functions/Function2;ILjava/lang/Object;)Laws/smithy/kotlin/runtime/client/Interceptor;
+}
+

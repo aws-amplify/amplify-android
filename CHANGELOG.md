@@ -1,3 +1,49 @@
+## [Release 2.44.0](https://github.com/aws-amplify/amplify-android/releases/tag/release_v2.44.0)
+
+### Features
+- **all:**
+  - Update compileSdk to 37 ([#3548](https://github.com/aws-amplify/amplify-android/issues/3548))
+  - Increase Kotlin language version to 2.4.21 ([#3564](https://github.com/aws-amplify/amplify-android/issues/3564))
+  - Bump aws-sdk-kotlin from 1.5.123 to 1.9.47 ([#3565](https://github.com/aws-amplify/amplify-android/issues/3565))
+- **analytics:** Remove Pinpoint plugin implementations after end of support ([#3552](https://github.com/aws-amplify/amplify-android/issues/3552))
+- **auth:** Add experimental public API for Cognito user context data ([#3578](https://github.com/aws-amplify/amplify-android/issues/3578))
+
+### Bug Fixes
+- **core:**
+  - declare nullable terminal pagination values ([#3514](https://github.com/aws-amplify/amplify-android/issues/3514))
+  - declare lazy schema registration failures for Java callers ([#3503](https://github.com/aws-amplify/amplify-android/issues/3503))
+- **api:** report missing lazy model pages through the error callback ([#3505](https://github.com/aws-amplify/amplify-android/issues/3505))
+- **auth:**
+  - Use refreshed tokens for sign out ([#3563](https://github.com/aws-amplify/amplify-android/issues/3563))
+  - Treat credentials expiring within 2 minutes as expired ([#3575](https://github.com/aws-amplify/amplify-android/issues/3575))
+  - Stamp user context data with the time of each request ([#3577](https://github.com/aws-amplify/amplify-android/issues/3577))
+
+[See all changes between 2.43.0 and 2.44.0](https://github.com/aws-amplify/amplify-android/compare/release_v2.43.0...release_v2.44.0)
+
+## [Release 2.43.0](https://github.com/aws-amplify/amplify-android/releases/tag/release_v2.43.0)
+
+### Features
+- **analytics:** send session start and stop events ([#3496](https://github.com/aws-amplify/amplify-android/issues/3496))
+
+### Bug Fixes
+- **api:** Deliver cached lazy reference callback once ([#3459](https://github.com/aws-amplify/amplify-android/issues/3459))
+- **notifications:** skip absent notification tap targets ([#3486](https://github.com/aws-amplify/amplify-android/issues/3486))
+- **analytics:** pause the launch session when the client is created in the background ([#3500](https://github.com/aws-amplify/amplify-android/issues/3500))
+
+[See all changes between 2.42.0 and 2.43.0](https://github.com/aws-amplify/amplify-android/compare/release_v2.42.0...release_v2.43.0)
+
+## [Release 2.42.0](https://github.com/aws-amplify/amplify-android/releases/tag/release_v2.42.0)
+
+### Features
+- **all:** add CloudWatch client ([#3406](https://github.com/aws-amplify/amplify-android/issues/3406))
+
+### Bug Fixes
+- **api:** keep org.json under R8 to prevent subscription connection acknowledgement timeout ([#3423](https://github.com/aws-amplify/amplify-android/issues/3423))
+- **api:** Parse subscription connection_ack and data payloads independent of org.json impl ([#3428](https://github.com/aws-amplify/amplify-android/issues/3428))
+- **datastore:** Use tryOnError in base sync to prevent UndeliverableException crash
+
+[See all changes between 2.41.1 and 2.42.0](https://github.com/aws-amplify/amplify-android/compare/release_v2.41.1...release_v2.42.0)
+
 ## [Release 2.41.1](https://github.com/aws-amplify/amplify-android/releases/tag/release_v2.41.1)
 
 ### Bug Fixes

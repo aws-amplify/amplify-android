@@ -22,8 +22,8 @@ import com.amplifyframework.statemachine.codegen.data.asIdToken
 import com.amplifyframework.statemachine.codegen.data.asRefreshToken
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
-import java.time.Instant
 import java.util.Base64
+import kotlin.time.Instant
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Test
@@ -37,13 +37,13 @@ class TokensTest {
     @Test
     fun `identity token returns expiry`() {
         val token = tokenString.asIdToken()
-        token?.expiration shouldBe Instant.ofEpochSecond(1756998578)
+        token?.expiration shouldBe Instant.fromEpochSeconds(1756998578)
     }
 
     @Test
     fun `access token returns expiry`() {
         val token = tokenString.asAccessToken()
-        token?.expiration shouldBe Instant.ofEpochSecond(1756998578)
+        token?.expiration shouldBe Instant.fromEpochSeconds(1756998578)
     }
 
     @Test

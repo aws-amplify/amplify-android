@@ -35,29 +35,32 @@ jobs:
   # as a soft-fail (observability-only) step.
   unit-tests:
     runs-on: ubuntu-latest
-    env:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+    permissions:
+      contents: read
+      # See the workflow-level `checks: write` note (test-report annotations).
+      checks: write
+      # Lets the Codecov upload authenticate with a GitHub OIDC token instead of
+      # a long-lived CODECOV_TOKEN secret.
+      id-token: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Java
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: '17'
           distribution: 'corretto'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       # `koverXmlReport` runs the unit-test suite once and emits the coverage
       # report as a byproduct. Note: Kover only aggregates modules that apply the
-      # Kover plugin, which is applied via PublishingConventionPlugin — so only
-      # *published* modules have their tests run here. Every module with test
-      # sources is currently also published, so this is at parity with the old
-      # `./gradlew build` gate. A future non-published module with unit tests
-      # would silently drop out of this gate (see design doc; follow-up: a CI
-      # guard that fails if a module has test sources but no Kover plugin).
+      # Kover plugin. Most get it via PublishingConventionPlugin, so a module that
+      # is not published has to apply `amplify.kover` itself or its tests never run
+      # here — `:lint-rules` does exactly that. Follow-up: a CI guard that fails if
+      # a module has test sources but no Kover plugin, so this can't be forgotten.
       - name: Run tests and generate Kover report
         run: ./gradlew koverXmlReport
 
@@ -66,7 +69,7 @@ jobs:
       # (that's when it's most useful) and is soft-fail so a read-only token on
       # fork PRs never fails the job.
       - name: Publish test report annotations
-        uses: mikepenz/action-junit-report@a9170d5795813c01ab4901ffb045b52bab4ab09d # v6.5.0
+        uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
         if: ${{ !cancelled() }}
         continue-on-error: true
         with:
@@ -74,28 +77,29 @@ jobs:
           annotate_only: true
 
       # Soft-fail: Codecov upload is observability only and must never fail this
-      # required job. Skipped on fork PRs where the token is absent.
+      # required job. Authenticates with OIDC, so no Codecov token is stored.
+      # Skipped on fork and Dependabot PRs, which get no OIDC token.
       - name: Upload coverage to Codecov
-        if: ${{ !cancelled() && env.CODECOV_TOKEN != '' }}
+        if: ${{ !cancelled() && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
         continue-on-error: true
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           name: report
           files: build/reports/kover/report.xml
-          token: ${{ env.CODECOV_TOKEN }}
+          use_oidc: true
 
       - name: Upload test reports
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: test-reports
           path: '**/reports/tests/**'
           retention-days: 7
 
-  # REQUIRED. Runs in parallel with unit-tests so lint/format/API-compat breaks
-  # surface fast. `lint` is included because the old `./gradlew build` gate ran
-  # Android lint with abortOnError/warningsAsErrors — dropping it would silently
-  # remove a gating check.
+  # REQUIRED. Runs in parallel with unit-tests so lint/format/API-compat/license
+  # breaks surface fast. `lint` and `licensee` are included because the old
+  # `./gradlew build` gate ran them via `check` — dropping them would silently
+  # remove gating checks.
   static-analysis:
     runs-on: ubuntu-latest
 
@@ -103,16 +107,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Java
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: '17'
           distribution: 'corretto'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Run static analysis
-        run: ./gradlew ktlintCheck checkstyle apiCheck lint
+        # `--continue` reports findings from every check rather than stopping at the first.
+        run: ./gradlew ktlintCheck checkstyle apiCheck lint licensee --continue
 
   # REQUIRED. Verifies that every external type in each published module's public
   # API surface is resolvable on the compile classpath a downstream consumer
@@ -130,13 +135,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Java
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: '17'
           distribution: 'corretto'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Verify API scopes
         run: scripts/verify_api_scopes.sh

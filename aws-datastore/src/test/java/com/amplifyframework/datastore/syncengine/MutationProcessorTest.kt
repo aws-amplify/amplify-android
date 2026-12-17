@@ -469,7 +469,7 @@ class MutationProcessorTest {
             retryHandlerInvocationCount.countDown()
             onResponse.accept(GraphQLResponse(modelWithMetadata, emptyList()))
             Mockito.mock<GraphQLOperation<*>>(GraphQLOperation::class.java)
-        }.`when`<AppSync?>(appSync).update<BlogOwner>(
+        }.`when`<AppSync>(appSync).update<BlogOwner>(
             ArgumentMatchers.any<BlogOwner>(),
             ArgumentMatchers.any<ModelSchema>(ModelSchema::class.java),
             ArgumentMatchers.anyInt(),

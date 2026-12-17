@@ -18,9 +18,9 @@ package com.amplifyframework.auth.cognito
 import android.annotation.SuppressLint
 import android.content.Context
 import androidx.core.content.edit
-import com.amplifyframework.auth.cognito.asf.UserContextDataProvider
 import com.amplifyframework.auth.cognito.helpers.SRPHelper
 import com.amplifyframework.auth.exceptions.InvalidStateException
+import com.amplifyframework.cognito.contextdata.UserContextDataProvider
 import com.amplifyframework.logging.Logger
 import com.amplifyframework.statemachine.Environment
 import com.amplifyframework.statemachine.StateMachineEvent
