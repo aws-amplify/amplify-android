@@ -48,6 +48,29 @@ internal fun s3Response(status: Int, body: String? = null, headers: Map<String, 
         body?.let { HttpBody.fromBytes(it.encodeToByteArray()) } ?: HttpBody.Empty
     )
 
+/**
+ * A bodiless response whose header names keep the case they were sent in, as the OkHttp engine's adapter reports them;
+ * the SDK's own Headers, which [s3Response] builds, reports every name in lowercase.
+ */
+internal fun s3ResponseWithNamesAsSent(status: Int, vararg headers: Pair<String, String>): HttpResponse =
+    HttpResponse(HttpStatusCode.fromValue(status), NamesAsSent(listOf("x-amz-request-id" to "REQHDR") + headers))
+
+// Each name as sent, and looked up in any case.
+private class NamesAsSent(private val headers: List<Pair<String, String>>) : Headers {
+    override val caseInsensitiveName: Boolean = true
+
+    override fun getAll(name: String): List<String>? =
+        headers.filter { it.first.equals(name, ignoreCase = true) }.map { it.second }.ifEmpty { null }
+
+    override fun names(): Set<String> = headers.mapTo(LinkedHashSet()) { it.first }
+
+    override fun entries(): Set<Map.Entry<String, List<String>>> = headers.groupBy({ it.first }, { it.second }).entries
+
+    override fun contains(name: String): Boolean = getAll(name) != null
+
+    override fun isEmpty(): Boolean = headers.isEmpty()
+}
+
 /** An SDK call that the error tests make through a real SDK client, for [KEY] in the test bucket. */
 internal enum class S3Call {
     HEAD,
