@@ -54,6 +54,8 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
+import com.amplifyframework.storage.s3.client.internal.transport.StagingSource
+import com.amplifyframework.storage.s3.client.internal.transport.stagedFileName
 import com.amplifyframework.storage.s3.client.internal.work.HoldAnswer
 import com.amplifyframework.storage.s3.client.internal.work.HoldOutcome
 import com.amplifyframework.storage.s3.client.internal.work.HoldRun
@@ -119,6 +121,12 @@ import kotlinx.coroutines.selects.select
  *   a hidden process, it has the importance read every 30 s, since neither an FGS nor a job's start or end has a
  *   callback. A finished transfer isn't runnable, so no hold waits for the abort it leaves: one the process doesn't
  *   outlive leaves the upload ID in the record it saved, for startup cleanup.
+ * - **Staging (G9).** Only the scope's lock holder stages uploadData's bytes. A persisted transfer's bytes wait for the
+ *   store's load, then go to the staging effect if the store holds its file; else they stay in memory, which
+ *   `StageSkipped` tells the machine at the settle, as it tells one that isn't persisted. A staging its machine no
+ *   longer wants is cancelled, and a staged file that reaches no machine is deleted, in order with the writes. A
+ *   staging isn't an attempt: the gate doesn't hold it, a block doesn't cut it, and its transfer hears the gate's
+ *   changes only once an attempt of its upload runs.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
@@ -245,6 +253,9 @@ internal class TransferCoordinator(
 
     // The 30 s importance poll's next deadline (§5.8).
     private var importancePollAt: Long? = null
+
+    // The transfers told at the next settle that their bytes stay in memory (G9).
+    private val stageSkips = ArrayDeque<TransferEntry>()
 
     init {
         pumpScope.launch {
@@ -442,11 +453,12 @@ internal class TransferCoordinator(
         }
     }
 
-    // After every input, in §5.5's order: what the open gate held back and the free slots; the polls and the hold's
-    // decision, whose deadlines the wake then arms for; the release queue; then the barriers. listTransfers adds its
-    // hand-outs before the barriers.
+    // After every input, in §5.5's order: the stagings that keep their bytes in memory, what the open gate held back
+    // and the free slots; the polls and the hold's decision, whose deadlines the wake then arms for; the release queue;
+    // then the barriers. listTransfers adds its hand-outs before the barriers.
     private fun settle() {
         PumpDispatcher.checkCurrent()
+        answerStageSkips()
         if (gate.isOpen) {
             launchParked()
             grantSlots()
@@ -600,6 +612,7 @@ internal class TransferCoordinator(
         actions.forEach { carryOut(entry, it) }
         if (entry.outcome == null) {
             forgetEndedStops(entry)
+            stopUnwantedStaging(entry)
             publish(entry)
             countRunnable(entry)
             entry.deadline = entry.machine.deadline
@@ -679,7 +692,7 @@ internal class TransferCoordinator(
                 launch(entry, EffectRequest.CheckDestination(action.destination, downloadFiles), blockingIo)
             is TransferAction.CheckFreeSpace ->
                 launch(entry, EffectRequest.FreeSpace(action.directory, downloadFiles), blockingIo)
-            is TransferAction.Stage -> launch(entry, EffectRequest.Stage(action.data, stagingDirectory), io)
+            is TransferAction.Stage -> stage(entry, action.source)
             is TransferAction.WantSlot -> {
                 entry.slotWants.addLast(action.tag)
                 entry.slotsAsked += 1
@@ -777,6 +790,59 @@ internal class TransferCoordinator(
         if (entry.slotWants.remove(tag) && entry.slotWants.isEmpty()) slotWanters -= entry
     }
 
+    // Only the scope's lock holder stages (G9): a persisted transfer's bytes wait for the store's load, which says
+    // whether the store holds its file; one kept in memory, or out of reach, stages nothing, and nor does a transfer
+    // that isn't persisted, which can't resume from a file.
+    private fun stage(entry: TransferEntry, source: StagingSource) {
+        check(entry.stageEffect == null && entry.pendingStage == null) {
+            "Transfer ${entry.id.value} staged its bytes twice."
+        }
+        if (!entry.persisted) return skipStage(entry)
+        if (reattach == Reattach.Idle) needStore()
+        when (reattach) {
+            is Reattach.Loading -> entry.pendingStage = source
+            is Reattach.Done -> launchStage(entry, source)
+            Reattach.Idle, is Reattach.Refused, Reattach.OutOfReach -> skipStage(entry)
+        }
+    }
+
+    // The store's load has answered: each staging that waited for it goes on, or keeps its bytes in memory.
+    private fun resolvePendingStages() {
+        entries.values.filter { it.pendingStage != null }.forEach { entry ->
+            val source = checkNotNull(entry.pendingStage)
+            entry.pendingStage = null
+            if (entry.outcome != null) return@forEach
+            if (reattach is Reattach.Done) guarded(entry) { launchStage(entry, source) } else skipStage(entry)
+        }
+    }
+
+    // Writes the bytes to the transfer's own file in the scope's staging directory, off the pump (§5.15).
+    private fun launchStage(entry: TransferEntry, source: StagingSource) {
+        val request = EffectRequest.Stage(source, entry.id.stagedFileName(), stagingDirectory, environment.stagingFiles)
+        entry.stageEffect = launch(entry, request, io)
+    }
+
+    // Told at the next settle, so its machine hears it as an input of its own, not inside the step that asked.
+    private fun skipStage(entry: TransferEntry) {
+        stageSkips.addLast(entry)
+    }
+
+    private fun answerStageSkips() {
+        while (true) {
+            val entry = stageSkips.removeFirstOrNull() ?: return
+            if (entry.outcome == null) guarded(entry) { step(entry, TransferEvent.StageSkipped) }
+        }
+    }
+
+    // A staging the machine no longer wants stops before its next step, deleting its file; one that waits for the
+    // store is forgotten.
+    private fun stopUnwantedStaging(entry: TransferEntry) {
+        if (entry.stageEffect == null && entry.pendingStage == null) return
+        if (entry.machine.wantsStaging) return
+        entry.pendingStage = null
+        entry.stageEffect?.let(::cancel)
+    }
+
     // Runs [request] on [dispatcher], tracked until its one result is applied; with [run] false its body never runs, as
     // if a cancel had come first.
     private fun launch(
@@ -826,16 +892,19 @@ internal class TransferCoordinator(
             }
             // The scheduler logs a WorkManager it can't have; the next need asks again.
             is EffectRequest.ProbeWorkManager -> probed(outcome)
-            else -> transferEffectEnded(effect, outcome)
+            else -> transferEffectEnded(id, effect, outcome)
         }
     }
 
-    private fun transferEffectEnded(effect: RunningEffect, outcome: EffectOutcome) {
+    private fun transferEffectEnded(id: EffectId, effect: RunningEffect, outcome: EffectOutcome) {
         val request = effect.request
         val owner = effect.owner ?: return
-        val entry = entries[owner]?.takeIf { it.outcome == null }
-        if (entry == null) {
-            // Its transfer finished first, so no machine takes the file it staged: it goes, in order with the writes.
+        val live = entries[owner]
+        if (request is EffectRequest.Stage && live?.stageEffect == id) live.stageEffect = null
+        val entry = live?.takeIf { it.outcome == null }
+        // Its transfer finished first, or no longer wants the bytes, so no machine takes the file it staged: it goes,
+        // in order with the writes.
+        if (entry == null || request is EffectRequest.Stage && !entry.machine.wantsStaging) {
             if (outcome is EffectOutcome.Staged) writer.deleteFiles(owner, listOf(outcome.file))
             return
         }
@@ -1013,8 +1082,10 @@ internal class TransferCoordinator(
         slotWanters -= entry
         entry.parked.clear()
         entry.deadline = null
+        entry.pendingStage = null
         if (!entry.persisted) unpersistedRunning -= 1
         countRunnable(entry)
+        // Its staging among them, which deletes its file.
         effects.filterValues { it.owner == entry.id && it.request.endsWithTransfer }.keys.forEach { cancel(it) }
     }
 
@@ -1169,7 +1240,8 @@ internal class TransferCoordinator(
         reattach = Reattach.Loading(epoch)
     }
 
-    // The reattach PR rebuilds the loaded records; until then they stay in the store.
+    // The reattach PR rebuilds the loaded records; until then they stay in the store. The stagings that waited for the
+    // load go on, on a store that holds its file, and else keep their bytes in memory (G9).
     private fun loaded(epoch: Int, result: LoadResult) {
         if (reattach != Reattach.Loading(epoch)) return
         reattach = when (result) {
@@ -1180,6 +1252,7 @@ internal class TransferCoordinator(
             is LoadResult.MemoryOnly -> Reattach.Refused(result.reason)
             is LoadResult.Unreadable -> Reattach.OutOfReach
         }
+        resolvePendingStages()
     }
 
     // Gives Due, at the time the wake woke, to every transfer whose deadline has passed, earliest first, and sends each

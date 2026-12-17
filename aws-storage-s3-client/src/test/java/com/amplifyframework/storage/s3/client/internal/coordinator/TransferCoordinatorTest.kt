@@ -45,6 +45,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
+import com.amplifyframework.storage.s3.client.internal.transport.StagingSource
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
@@ -435,15 +436,16 @@ class TransferCoordinatorTest {
                 }
             }
         ) { engine ->
-            // And: two uploads, one persisted, whose machines stage their bytes at their start and finish at a cancel
+            // And: two uploads, one persisted, whose machines stage their bytes at their start, want them staged until
+            // they finish, and finish at a cancel
             fun staging(persisted: Boolean) = TransferId.random().let { id ->
                 fun write(status: TransferStatus, reason: WriteReason) =
                     TransferAction.Persist(uploadRecord(id, status), reason).takeIf { persisted }
-                ScriptedMachine(id) { event ->
+                ScriptedMachine(id, stages = true) { event ->
                     when (event) {
                         TransferEvent.Start -> listOfNotNull(
                             write(TransferStatus.IN_PROGRESS, WriteReason.KEY_RESOLVED),
-                            TransferAction.Stage(ByteArray(4))
+                            TransferAction.Stage(StagingSource.Bytes(ByteArray(4)))
                         )
                         is TransferEvent.Command -> listOfNotNull(
                             write(TransferStatus.CANCELLED, WriteReason.TERMINAL),
@@ -458,19 +460,22 @@ class TransferCoordinatorTest {
             val saved = engine.submit(machines[1], machines[1].id, persisted = true)
             runCurrent()
 
-            // When: both are cancelled while their staging's last step runs, and that step ends before the cancel of
-            // its effect, which the finish sends off the pump, lands
+            // When: both are cancelled while the persisted one's last step runs, and that step ends before the cancel
+            // of its effect, which the finish sends off the pump, lands
             memory.operation.cancel()
             saved.operation.cancel()
             lastStep.complete(Unit)
             advanceUntilIdle()
 
-            // Then: both finished cancelled, neither machine hearing of its file, and both files are gone, the saved
-            // one's though its result is untaken
+            // Then: both finished cancelled; the one that isn't persisted was told its bytes stay in memory and staged
+            // nothing (G9), and the persisted one's file is gone, though its result is untaken, no machine hearing of
+            // it
             memory.handle.state shouldBe CANCELLED
             saved.handle.state shouldBe CANCELLED
+            machines[0].events.filter { it == TransferEvent.StageSkipped }.size shouldBe 1
+            machines[1].events.filter { it == TransferEvent.StageSkipped }.shouldBeEmpty()
             machines.forEach { it.events.filterIsInstance<TransferEvent.Staged>().shouldBeEmpty() }
-            files.size shouldBe 2
+            files.size shouldBe 1
             files.forEach { it.exists().shouldBeFalse() }
             engine.coordinator.snapshot().effects shouldBe 0
         }

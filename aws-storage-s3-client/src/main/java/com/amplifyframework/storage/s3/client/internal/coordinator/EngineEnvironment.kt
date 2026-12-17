@@ -33,8 +33,10 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.internal.transport.AndroidDownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.AndroidFileInspector
+import com.amplifyframework.storage.s3.client.internal.transport.AndroidStagingFiles
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
+import com.amplifyframework.storage.s3.client.internal.transport.StagingFiles
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
 import com.amplifyframework.storage.s3.client.internal.work.HoldScheduler
 import com.amplifyframework.storage.s3.client.internal.work.WorkManagerHoldScheduler
@@ -84,6 +86,12 @@ internal class EngineEnvironment(
      * test passes its own, and the app's StorageManager in production.
      */
     val downloadFiles: DownloadFiles = AndroidDownloadFiles(),
+    /**
+     * Makes uploadData's staging directory and reads the room its staging needs, in its effect, the room by the rule
+     * [downloadFiles]' free space follows: `Os.mkdir` and `StatFs` unless a test passes its own, and in production the
+     * app's StorageManager once StatFs falls short.
+     */
+    val stagingFiles: StagingFiles = AndroidStagingFiles(),
     /** A coordinator's own release queue, since a poll drains every release. */
     val releaseQueues: () -> ReleaseQueue = ::GcReleaseQueue,
     /** Runs an effect's body: a test seam, so a test can answer an effect whose body a later PR writes. */
@@ -109,6 +117,7 @@ internal class EngineEnvironment(
         ): EngineEnvironment {
             // The stores log behind the coordinators' guard, since their warnings sit inside their opens and loads.
             val guarded = GuardedLogger.of(logger)
+            val storage = { appContext.getSystemService(StorageManager::class.java) }
             return EngineEnvironment(
                 clock = clock,
                 monitors = PlatformMonitors.create(appContext, guarded),
@@ -121,9 +130,9 @@ internal class EngineEnvironment(
                     TransferStoreLocation(TransferStoreLocation.directory(appContext, baseDirectory), scope.hash16)
                 },
                 // Looked up at the first free-space check, on the blocking-I/O lane: never under the runtime's lock.
-                downloadFiles = AndroidDownloadFiles(storage = {
-                    appContext.getSystemService(StorageManager::class.java)
-                })
+                downloadFiles = AndroidDownloadFiles(storage = storage),
+                // Looked up at the first check StatFs can't pass, in an effect: never under the runtime's lock.
+                stagingFiles = AndroidStagingFiles(storage = storage)
             )
         }
     }

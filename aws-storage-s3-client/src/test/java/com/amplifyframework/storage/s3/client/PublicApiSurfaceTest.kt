@@ -487,6 +487,19 @@ class PublicApiSurfaceTest {
     }
 
     @Test
+    fun `a transfer's fraction is 1 once it completes, and before that none without a positive total, clamped to 1`() {
+        // Given / When / Then: Swift's testFractionCompleted vectors, a completed empty upload's among them
+        S3TransferProgress(10, null, S3TransferState.IN_PROGRESS).fractionCompleted shouldBe null
+        S3TransferProgress(10, 0, S3TransferState.IN_PROGRESS).fractionCompleted shouldBe null
+        S3TransferProgress(0, 0, S3TransferState.FAILED).fractionCompleted shouldBe null
+        S3TransferProgress(25, 100, S3TransferState.IN_PROGRESS).fractionCompleted shouldBe 0.25
+        S3TransferProgress(150, 100, S3TransferState.COMPLETED).fractionCompleted shouldBe 1.0
+        S3TransferProgress(0, 0, S3TransferState.COMPLETED).fractionCompleted shouldBe 1.0
+        S3TransferProgress(0, null, S3TransferState.COMPLETED).fractionCompleted shouldBe 1.0
+        S3TransferProgress(50, 100, S3TransferState.COMPLETED).fractionCompleted shouldBe 1.0
+    }
+
+    @Test
     fun `toString never prints the cause of an error or a presigned URL`() {
         // Given: a cause whose message names an object key, as S3's AccessDenied message does
         val cause = IllegalStateException("Not authorized on arn:aws:s3:::my-app-bucket/private/photo.jpg")
