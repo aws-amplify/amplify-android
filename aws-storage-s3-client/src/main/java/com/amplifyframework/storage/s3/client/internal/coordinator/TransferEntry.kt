@@ -26,6 +26,7 @@ import com.amplifyframework.storage.s3.client.internal.OperationRef
 import com.amplifyframework.storage.s3.client.internal.TransferHandle
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
@@ -134,10 +135,20 @@ internal class TransferEntry(
 
 /**
  * One attempt in flight: its effect, its request, the run gate it started under, for its countability (G2), and
- * whether the machine stopped it, so its result still follows (T6).
+ * whether the machine stopped it, so its result still follows (T6), or the coordinator cut it short.
  */
 internal class AttemptState(val effect: EffectId, val request: AttemptRequest, val start: RunGate) {
     var stopping = false
+
+    /**
+     * What the coordinator cut it short with, once the network had been blocked for 2 s (§5.8 rule 2, spike S6); its
+     * result still follows, a 2xx that had returned included (T7), anything else as this uncounted interruption.
+     */
+    var interruption: AttemptInterruption? = null
+
+    /** Neither stopped nor cut short: its progress reaches its machine, and its failure may count. */
+    val live: Boolean
+        get() = !stopping && interruption == null
 
     /**
      * Whether a stop or a cancel frees its slot at once: an upload's, so a pause frees it (D45). A download's is freed

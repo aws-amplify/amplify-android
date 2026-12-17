@@ -19,6 +19,7 @@ import android.app.ActivityManager.RunningAppProcessInfo
 import android.app.Application
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.S3Item
+import com.amplifyframework.storage.s3.client.S3StallTimeout
 import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferId
@@ -803,6 +804,75 @@ class ProcessGrantMonitorTest {
                 next.handle.state shouldBe S3TransferState.WAITING
                 engine.transport.calls.size shouldBe 1
                 inFlight.handle.state shouldBe S3TransferState.IN_PROGRESS
+            }
+        }
+
+    @Test
+    fun `a window's end holds the watchdog of a PutObject in flight, and a stall after the gate reopens backs off`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a hidden app on API 34, job-bound at 230 under the hold run JobScheduler started, with a network,
+            // and a persisted upload with S6's 20 s stall timeout, whose PutObject moves no byte
+            val importance = Importance(RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE)
+            val monitors = monitors(importance, sdkInt = 34)
+            monitors.start()
+            runCurrent()
+            val engine = EngineHarness(testScheduler, monitors = monitors, holds = true)
+            engine.running {
+                val fake = checkNotNull(engine.holds)
+                engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()), putSucceeds())
+                val twenty = S3StallTimeout.Interval(20.seconds)
+                val upload = engine.submit(engine.machine(persists = true, stallTimeout = twenty), persisted = true)
+                runCurrent()
+                val first = fake.start(withNetwork = true)
+                runCurrent()
+                engine.transport.calls.size shouldBe 1
+
+                // When: 5 s on, the window ends: JobScheduler stops the run, its job's end drops the process to 400,
+                // and GreedyScheduler re-runs the work in-process with no network, its reads finding 400 (spike S6);
+                // 25 s more pass with no byte, past the stall timeout, as a freeze would leave the PutObject
+                advanceTimeBy(5_000)
+                importance.now = RunningAppProcessInfo.IMPORTANCE_CACHED
+                fake.stop(first)
+                runCurrent()
+                fake.start(withNetwork = false)
+                runCurrent()
+                advanceTimeBy(25_000)
+                runCurrent()
+
+                // Then: the grant's loss closed the gate under the attempt, holding its watchdog, so nothing stalled:
+                // the PutObject runs on, IN_PROGRESS
+                engine.coordinator.snapshot().gate.isOpen shouldBe false
+                engine.transport.calls.single().cancelled shouldBe false
+                upload.handle.state shouldBe S3TransferState.IN_PROGRESS
+
+                // When: a job binds the process, which the 30 s poll for the hidden run with no network reads
+                importance.now = RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE
+                advanceTimeBy(5_000)
+                runCurrent()
+
+                // Then: the run is backed, so the gate opened under the attempt, arming its watchdog afresh
+                engine.coordinator.snapshot().gate.grant.holdAttached shouldBe true
+                upload.handle.state shouldBe S3TransferState.IN_PROGRESS
+
+                // When: the PutObject moves no byte for the 20 s after the reopening
+                advanceTimeBy(20_000)
+                runCurrent()
+
+                // Then: the stall, of an attempt the gate changed under, was an uncounted interruption, not a failure:
+                // the attempt was cancelled and the upload backs off, WAITING
+                engine.transport.calls.single().cancelled shouldBe true
+                upload.handle.state shouldBe S3TransferState.WAITING
+
+                // When: the backoff ends
+                advanceTimeBy(60_000)
+                runCurrent()
+
+                // Then: a fresh PutObject completed the upload, which heard the gate close and open under its attempt,
+                // then its watchdog's window open 10 s after the reopening, the stall, and its backoff's end
+                engine.transport.calls.size shouldBe 2
+                upload.handle.state shouldBe S3TransferState.COMPLETED
+                engine.log.lines(upload.id) shouldBe
+                    listOf("start", "gate closed", "gate opened", "due", "due", "due", "ended 2 put")
             }
         }
 

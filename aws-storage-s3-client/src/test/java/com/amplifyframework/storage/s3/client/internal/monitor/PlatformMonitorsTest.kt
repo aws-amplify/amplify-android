@@ -21,6 +21,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET
 import android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED
+import androidx.work.WorkInfo
 import com.amplifyframework.foundation.logging.LogLevel
 import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
@@ -539,6 +540,70 @@ class PlatformMonitorsTest {
                     isOpen shouldBe true
                 }
                 engine.transport.calls.size shouldBe 1
+            }
+        }
+
+    @Test
+    fun `the network monitor's block under Data Saver cuts a hidden PutObject at 2 s, and the next run resumes it`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a hidden app on API 34, job-bound at 230 under the hold run JobScheduler started, with a network,
+            // on a usable network as the platform reports it, and a persisted upload whose PutObject moves no byte
+            val importance = Importance(RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE)
+            val network = NetworkMonitor(sdkInt = 34)
+            val monitors = testPlatformMonitors(lane(), importance, network = network, sdkInt = 34)
+            val wifi = ShadowNetwork.newInstance(1)
+            network.callback.onAvailable(wifi)
+            network.callback.onCapabilitiesChanged(wifi, validated())
+            network.callback.onBlockedStatusChanged(wifi, false)
+            monitors.start()
+            runCurrent()
+            val engine = EngineHarness(testScheduler, monitors = monitors, holds = true)
+            engine.running {
+                val hold = checkNotNull(engine.holds)
+                engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()), putSucceeds())
+                val ended = mutableListOf<TransferEvent.AttemptEnded>()
+                val machine = TestTransferMachine(engine.log, persists = true, onEvent = { event ->
+                    if (event is TransferEvent.AttemptEnded) ended += event
+                })
+                val upload = engine.submit(machine, persisted = true)
+                runCurrent()
+                val first = hold.start(withNetwork = true)
+                runCurrent()
+                engine.transport.calls.size shouldBe 1
+
+                // When: Data Saver blocks the network, WorkManager stops the run 6 ms later (reason 7), as on the 34
+                // image (spike S6), and the block lasts 1.999 s
+                network.callback.onBlockedStatusChanged(wifi, true)
+                runCurrent()
+                advanceTimeBy(6)
+                hold.stop(first, WorkInfo.STOP_REASON_CONSTRAINT_CONNECTIVITY)
+                runCurrent()
+                advanceTimeBy(1_993)
+                runCurrent()
+
+                // Then: the PutObject runs on
+                engine.transport.calls.single().cancelled shouldBe false
+                upload.handle.state shouldBe S3TransferState.IN_PROGRESS
+
+                // When: the block reaches 2 s
+                advanceTimeBy(1)
+                runCurrent()
+
+                // Then: the coordinator cut the attempt short, uncounted, and the upload waits, sending nothing
+                engine.transport.calls.single().cancelled shouldBe true
+                ended.single().countable shouldBe false
+                upload.handle.state shouldBe S3TransferState.WAITING
+
+                // When: Data Saver is turned off, and JobScheduler runs the hold work again, with a network
+                network.callback.onBlockedStatusChanged(wifi, false)
+                runCurrent()
+                hold.start(withNetwork = true)
+                runCurrent()
+
+                // Then: a fresh PutObject completed the upload, which heard the block close the gate under its attempt
+                engine.transport.calls.size shouldBe 2
+                upload.handle.state shouldBe S3TransferState.COMPLETED
+                engine.log.lines(upload.id) shouldBe listOf("start", "gate closed", "ended 1 failed", "ended 2 put")
             }
         }
 
