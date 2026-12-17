@@ -111,6 +111,17 @@ class UploadFileTest {
             same.also { asked += Triple(stored, now, file) }
     }
 
+    // The JVM's inspector, but for files named [name], whose size it gives as one byte more than 10,000 parts of 5 GiB
+    // hold, as no test can write.
+    private fun oversized(name: String) = object : FileInspector {
+        override fun inspect(file: File): SourceIdentity = JvmFileInspector.inspect(file).let {
+            if (file.name == name) it.copy(size = 10_000L * 5 * 1024 * 1024 * 1024 + 1) else it
+        }
+
+        override fun isSameFile(stored: SourceIdentity, now: SourceIdentity, file: File): Boolean =
+            JvmFileInspector.isSameFile(stored, now, file)
+    }
+
     // A client on the engine, its transfers through the engine's fake transport.
     private fun EngineHarness.client(options: AmplifyS3ClientOptions = AmplifyS3ClientOptions.defaults()) =
         testClient(options = options, runtime = runtime)
@@ -338,7 +349,7 @@ class UploadFileTest {
 
     @Test
     fun `the checks after the call run in order, the local path, the file, the headers, the size, then the path`() =
-        engineTest { engine ->
+        engineTest(inspector = oversized("over.bin")) { engine ->
             // Given: a client whose threshold is 100 bytes and whose identity ID provider counts its calls, a bad
             // metadata name, and an empty path
             val asked = AtomicInteger()
@@ -367,7 +378,8 @@ class UploadFileTest {
             header.shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3ValidationException>().message shouldBe
                 "A metadata name has the character U+0020, which a header name can't hold, and metadata is sent as " +
                 "headers."
-            large.shouldBeFailure().error.message shouldBe "multipart uploads is not implemented yet."
+            large.shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3ValidationException>().message shouldBe
+                "The file is too large to upload: a multipart upload holds at most 10,000 parts of 5 GiB."
             pathless.shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3ValidationException>().message shouldBe
                 "The path is empty."
             asked.get() shouldBe 0

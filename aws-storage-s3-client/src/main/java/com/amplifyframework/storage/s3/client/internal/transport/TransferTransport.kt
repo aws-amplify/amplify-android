@@ -28,10 +28,11 @@ import java.io.File
  * (`IllegalArgumentException`, a machine's bug). Any other failure is thrown as it is, for the retry policy to
  * classify, with two exceptions: an `IOException` from [DownloadSink.respond] or [DownloadSink.write] is the local
  * file's, so [getObject] throws it as an `AmplifyS3LocalFileException`, as the effect does for the sink's cut and force
- * (§5.7 step 7); and a Create answered without an upload ID, or a part without an ETag, is Swift's
- * `AmplifyS3UnknownException` for it, which fails its request at once (spike J4). Any other 2xx is read as it came: a
- * listed part without its number or ETag is dropped, so the upload sends it again, and any other field S3 didn't send
- * is null. Cancelling the calling coroutine cancels the call.
+ * (§5.7 step 7); and a 2xx without what its call exists for is Swift's error for it (spike J4): a Create without an
+ * upload ID, or a part without an ETag, an `AmplifyS3UnknownException`, which fails its request at once, and a Complete
+ * without an ETag a response that couldn't be read, which its own count sends again (Swift's 107f92dfc). Any other 2xx
+ * is read as it came: a listed part without its number or ETag is dropped, so the upload sends it again, and any other
+ * field S3 didn't send is null. Cancelling the calling coroutine cancels the call.
  */
 internal interface TransferTransport {
     /** One PutObject of [body], counting the bytes sent into [counter]; S3's ETag and version ID. */
@@ -123,7 +124,7 @@ internal data class HeadRequest(val target: ObjectTarget)
 /** What PutObject made. */
 internal data class PutOutcome(val eTag: String?, val versionId: String?)
 
-/** What CompleteMultipartUpload made. */
+/** What CompleteMultipartUpload made; the transport fails a 2xx without an ETag, which names no object. */
 internal data class CompleteOutcome(val eTag: String?, val versionId: String?)
 
 /** One ListParts page; [nextMarker] is null on the last. */

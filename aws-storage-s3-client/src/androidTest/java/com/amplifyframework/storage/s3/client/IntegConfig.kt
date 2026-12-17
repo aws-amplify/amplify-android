@@ -17,6 +17,7 @@ package com.amplifyframework.storage.s3.client
 import android.content.Context
 import androidx.annotation.RawRes
 import androidx.test.core.app.ApplicationProvider
+import org.json.JSONObject
 import org.junit.Assume.assumeTrue
 
 /**
@@ -30,6 +31,19 @@ internal object IntegConfig {
      */
     @RawRes
     fun amplifyOutputs(): Int = rawResourceOrSkip("amplify_outputs")
+
+    /**
+     * The dedicated test backend's customer managed KMS key, on which the test role has `kms:GenerateDataKey` and
+     * `kms:Decrypt`, as any multipart upload with the key needs: [amplifyOutputs]'s
+     * `custom.s3_client_integ.customer_managed_key_id`; null without it, as in V2's backend's, so the tests that need
+     * one skip (infra/README.md).
+     */
+    fun customerManagedKeyId(): String? {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val outputs = context.resources.openRawResource(amplifyOutputs()).bufferedReader().use { it.readText() }
+        return JSONObject(outputs).optJSONObject("custom")?.optJSONObject("s3_client_integ")
+            ?.optString("customer_managed_key_id")?.takeIf { it.isNotEmpty() }
+    }
 
     // getIdentifier rather than R.raw, which wouldn't compile without the file.
     @RawRes

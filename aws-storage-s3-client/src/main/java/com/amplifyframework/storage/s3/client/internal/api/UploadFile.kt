@@ -38,9 +38,10 @@ import java.io.File
  * uploadFile's body, still named for the PR 01 shell so AmplifyS3Client.kt keeps its call (§4.7, §5.15). Before it
  * returns: the closed check, the bucket with its acceleration rule (D33), then the upload's own stall timeout (D15),
  * any of which fails the operation at once. The upload's machine then checks the rest on its bucket's coordinator: the
- * local path, the file, the headers, the size, then the path, so an invalid one sends nothing. Persisted, it starts
- * once its coordinator has found WorkManager, and the hold counts it while it is neither paused nor finished (§5.9,
- * D53).
+ * local path, the file, the headers, the size, then the path, so an invalid one sends nothing; a file larger than the
+ * threshold goes up in parts of the client's part size, its headers refusing two metadata names equal but for case.
+ * Persisted, it starts once its coordinator has found WorkManager, and the hold counts it while it is neither paused
+ * nor finished (§5.9, D53).
  */
 internal fun AmplifyS3Client.uploadFileShell(
     path: S3Path,
@@ -62,7 +63,8 @@ internal fun AmplifyS3Client.uploadFileShell(
         metadata = options.metadata.toMap(),
         sse = options.serverSideEncryption,
         stallTimeout = options.progressStallTimeout,
-        multipartUploadThreshold = settings.multipartUploadThreshold
+        multipartUploadThreshold = settings.multipartUploadThreshold,
+        multipartUploadPartSize = settings.multipartUploadPartSize
     )
     val machine = UploadMachine(
         upload,

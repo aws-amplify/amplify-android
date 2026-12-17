@@ -81,7 +81,8 @@ internal class TransferEntry(
 
     /**
      * Whether its handle has its result. D35's delivery is apart: its own handle's `result()` call returning it, or,
-     * from the listTransfers PR on, a listing's hand-out; either settles its record in `settleDelivered`.
+     * from the listTransfers PR on, a listing's hand-out; either settles its record in `closeRecord`, as the end of its
+     * abort does.
      */
     var deliveredToHandle = false
 
@@ -122,6 +123,12 @@ internal class TransferEntry(
     /** Whether the coordinator counts it runnable for the hold (§5.9): unfinished, and not shown paused. */
     var holdRunnable = false
 
+    /** Whether it was cancelled: a control request it sends after that, which the gate would hold, isn't held. */
+    var cancelRequested = false
+
+    /** The abort of its own multipart upload, once its machine asks for it: its record waits for it (T4). */
+    var abort: AbortState? = null
+
     /** Whether its last write was its terminal record, after which it writes only that one again, and its delivery. */
     val wroteTerminal: Boolean
         get() = record?.isTerminal == true
@@ -133,6 +140,18 @@ internal class TransferEntry(
             val name = written.partialName ?: return null
             return written.localPath?.parentFile?.let { File(it, name) }
         }
+}
+
+/** Where the abort of a failed or cancelled multipart upload's own upload is (T4), which its record waits for. */
+internal sealed interface AbortState {
+    /** Sent, waiting for the gate or to be sent again, or for another abort of [uploadId] to end. */
+    data class Pending(val uploadId: String) : AbortState
+
+    /** S3 aborted the upload, or has no such upload. */
+    data object Cleared : AbortState
+
+    /** It failed, and the policy gave up on it: the record keeps the upload ID for startup cleanup. */
+    data object Failed : AbortState
 }
 
 /**

@@ -125,7 +125,8 @@ class MultipartUploadMachineTableTest {
         TableEvent("bound") { TransferEvent.Bound(testContext()) },
         TableEvent("resolved") { TransferEvent.Resolved(KEY) },
         TableEvent("resolve failed") { TransferEvent.ResolveFailed(invalidPath) },
-        // Another machine's events: no multipart upload's
+        // Another machine's events, and inspections, which only an upload of the app's file asks for, as none of these
+        // fixtures is (its own tests are MultipartUploadMachineTest's)
         TableEvent("inspected") { TransferEvent.Inspected(identity(8 * PART_SIZE)) },
         TableEvent("inspect failed") { TransferEvent.InspectFailed(changed) },
         TableEvent("destination checked") { TransferEvent.DestinationChecked },

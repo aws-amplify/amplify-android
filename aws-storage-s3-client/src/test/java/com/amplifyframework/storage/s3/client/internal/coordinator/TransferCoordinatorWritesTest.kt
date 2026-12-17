@@ -30,15 +30,21 @@ import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
 import com.amplifyframework.storage.s3.client.internal.store.StoreMode
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
+import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
+import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.support.EPOCH_MS
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
 import com.amplifyframework.storage.s3.client.support.RecordingTransferStore
 import com.amplifyframework.storage.s3.client.support.ScriptedMachine
 import com.amplifyframework.storage.s3.client.support.TestTransferMachine
 import com.amplifyframework.storage.s3.client.support.engineTest
+import com.amplifyframework.storage.s3.client.support.photos
 import com.amplifyframework.storage.s3.client.support.putSucceeds
+import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.storage.s3.client.support.testPart
+import com.amplifyframework.storage.s3.client.support.throwing
 import com.amplifyframework.storage.s3.client.support.uploadRecord
 import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.testutils.assertions.shouldBeFailure
@@ -304,8 +310,9 @@ class TransferCoordinatorWritesTest {
         }
 
     @Test
-    fun `a taken result whose upload still owes an abort is kept, marked delivered`() = engineTest { engine ->
-        // Given: a persisted multipart upload that fails with its upload ID, so its abort is owed
+    fun `a taken result owing an abort no one sent is kept for cleanup, marked delivered`() = engineTest { engine ->
+        // Given: a persisted multipart upload that fails with its upload ID and sends no abort, as a coordinator's
+        // defect leaves one, so its abort is owed to startup cleanup
         val id = TransferId.random()
         val machine = ScriptedMachine(id) { event ->
             when (event) {
@@ -328,14 +335,58 @@ class TransferCoordinatorWritesTest {
         upload.operation.result().shouldBeFailure()
         advanceUntilIdle()
 
-        // Then: its record is rewritten delivered, at the next revision, and kept with its entry for the abort
+        // Then: its record is rewritten delivered, at the next revision, and kept with its upload ID; with no abort
+        // to wait for in this process, the transfer is let go
         engine.store.writes.last() shouldBe "upsert ${id.value} 4 failed"
         engine.store.stored.single().record.run {
             delivered.shouldBeTrue()
             uploadId shouldBe "upload-1"
         }
-        engine.coordinator.snapshot().transfers shouldBe listOf(id)
+        engine.coordinator.snapshot().transfers.shouldBeEmpty()
     }
+
+    @Test
+    fun `an abort S3 answers with not found clears it, and any other failure keeps the upload ID`() =
+        engineTest { engine ->
+            // Given: three persisted multipart uploads that fail with their upload IDs and abort them, S3 answering the
+            // aborts with NoSuchBucket, a 404 without a code and 403 AccessDenied
+            engine.transport.script(
+                ABORT,
+                throwing(s3Failure(404, "NoSuchBucket")),
+                throwing(s3Failure(404)),
+                throwing(s3Failure(403, "AccessDenied"))
+            )
+            val ids = listOf("upload-1", "upload-2", "upload-3").map { uploadId ->
+                val id = TransferId.random()
+                val abort = AbortRequest(ObjectTarget(photos, "public/test.txt", accelerate = false), uploadId)
+                val machine = ScriptedMachine(id) { event ->
+                    if (event != TransferEvent.Start) return@ScriptedMachine emptyList()
+                    listOf(
+                        TransferAction.Persist(uploadRecord(id, TransferStatus.IN_PROGRESS), WriteReason.KEY_RESOLVED),
+                        TransferAction.Persist(
+                            uploadRecord(id, TransferStatus.IN_PROGRESS, uploadId),
+                            WriteReason.UPLOAD_ID
+                        ),
+                        TransferAction.Persist(uploadRecord(id, TransferStatus.FAILED, uploadId), WriteReason.TERMINAL),
+                        TransferAction.AbortUpload(abort),
+                        TransferAction.Finish(Result.Failure(AmplifyS3TransferException("It failed.", "Retry.")))
+                    )
+                }
+                engine.submit(machine, id, persisted = true)
+                runCurrent()
+                id
+            }
+
+            // When: the aborts end, and nothing takes the results
+            advanceUntilIdle()
+
+            // Then: S3's not found, as Swift's abort reads it, clears the first two, whose untaken records lose their
+            // upload IDs; the refused one keeps its own, for startup cleanup; each stays for listTransfers
+            val stored = engine.store.stored.associate { it.record.id to it.record }
+            ids.map { stored.getValue(it).uploadId } shouldBe listOf(null, null, "upload-3")
+            ids.map { stored.getValue(it).delivered } shouldBe listOf(false, false, false)
+            engine.coordinator.snapshot().transfers shouldBe ids
+        }
 
     @Test
     fun `a transfer whose key never resolved writes nothing, and its failure reaches only its handle`() =

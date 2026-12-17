@@ -95,8 +95,9 @@ class AmplifyS3Client internal constructor(
 
     /**
      * Uploads [local], an absolute path, to [path]; returns at once and never fails at the call: every error comes
-     * through `result()`. Persisted and resumed after a process death; multipart above `multipartUploadThreshold`;
-     * [local] must not change.
+     * through `result()`. Persisted and resumed after a process death; multipart above `multipartUploadThreshold`,
+     * whose abort after a failure or a cancel `result()` doesn't wait for; [local] must not change. Two metadata names
+     * equal but for case fail a multipart upload with [AmplifyS3ValidationException] before any request.
      */
     @JvmOverloads
     fun uploadFile(

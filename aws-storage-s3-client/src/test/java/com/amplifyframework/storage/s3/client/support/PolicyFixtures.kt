@@ -45,7 +45,7 @@ internal fun failed(error: Throwable, providerFailure: Throwable? = null) =
 /**
  * An `S3Exception` as S3's error deserializer leaves one (s3 `S3ErrorMetadata.kt:37-56`, over aws-protocol-core
  * `ProtocolErrors.kt:45-52`): S3's [status] in the response it keeps, and its request ID, the body's, else the
- * `x-amz-request-id` header's; with a [code], S3's message as the exception's own and as its `ErrorMessage`; without
+ * `x-amz-request-id` header's; with a [code], S3's [message] as the exception's own and as its `ErrorMessage`; without
  * a body, no message, and the status's own text as the code, such as "503: Service Unavailable", which the error
  * mapper reads as no code. Real SDK calls make these in `RetryClassificationTest`, which also checks that the two carry
  * and map alike.
@@ -53,17 +53,18 @@ internal fun failed(error: Throwable, providerFailure: Throwable? = null) =
 // Test-only: the attributes the deserializer sets, through its internal setter, so the pure policy tests need no SDK
 // client, which Robolectric would have to build.
 @OptIn(InternalApi::class)
-internal fun s3Failure(status: Int, code: String? = null): S3Exception {
-    val message = code?.let { "S3's message for $it" }
-    return S3Exception(message).apply {
-        val attributes = sdkErrorMetadata.attributes
-        attributes[ServiceErrorMetadata.ProtocolResponse] =
-            s3Response(status, code?.let { s3ErrorXml(it, message.orEmpty()) })
-        attributes[ServiceErrorMetadata.ErrorCode] = code ?: HttpStatusCode.fromValue(status).toString()
-        message?.let { attributes[ServiceErrorMetadata.ErrorMessage] = it }
-        // The body's request ID, as s3ErrorXml writes it, else the header's, as s3Response sends it.
-        attributes[ServiceErrorMetadata.RequestId] = if (code == null) "REQHDR" else "REQXML"
-    }
+internal fun s3Failure(
+    status: Int,
+    code: String? = null,
+    message: String? = code?.let { "S3's message for $it" }
+): S3Exception = S3Exception(message).apply {
+    val attributes = sdkErrorMetadata.attributes
+    attributes[ServiceErrorMetadata.ProtocolResponse] =
+        s3Response(status, code?.let { s3ErrorXml(it, message.orEmpty()) })
+    attributes[ServiceErrorMetadata.ErrorCode] = code ?: HttpStatusCode.fromValue(status).toString()
+    message?.let { attributes[ServiceErrorMetadata.ErrorMessage] = it }
+    // The body's request ID, as s3ErrorXml writes it, else the header's, as s3Response sends it.
+    attributes[ServiceErrorMetadata.RequestId] = if (code == null) "REQHDR" else "REQXML"
 }
 
 /** What the OkHttp engine throws for [failure]: `HttpException`, retryable, with OkHttpUtils.kt:254-260's code. */

@@ -54,8 +54,9 @@ import kotlinx.coroutines.withContext
  * sends a request again, as [TransferTransport] says: after a stale pooled connection, or once more after a 408 that
  * asks for no wait, a 503 with `Retry-After: 0` or a 421 on a coalesced HTTP/2 connection. Before sending, it refuses
  * headers it can't carry (validation), D33's buckets (configuration) and a content length that isn't its body's (a
- * machine's bug); after, a failure is thrown as the SDK threw it, for the retry policy, and a Create or a part answered
- * without its upload ID or ETag is one of [TransportErrors]. [openFile] opens an upload's file; a test seam.
+ * machine's bug); after, a failure is thrown as the SDK threw it, for the retry policy, and a Create, a part or a
+ * Complete answered without its upload ID or ETag is one of [TransportErrors]. [openFile] opens an upload's file; a
+ * test seam.
  */
 internal class SdkTransport(
     private val clients: SdkClientCache,
@@ -63,7 +64,7 @@ internal class SdkTransport(
 ) : TransferTransport {
     override suspend fun putObject(request: PutRequest, body: UploadBody, counter: ProgressCounter): PutOutcome {
         checkLength(request.contentLength, body)
-        UploadHeaders.failure(request.metadata, request.contentType)?.let { throw it }
+        UploadHeaders.failure(request.metadata, request.contentType, request.sse)?.let { throw it }
         val client = dataClient(request.target)
         val response = withSink(counter) {
             client.putObject {
@@ -123,7 +124,7 @@ internal class SdkTransport(
     }
 
     override suspend fun createMultipartUpload(request: CreateRequest): String {
-        UploadHeaders.failure(request.metadata, request.contentType)?.let { throw it }
+        UploadHeaders.failure(request.metadata, request.contentType, request.sse)?.let { throw it }
         val response = controlClient(request.target).createMultipartUpload {
             bucket = request.target.scope.bucket
             key = request.target.key
@@ -152,9 +153,11 @@ internal class SdkTransport(
                 }
             }
         }
-        // Its ETag is optional, as in Swift: a 2xx without one, such as an empty 200 (spike J4 1o), completes the
-        // upload.
-        return CompleteOutcome(response.eTag, response.versionId)
+        // An empty 200 deserializes to a result without an ETag (spike J4 1o), and S3 answers 200 before it completes
+        // the upload, so one whose ETag is missing or empty names no object (Swift's 107f92dfc).
+        val eTag = response.eTag
+        if (eTag.isNullOrEmpty()) throw TransportErrors.completedWithoutETag()
+        return CompleteOutcome(eTag, response.versionId)
     }
 
     override suspend fun abortMultipartUpload(request: AbortRequest) {
@@ -202,9 +205,10 @@ internal class SdkTransport(
 }
 
 /**
- * Swift's errors for a 2xx without what its call exists for (spike J4): unknown, so the request fails at once, with no
- * cause; neither names a key. Any other call reads what came: a listed part without its number or ETag is dropped, so
- * the upload sends it again, and any other field S3 didn't send is null.
+ * Swift's errors for a 2xx without what its call exists for (spike J4), none naming a key: a Create's or a part's is
+ * unknown, so the request fails at once, with no cause; a Complete's is a response that couldn't be read, so its own
+ * count sends it again. Any other call reads what came: a listed part without its number or ETag is dropped, so the
+ * upload sends it again, and any other field S3 didn't send is null.
  */
 internal object TransportErrors {
     /** A CreateMultipartUpload 2xx without an upload ID, or with an empty one. */
@@ -218,7 +222,21 @@ internal object TransportErrors {
         "S3 took a part of the upload without returning its ETag.",
         "Start the upload again."
     )
+
+    /** A CompleteMultipartUpload 2xx without an ETag, or with an empty one (Swift's 107f92dfc). */
+    fun completedWithoutETag() = CompletedWithoutETagException()
 }
+
+/**
+ * A Complete's 2xx that names no object, as Swift's `CompletedWithoutETag`: S3 answers 200 before it has completed the
+ * upload, and can still fail it after, so a body cut short, which the SDK reads as a result without an ETag, says
+ * nothing about the object. As Swift reads it, inside its `ResponseDecodingError`, it is a response that couldn't be
+ * read: the policy counts it as transient, on the Complete's own count, and the mapper gives it the unknown text that
+ * says S3's response couldn't be read. If S3 did complete the upload meanwhile, the next Complete's `NoSuchUpload` goes
+ * to HeadObject.
+ */
+internal class CompletedWithoutETagException :
+    Exception("S3 answered CompleteMultipartUpload with a 2xx that names no object: its ETag is missing or empty.")
 
 /**
  * Runs [call] with [counter]'s [ProgressSink] in its context, for the data clients' interceptor. A stopped

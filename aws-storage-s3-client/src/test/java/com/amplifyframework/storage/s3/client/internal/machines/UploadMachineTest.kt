@@ -40,8 +40,10 @@ import com.amplifyframework.storage.s3.client.internal.store.StoredSse
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
+import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
 import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
@@ -97,7 +99,8 @@ class UploadMachineTest {
         metadata: Map<String, String> = mapOf("camera" to "X100"),
         sse: S3ServerSideEncryption? = null,
         stallTimeout: S3StallTimeout? = null,
-        accelerate: Boolean = false
+        accelerate: Boolean = false,
+        partSize: Long = PART_SIZE
     ) = UploadRequest(
         id = id,
         path = S3Path.fromString(KEY),
@@ -108,7 +111,8 @@ class UploadMachineTest {
         metadata = metadata,
         sse = sse,
         stallTimeout = stallTimeout,
-        multipartUploadThreshold = threshold
+        multipartUploadThreshold = threshold,
+        multipartUploadPartSize = partSize
     )
 
     // A machine whose file is the same while its identity is equal, unless a test passes its own rule.
@@ -154,16 +158,24 @@ class UploadMachineTest {
     private fun command(command: TransferCommand) = TransferEvent.Command(command)
 
     // Each action as a line: "inspect", "resolve", "want 1", "put 1", "stop 1", "cancel 1", "save paused for PAUSED",
-    // "finish completed", "finish cancelled" or "finish failed".
+    // "finish completed", "finish cancelled" or "finish failed"; a multipart upload's "create", "part 2.1", "want 2.1",
+    // "save waiting for UPLOAD_ID confirmed" and "abort mpu-1".
     private fun describe(actions: List<TransferAction>): List<String> = actions.map { action ->
         when (action) {
             is TransferAction.Inspect -> "inspect"
             is TransferAction.ResolveKey -> "resolve"
-            is TransferAction.WantSlot -> "want ${action.tag.attempt}"
-            is TransferAction.StartAttempt -> "put ${action.tag.attempt}"
-            is TransferAction.StopAttempt -> "stop ${action.tag.attempt}"
-            is TransferAction.CancelAttempt -> "cancel ${action.tag.attempt}"
-            is TransferAction.Persist -> "save ${action.record.status.storedName} for ${action.reason}"
+            is TransferAction.WantSlot -> "want ${action.tag.label}"
+            is TransferAction.StartAttempt -> when (action.request) {
+                is AttemptRequest.Create -> "create"
+                is AttemptRequest.UploadPart -> "part ${action.tag.label}"
+                else -> "put ${action.tag.label}"
+            }
+            is TransferAction.StopAttempt -> "stop ${action.tag.label}"
+            is TransferAction.CancelAttempt -> "cancel ${action.tag.label}"
+            is TransferAction.AbortUpload -> "abort ${action.request.uploadId}"
+            is TransferAction.Persist ->
+                "save ${action.record.status.storedName} for ${action.reason}" +
+                    if (action.confirm) " confirmed" else ""
             is TransferAction.Finish -> "finish " + when (val outcome = action.outcome) {
                 is Result.Success -> "completed"
                 is Result.Failure -> if (outcome.error is AmplifyS3CancelledException) "cancelled" else "failed"
@@ -174,6 +186,28 @@ class UploadMachineTest {
 
     private fun UploadMachine.describe(event: TransferEvent, at: MachineContext = context) =
         describe(transition(event, at))
+
+    // A single-part attempt as its number; a part's as "part.attempt".
+    private val AttemptTag.label: String
+        get() = if (part == 0) "$attempt" else "$part.$attempt"
+
+    // Part [part]'s [attempt].
+    private fun partTag(part: Int, attempt: Int = 1) = AttemptTag(id, part, attempt)
+
+    // A machine whose file of [size] bytes went to a multipart upload, created as mpu-1, whose write is done and whose
+    // file was inspected again, so it wants a slot for part 1.
+    private fun multipartMachine(
+        machine: UploadMachine = machine(request(threshold = 100)),
+        size: Long = 101
+    ): UploadMachine {
+        machine.transition(TransferEvent.Start, context)
+        machine.transition(TransferEvent.Inspected(identity(size)), context)
+        machine.transition(TransferEvent.Resolved(KEY), context)
+        machine.transition(ended(1, AttemptOutcome.Created("mpu-1")), context)
+        machine.transition(TransferEvent.Saved(WriteReason.UPLOAD_ID), context)
+        check(describe(machine.transition(TransferEvent.Inspected(identity(size)), context)) == listOf("want 1.1"))
+        return machine
+    }
 
     // The error a list of actions finishes with.
     private fun List<TransferAction>.error(): AmplifyS3Exception =
@@ -251,18 +285,18 @@ class UploadMachineTest {
             val overThreshold = machine(request(threshold = 100))
             val empty = machine(request(threshold = 0))
 
-            // When / Then: 100 bytes resolve their key, since only a file larger than the threshold is multipart
+            // When / Then: 100 bytes resolve their key on the single-part route, since only a file larger than the
+            // threshold is multipart
             atThreshold.transition(TransferEvent.Start, context)
             atThreshold.describe(TransferEvent.Inspected(identity(100))) shouldBe listOf("resolve")
+            atThreshold.phase shouldBe UploadMachine.Phase.Resolving(paused = false)
 
-            // And: 101 bytes fail as a multipart upload, not implemented yet, resolving and saving nothing
+            // And: 101 bytes go to a multipart upload, which resolves the key and then creates the upload
             overThreshold.transition(TransferEvent.Start, context)
-            val multipart = overThreshold.transition(TransferEvent.Inspected(identity(101)), context)
-            describe(multipart) shouldBe listOf("finish failed")
-            multipart.error().shouldBeInstanceOf<AmplifyS3UnknownException>().run {
-                message shouldBe "multipart uploads is not implemented yet."
-                recoverySuggestion shouldBe "Do not use this API until it is implemented."
-            }
+            overThreshold.describe(TransferEvent.Inspected(identity(101))) shouldBe listOf("resolve")
+            overThreshold.phase shouldBe UploadMachine.Phase.Multipart
+            overThreshold.describe(TransferEvent.Resolved(KEY)) shouldBe
+                listOf("save waiting for KEY_RESOLVED", "create")
 
             // And: an empty file at a threshold of 0 is one PUT of no bytes
             empty.transition(TransferEvent.Start, context)
@@ -273,6 +307,288 @@ class UploadMachineTest {
             put.request.contentLength shouldBe 0
             put.body.length shouldBe 0
         }
+
+    // MARK: The multipart route
+
+    @Test
+    fun `a file over the threshold creates its upload, saves the upload ID and part size, and checks the file first`() =
+        pumpTest {
+            // Given: a machine whose threshold is 100 bytes, for an accelerated JPEG with one metadata entry, a KMS
+            // key and its own stall timeout
+            val kms = S3ServerSideEncryption.awsKms("alias/uploads")
+            val machine = machine(request(threshold = 100, sse = kms, stallTimeout = sixty, accelerate = true))
+            machine.transition(TransferEvent.Start, context)
+
+            // When / Then: its file of 101 bytes goes to a multipart upload, which resolves the key
+            machine.describe(TransferEvent.Inspected(identity(101))) shouldBe listOf("resolve")
+            machine.phase shouldBe UploadMachine.Phase.Multipart
+            machine.progress shouldBe S3TransferProgress(0, 101, S3TransferState.WAITING)
+
+            // And: its first record has the part size, SSE, acceleration and the upload's stall timeout, and its
+            // Create carries the content type, the metadata and SSE, to the accelerated target the transport takes
+            // only for parts (D33)
+            val created = machine.transition(TransferEvent.Resolved(KEY), context)
+            describe(created) shouldBe listOf("save waiting for KEY_RESOLVED", "create")
+            created.record().run {
+                kind shouldBe TransferKind.UPLOAD_FILE
+                partSize shouldBe PART_SIZE
+                totalBytes shouldBe 101
+                sourceSize shouldBe 101
+                localPath shouldBe local
+                sse shouldBe StoredSse("aws:kms", "alias/uploads")
+                accelerate shouldBe true
+                stallTimeout shouldBe sixty
+            }
+            created.filterIsInstance<TransferAction.StartAttempt>().single().request
+                .shouldBeInstanceOf<AttemptRequest.Create>().request shouldBe CreateRequest(
+                ObjectTarget(photos, KEY, accelerate = true),
+                "image/jpeg",
+                mapOf("camera" to "X100"),
+                kms
+            )
+
+            // And: S3's upload ID is saved and confirmed; once that write is done, the file is inspected before part
+            // 1's slot is wanted (D47), and the grant sends all 101 bytes as part 1, accelerated, with none of the
+            // headers
+            val saved = machine.transition(ended(1, AttemptOutcome.Created("mpu-1")), context)
+            describe(saved) shouldBe listOf("save waiting for UPLOAD_ID confirmed")
+            saved.record().run {
+                uploadId shouldBe "mpu-1"
+                accelerate shouldBe true
+                stallTimeout shouldBe sixty
+            }
+            machine.describe(TransferEvent.Saved(WriteReason.UPLOAD_ID)) shouldBe listOf("inspect")
+            machine.describe(TransferEvent.Inspected(identity(101))) shouldBe listOf("want 1.1")
+            val part = machine.transition(TransferEvent.SlotGranted(partTag(1)), context).single()
+                .shouldBeInstanceOf<TransferAction.StartAttempt>().request
+                .shouldBeInstanceOf<AttemptRequest.UploadPart>()
+            part.request shouldBe PartRequest(ObjectTarget(photos, KEY, accelerate = true), "mpu-1", 1, 101)
+            (part.body as UploadBody.FileRegion).run {
+                file shouldBe local
+                start shouldBe 0
+                endInclusive shouldBe 100
+            }
+        }
+
+    @Test
+    fun `the client's part size reaches the plan and the record`() = pumpTest {
+        // Given: a machine whose threshold is 100 bytes and whose part size is 6 MiB, for a file of 12 MiB
+        val size = 12 * MIB
+        val machine = machine(request(threshold = 100, partSize = 6 * MIB))
+        machine.transition(TransferEvent.Start, context)
+        machine.transition(TransferEvent.Inspected(identity(size)), context)
+
+        // When: the key resolves, the upload is created, and its two parts are granted in turn
+        val record = machine.transition(TransferEvent.Resolved(KEY), context).record()
+        machine.transition(ended(1, AttemptOutcome.Created("mpu-1")), context)
+        machine.transition(TransferEvent.Saved(WriteReason.UPLOAD_ID), context)
+        machine.transition(TransferEvent.Inspected(identity(size)), context)
+        val first = machine.transition(TransferEvent.SlotGranted(partTag(1)), context)
+        machine.transition(TransferEvent.Inspected(identity(size)), context)
+        val second = machine.transition(TransferEvent.SlotGranted(partTag(2)), context)
+
+        // Then: the record has the part size, and the parts are the file's two halves of 6 MiB, each checked first
+        record.partSize shouldBe 6 * MIB
+        describe(first) shouldBe listOf("part 1.1", "inspect")
+        describe(second) shouldBe listOf("part 2.1")
+        listOf(first, second).map { actions ->
+            val region = actions.filterIsInstance<TransferAction.StartAttempt>().single().request
+                .shouldBeInstanceOf<AttemptRequest.UploadPart>().body as UploadBody.FileRegion
+            region.start to region.endInclusive
+        } shouldBe listOf(0L to 6 * MIB - 1, 6 * MIB to size - 1)
+    }
+
+    @Test
+    fun `a pause while the file is inspected carries over, and the Create waits for the resume`() = pumpTest {
+        // Given: a machine whose threshold is 100 bytes, paused while its file is inspected
+        val machine = machine(request(threshold = 100))
+        machine.transition(TransferEvent.Start, context)
+        machine.describe(command(TransferCommand.PAUSE)).shouldBeEmpty()
+
+        // When: the file of 101 bytes is found, and the key resolves
+        val routed = machine.describe(TransferEvent.Inspected(identity(101)))
+        val state = machine.progress.state
+        val resolved = machine.describe(TransferEvent.Resolved(KEY))
+
+        // Then: the multipart upload starts paused: its first record is paused, and no Create goes until the resume
+        routed shouldBe listOf("resolve")
+        state shouldBe S3TransferState.PAUSED
+        resolved shouldBe listOf("save paused for KEY_RESOLVED")
+        machine.describe(command(TransferCommand.RESUME)) shouldBe listOf("save waiting for RESUMED", "create")
+    }
+
+    @Test
+    fun `SSE never makes an upload multipart, so a small one is one PutObject with it, a large one's Create has it`() =
+        pumpTest {
+            // Given: machines with SSE-S3 whose threshold is 100 bytes, for files of 10 and of 101 bytes
+            val small = machine(request(threshold = 100, sse = S3ServerSideEncryption.AES256))
+            val large = machine(request(threshold = 100, sse = S3ServerSideEncryption.AES256))
+
+            // When
+            small.transition(TransferEvent.Start, context)
+            small.transition(TransferEvent.Inspected(identity(10)), context)
+            small.transition(TransferEvent.Resolved(KEY), context)
+            val put = small.transition(TransferEvent.SlotGranted(tag(1)), context)
+            large.transition(TransferEvent.Start, context)
+            large.transition(TransferEvent.Inspected(identity(101)), context)
+            val create = large.transition(TransferEvent.Resolved(KEY), context)
+
+            // Then: the small file is one PutObject carrying SSE (D16); the large one's Create carries it
+            put.filterIsInstance<TransferAction.StartAttempt>().single().request
+                .shouldBeInstanceOf<AttemptRequest.Put>().request.sse shouldBe S3ServerSideEncryption.AES256
+            create.filterIsInstance<TransferAction.StartAttempt>().single().request
+                .shouldBeInstanceOf<AttemptRequest.Create>().request.sse shouldBe S3ServerSideEncryption.AES256
+        }
+
+    @Test
+    fun `metadata over 2,048 bytes as sent, or a KMS key ID a header can't carry, fails either route first`() =
+        pumpTest {
+            // Given: S3 counts the metadata as sent, an RFC 2047 word at its encoded size (Swift's 90a848d4f), and the
+            // KMS key ID rides a signed header (2ef9ea7c9); both routes send them as headers (D17). Each case has its
+            // metadata and SSE, its text, and the value no text of it may hold; an empty key ID holds none
+            val east = "東"
+            val noMetadata = emptyMap<String, String>()
+            val cases: List<Pair<Triple<Map<String, String>, S3ServerSideEncryption?, String>, String?>> = listOf(
+                Triple(mapOf("description" to east.repeat(560)), null, "The metadata is 2263 bytes as it is sent") to
+                    east,
+                Triple(mapOf("note" to east.repeat(509)), null, "The metadata is 2052 bytes as it is sent") to east,
+                Triple(noMetadata, S3ServerSideEncryption.awsKms("alias/my\u2019key"), "U+2019") to "alias/my",
+                Triple(noMetadata, S3ServerSideEncryption.awsKms(""), "The KMS key ID is empty.") to null
+            )
+
+            cases.forEach { (case, secret) ->
+                val (metadata, sse, text) = case
+                listOf(101L, 10L).forEach { size ->
+                    withClue("$text, $size bytes") {
+                        // When: the file of each route is inspected
+                        val machine = machine(request(threshold = 100, metadata = metadata, sse = sse))
+                        machine.transition(TransferEvent.Start, context)
+                        val actions = machine.transition(TransferEvent.Inspected(identity(size)), context)
+
+                        // Then: it fails with validation before its key resolves, no text of it naming the value
+                        describe(actions) shouldBe listOf("finish failed")
+                        val error = actions.error().shouldBeInstanceOf<AmplifyS3ValidationException>()
+                        error.message.orEmpty() shouldContain text
+                        secret?.let { value ->
+                            listOf(error.message, error.recoverySuggestion, error.toString()).forEach {
+                                it.orEmpty() shouldNotContain value
+                            }
+                        }
+                    }
+                }
+            }
+
+            // And: 2,048 bytes as sent go on, on both routes
+            listOf(101L, 10L).forEach { size ->
+                val machine = machine(request(threshold = 100, metadata = mapOf("note" to east.repeat(508))))
+                machine.transition(TransferEvent.Start, context)
+                machine.describe(TransferEvent.Inspected(identity(size))) shouldBe listOf("resolve")
+            }
+        }
+
+    @Test
+    fun `a multipart upload fails for metadata names equal but for case`() = pumpTest {
+        // Given: Swift's metadata of c7588e4c4, two names a multipart upload's Create would send as one header, and
+        // machines whose threshold is 100 bytes, without SSE and with SSE-S3, which Swift sends multipart at 10 bytes
+        // too, but which never makes an upload multipart here (D16)
+        val metadata = mapOf("Camera" to "X100", "camera" to "Z9")
+        val encryptions = listOf("no SSE" to null, "SSE-S3" to S3ServerSideEncryption.AES256)
+
+        encryptions.forEach { (label, sse) ->
+            withClue(label) {
+                // When: the file is inspected at 101 bytes, and at 10
+                val multipart = machine(request(threshold = 100, metadata = metadata, sse = sse))
+                multipart.transition(TransferEvent.Start, context)
+                val actions = multipart.transition(TransferEvent.Inspected(identity(101)), context)
+                val single = machine(request(threshold = 100, metadata = metadata, sse = sse))
+                single.transition(TransferEvent.Start, context)
+                val resolving = single.describe(TransferEvent.Inspected(identity(10)))
+
+                // Then: the multipart upload finishes with validation before its key resolves, which says the names
+                // differ only in case and names no metadata; the one PUT resolves its key
+                describe(actions) shouldBe listOf("finish failed")
+                multipart.phase shouldBe UploadMachine.Phase.Finished(S3TransferState.FAILED)
+                val error = actions.error().shouldBeInstanceOf<AmplifyS3ValidationException>()
+                error.message shouldBe "Two metadata names differ only in case, and a multipart upload sends its " +
+                    "metadata as headers, whose names ignore case, so it would send only one of them."
+                error.recoverySuggestion shouldBe
+                    "Use metadata names that differ in more than case: S3 stores them in lowercase."
+                listOf(error.message, error.recoverySuggestion, error.toString()).forEach { text ->
+                    listOf("amera", "X100", "Z9").forEach { text.orEmpty() shouldNotContain it }
+                }
+                resolving shouldBe listOf("resolve")
+            }
+        }
+    }
+
+    @Test
+    fun `names equal but for case fail a multipart upload before its other header failures, as in Swift`() = pumpTest {
+        // Given: Swift's names of c7588e4c4, whose multipart route checks each sorted name's case right after its
+        // characters, so before a later name's, the content type, the KMS key ID and the size; each beside one more
+        // header a request can't carry, the text that reports it given, and machines whose threshold is 100 bytes
+        val pair = mapOf("Camera" to "X100", "camera" to "Z9")
+        val cases: List<Pair<Triple<Map<String, String>, String, S3ServerSideEncryption?>, String>> = listOf(
+            Triple(pair + ("lens;" to "35"), "image/jpeg", null) to "U+003B",
+            Triple(pair, "image/jpég", null) to "The content type has the character U+00E9",
+            Triple(pair, "image/jpeg", S3ServerSideEncryption.awsKms("")) to "The KMS key ID is empty.",
+            // 2,049 bytes as one PutObject sends it, "note" dropped
+            Triple(mapOf("note" to "y", "Note" to "x".repeat(2_045)), "image/jpeg", null) to
+                "The metadata is 2049 bytes as it is sent"
+        )
+
+        cases.forEach { (headers, other) ->
+            val (metadata, contentType, sse) = headers
+            withClue(other) {
+                // When: the file is inspected at 101 bytes, and at 10
+                val errors = listOf(101L, 10L).map { size ->
+                    val machine = machine(
+                        request(threshold = 100, contentType = contentType, metadata = metadata, sse = sse)
+                    )
+                    machine.transition(TransferEvent.Start, context)
+                    val actions = machine.transition(TransferEvent.Inspected(identity(size)), context)
+                    describe(actions) shouldBe listOf("finish failed")
+                    actions.error().shouldBeInstanceOf<AmplifyS3ValidationException>()
+                }
+
+                // Then: the multipart upload fails for the names' case, as Swift's does; the one PUT, which refuses
+                // no such names, for the other header
+                errors[0].message shouldBe "Two metadata names differ only in case, and a multipart upload " +
+                    "sends its metadata as headers, whose names ignore case, so it would send only one of them."
+                errors[1].message.orEmpty() shouldContain other
+            }
+        }
+    }
+
+    @Test
+    fun `a multipart upload gets every event, and its progress, deadline, stops and copies are its own`() = pumpTest {
+        // Given: a machine with a 60 s stall timeout whose file of 101 bytes went to a multipart upload, part 1
+        // running from 0 s
+        val machine = multipartMachine(machine(request(threshold = 100), watchdog = StallWatchdog.of(sixty)))
+        machine.transition(TransferEvent.SlotGranted(partTag(1)), context)
+
+        // When / Then: it shows the part's bytes, and its deadline is the watchdog's, armed at the part's start
+        machine.transition(TransferEvent.Progress(partTag(1), 40), at(5.0))
+        machine.progress shouldBe S3TransferProgress(40, 101, S3TransferState.IN_PROGRESS)
+        machine.deadline shouldBe nanos(55.0)
+        machine.awaitsStop(partTag(1)) shouldBe false
+
+        // And: a stop of the hold run is its multipart upload's too, which asks for nothing, its part running on (§5.9)
+        machine.holdStopped().shouldBeEmpty()
+        machine.progress shouldBe S3TransferProgress(40, 101, S3TransferState.IN_PROGRESS)
+
+        // And: a pause stops the part, whose end it awaits for 30 s, its deadline then
+        machine.describe(command(TransferCommand.PAUSE), at(10.0)) shouldBe
+            listOf("save paused for PAUSED", "stop 1.1")
+        machine.awaitsStop(partTag(1)) shouldBe true
+        machine.deadline shouldBe nanos(40.0)
+
+        // And: a copy that takes the stop as ended at 40 s no longer awaits it, while the machine still does
+        val copy = machine.deepCopy() as UploadMachine
+        copy.transition(TransferEvent.Due, at(40.0))
+        copy.awaitsStop(partTag(1)) shouldBe false
+        machine.awaitsStop(partTag(1)) shouldBe true
+        copy.phase shouldBe UploadMachine.Phase.Multipart
+    }
 
     @Test
     fun `a relative local file fails as the upload starts, inspecting nothing`() = pumpTest {
@@ -329,8 +645,9 @@ class UploadMachineTest {
     @Test
     fun `names that differ only in case and a padded value pass the header rules, and stay as given throughout`() =
         pumpTest {
-            // Given: an upload whose metadata has two names a header can't tell apart, refused before PR 19's Swift
-            // parity, and a value with a space at either end, never refused, which the machine passes on as given
+            // Given: an upload of one PUT whose metadata has two names a header can't tell apart, which only a
+            // multipart upload refuses (c7588e4c4), and a value with a space at either end, never refused, which the
+            // machine passes on as given
             val metadata = mapOf("Author" to "Ana", "author" to "Bo", "draft" to " Draft ")
             val machine = machine(request(metadata = metadata))
             machine.transition(TransferEvent.Start, context)
@@ -1271,7 +1588,8 @@ class UploadMachineTest {
             metadata = mapOf("caption" to "secret-value"),
             sse = null,
             stallTimeout = null,
-            multipartUploadThreshold = 1_000
+            multipartUploadThreshold = 1_000,
+            multipartUploadPartSize = PART_SIZE
         )
 
         // When
@@ -1296,10 +1614,13 @@ class UploadMachineTest {
         shouldThrow<IllegalStateException> { machine.ownedFile }
         shouldThrow<IllegalStateException> { machine.wantsStaging }
         shouldThrow<IllegalStateException> { machine.holdStopped() }
+        shouldThrow<IllegalStateException> { machine.awaitsStop(tag(1)) }
     }
 
     private companion object {
         const val KEY = "public/photo.jpg"
+        const val MIB = 1_024L * 1_024
+        const val PART_SIZE = 5 * MIB
 
         // A regular file, mode 0100644.
         const val REGULAR_FILE = 0x81A4

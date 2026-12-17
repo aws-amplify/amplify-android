@@ -16,29 +16,51 @@ package com.amplifyframework.storage.s3.client.internal.transport
 
 import aws.smithy.kotlin.runtime.text.encoding.encodeBase64String
 import com.amplifyframework.storage.s3.client.AmplifyS3ValidationException
+import com.amplifyframework.storage.s3.client.S3ServerSideEncryption
 import java.util.Locale
 
 /**
  * D17's header rules, as Swift's multipart route has them, for every upload route: PutObject and CreateMultipartUpload
- * send the content type and metadata as headers. A metadata name must be an HTTP token, which OkHttp alone doesn't
- * ensure (`:` and `;` pass and corrupt the request, spike J1); of names that differ only in case, which headers can't
- * tell apart, only the first in sorted order is sent. A value outside printable ASCII goes as one RFC 2047 encoded word
- * of its UTF-8, since S3 would store raw UTF-8 as its ISO-8859-1 reading and a CR or LF can't be sent; any other goes
- * as given, an encoded word in it included, which S3 may decode before storing it. A content type must be printable
- * ASCII. No text names a metadata name, a value or the content type, only a code point.
+ * send the content type, metadata and SSE's KMS key ID as headers. A metadata name must be an HTTP token, which OkHttp
+ * alone doesn't ensure (`:` and `;` pass and corrupt the request, spike J1); of names that differ only in case, which
+ * headers can't tell apart, only the first in sorted order is sent, and a multipart upload refuses them before any
+ * request ([failure]), as Swift's does. A value outside printable ASCII goes as one RFC 2047 encoded word of its
+ * UTF-8, since S3 would store raw UTF-8 as its ISO-8859-1 reading and a CR or LF can't be sent; any other goes as
+ * given, an encoded word in it included, which S3 may decode before storing it. A content type and a KMS key ID must be
+ * printable ASCII, a key ID not empty; and S3 takes at most 2,048 bytes of metadata, counted as Swift counts it: the
+ * names sent, an encoded word at its encoded size, and any other value as given, spaces at either end included, though
+ * OkHttp trims them. No text names a metadata name, a value, the content type or the key ID, only a code point or a
+ * size.
  */
 internal object UploadHeaders {
     /** What an upload sends without a content type of its own. */
     const val DEFAULT_CONTENT_TYPE = "application/octet-stream"
+
+    /**
+     * S3's limit on user metadata: the UTF-8 bytes of the names, without `x-amz-meta-`, and of the values as sent.
+     * [failure] counts the names and values [encoded] gives, a value's spaces at either end included, as Swift does.
+     */
+    const val MAXIMUM_METADATA_BYTES = 2_048
 
     /** [contentType], or [DEFAULT_CONTENT_TYPE] for none. */
     fun contentType(contentType: String?): String = contentType ?: DEFAULT_CONTENT_TYPE
 
     /**
      * The validation error for what an upload can't send as headers, the first in this order: a metadata name, the
-     * names sorted so the same metadata always reports the same one, then the content type; null if all can be sent.
+     * names sorted so the same metadata always reports the same one, the content type, [sse]'s KMS key ID, then the
+     * metadata's size, as [MAXIMUM_METADATA_BYTES] says it is counted; null if all can be sent. With
+     * [refuseCaseDuplicates], a name equal but for case to one sorted before it fails too, checked right after its
+     * characters, where Swift's multipart route checks it (c7588e4c4), so before the content type, the KMS key ID and
+     * the size: only a multipart upload passes it, since its Create would send one of the two ([encoded]). One
+     * PutObject sends that one, since Swift's, whose presign gives each name a query item of its own, refuses neither.
      */
-    fun failure(metadata: Map<String, String>, contentType: String?): AmplifyS3ValidationException? {
+    fun failure(
+        metadata: Map<String, String>,
+        contentType: String?,
+        sse: S3ServerSideEncryption?,
+        refuseCaseDuplicates: Boolean = false
+    ): AmplifyS3ValidationException? {
+        val lowercased = HashSet<String>()
         for (name in metadata.keys.sorted()) {
             if (name.isEmpty()) {
                 return AmplifyS3ValidationException(
@@ -53,6 +75,14 @@ internal object UploadHeaders {
                     NAME_SUGGESTION
                 )
             }
+            // A token is ASCII, so this is its ASCII lower case, as [encoded] compares names; the text names neither.
+            if (refuseCaseDuplicates && !lowercased.add(name.lowercase(Locale.ROOT))) {
+                return AmplifyS3ValidationException(
+                    "Two metadata names differ only in case, and a multipart upload sends its metadata as headers, " +
+                        "whose names ignore case, so it would send only one of them.",
+                    "Use metadata names that differ in more than case: S3 stores them in lowercase."
+                )
+            }
         }
         contentType?.firstCodePoint { !it.isPrintableAscii() }?.let { codePoint ->
             return AmplifyS3ValidationException(
@@ -61,7 +91,38 @@ internal object UploadHeaders {
                 "Pass a media type of ASCII characters, such as \"image/jpeg\"."
             )
         }
+        sse?.keyId?.let { keyId -> keyIdFailure(keyId)?.let { return it } }
+        // Swift's count, of the names sent, which are all of them on the multipart route: each value as headerValue
+        // gives it, its spaces at either end included.
+        val bytes = encoded(metadata).entries.sumOf { (name, value) ->
+            name.encodeToByteArray().size + value.encodeToByteArray().size
+        }
+        if (bytes > MAXIMUM_METADATA_BYTES) {
+            // The size only: the text never holds the metadata.
+            return AmplifyS3ValidationException(
+                "The metadata is $bytes bytes as it is sent; S3 takes at most $MAXIMUM_METADATA_BYTES bytes of " +
+                    "metadata names and values.",
+                "Shorten the metadata. A value that isn't printable ASCII is sent RFC 2047-encoded, as about 4/3 of " +
+                    "its UTF-8 bytes plus 12, so ASCII values take the fewest."
+            )
+        }
         return null
+    }
+
+    // A customer managed key's ID rides a signed header as given, so one a header can't carry would fail the request.
+    private fun keyIdFailure(keyId: String): AmplifyS3ValidationException? {
+        if (keyId.isEmpty()) {
+            return AmplifyS3ValidationException(
+                "The KMS key ID is empty.",
+                "Pass the key's ID, ARN, alias name or alias ARN, or use SSE-KMS with the AWS managed key."
+            )
+        }
+        val codePoint = keyId.firstCodePoint { !it.isPrintableAscii() } ?: return null
+        return AmplifyS3ValidationException(
+            "The KMS key ID has the character ${codePoint.asCodePoint()}, which can't be sent: the KMS key ID is " +
+                "sent as a header, which carries printable ASCII only.",
+            "Pass the key's ID, ARN, alias name or alias ARN as AWS KMS shows it."
+        )
     }
 
     /**

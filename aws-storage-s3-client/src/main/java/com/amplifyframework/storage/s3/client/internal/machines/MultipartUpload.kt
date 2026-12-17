@@ -61,8 +61,16 @@ internal sealed interface PartSource {
     /** The body that sends [length] of its bytes from [offset]. */
     fun body(offset: Long, length: Long): UploadBody
 
-    /** A file, with the identity its route inspected (D47). */
-    class OfFile(val file: File, val identity: SourceIdentity) : PartSource {
+    /**
+     * A file, with the identity its route inspected (D47). With [sameFile], the engine inspector's identity rule, it is
+     * the app's file, inspected again before each part's attempt and before the Complete; without, one only the client
+     * writes.
+     */
+    class OfFile(
+        val file: File,
+        val identity: SourceIdentity,
+        val sameFile: ((stored: SourceIdentity, now: SourceIdentity, file: File) -> Boolean)? = null
+    ) : PartSource {
         override val size: Long
             get() = identity.size
 

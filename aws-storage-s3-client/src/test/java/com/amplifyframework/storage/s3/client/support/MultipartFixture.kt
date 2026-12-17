@@ -250,6 +250,7 @@ internal val MultipartUploadMachine.phaseName: String
         is Phase.CreatingBackoff -> "creating backoff"
         Phase.Uploading -> "uploading"
         Phase.Paused -> "paused"
+        Phase.Checking -> "checking"
         is Phase.Completing -> when {
             current.sentAfterCancel -> "completing after the cancel"
             current.cancelRequested -> "completing cancelled"
@@ -273,13 +274,14 @@ internal val MultipartUploadMachine.phaseName: String
     }
 
 /**
- * Each action as "resolve key", "want 2.1" (part 2's attempt 1), "send 2.1", "create", "complete 1,2,3", "list parts",
- * "head object", "cancel 2.1", "stop 2.1", "persist waiting KEY_RESOLVED", "persist waiting UPLOAD_ID confirmed",
- * "persist part 2", "abort mpu-1", "finish completed" or "finish <stored error case>".
+ * Each action as "resolve key", "inspect", "want 2.1" (part 2's attempt 1), "send 2.1", "create", "complete 1,2,3",
+ * "list parts", "head object", "cancel 2.1", "stop 2.1", "persist waiting KEY_RESOLVED", "persist waiting UPLOAD_ID
+ * confirmed", "persist part 2", "abort mpu-1", "finish completed" or "finish <stored error case>".
  */
 internal fun describe(actions: List<TransferAction>): List<String> = actions.map { action ->
     when (action) {
         is TransferAction.ResolveKey -> "resolve key"
+        is TransferAction.Inspect -> "inspect"
         is TransferAction.WantSlot -> "want ${action.tag.label}"
         is TransferAction.StartAttempt -> when (val request = action.request) {
             is AttemptRequest.UploadPart -> "send ${action.tag.label}"
