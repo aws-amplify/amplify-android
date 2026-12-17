@@ -318,6 +318,73 @@ class PathResolverTest {
     }
 
     @Test
+    fun `a prefix is resolved and checked as a key is, with a suggestion of its own for an empty one`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a provider that answers "us-east-1:identity-1"; string prefixes with and without a trailing "/",
+            // only a space, and an empty segment; and prefixes each key rule refuses, two of them built by functions
+            val provider = ScriptedIdentityIdProvider()
+            val resolver = resolver(provider)
+            val accepted = listOf("photos/", "photos", " ", "dir//")
+            val emptyPrefix = AmplifyS3ValidationException(
+                "The path is empty.",
+                "Pass a key prefix, such as \"public/\". To list the whole bucket, use s3Client."
+            )
+            val refused = listOf(
+                S3Path.fromString("") to emptyPrefix,
+                S3Path.fromIdentityId { "" } to emptyPrefix,
+                S3Path.fromString("/photos/") to leadingSlash,
+                S3Path.fromIdentityId { "/private/$it/" } to leadingSlash,
+                S3Path.fromString("photos\uD800/") to unpairedSurrogate,
+                S3Path.fromString("a".repeat(1_025)) to tooLong(1_025)
+            )
+
+            // When / Then: each accepted prefix comes back as it is, and an identity prefix with the identity ID
+            accepted.forEach { prefix ->
+                withClue(prefix) { resolver.prefix(S3Path.fromString(prefix)) shouldBe prefix }
+            }
+            resolver.prefix(S3Path.fromIdentityId { "private/$it/" }) shouldBe "private/us-east-1:identity-1/"
+
+            // and each refused one gets the key rule's error, the empty one with a prefix's suggestion, with nothing
+            // underneath; the resolver asked the provider once for all its identity paths
+            refused.forEachIndexed { index, (path, expected) ->
+                withClue("case $index") {
+                    val error = shouldThrow<AmplifyS3Exception> { resolver.prefix(path) }
+                    error shouldMatch expected
+                    error.cause.shouldBeNull()
+                }
+            }
+            provider.calls shouldBe 1
+        }
+
+    @Test
+    fun `a prefix may have the dot segments a key may not, since it is sent in the query`() =
+        runTest(timeout = 10.seconds) {
+            // Given: prefixes with a "." or ".." segment last, first, in the middle and alone, each paired with the
+            // segment the key rule names
+            val prefixes = listOf(
+                "photos/." to ".",
+                "photos/.." to "..",
+                "./" to ".",
+                "../photos/" to "..",
+                "a/./b/" to ".",
+                "a/../b/" to "..",
+                "." to ".",
+                ".." to ".."
+            )
+            val resolver = resolver(null)
+
+            prefixes.forEach { (prefix, segment) ->
+                withClue(prefix) {
+                    // When / Then: each is a valid prefix, as it is
+                    resolver.prefix(S3Path.fromString(prefix)) shouldBe prefix
+
+                    // and an invalid key
+                    failure(resolver, S3Path.fromString(prefix)) shouldMatch dotSegment(segment)
+                }
+            }
+        }
+
+    @Test
     fun `one resolver asks the provider once for all its paths, and a new resolver asks again`() =
         runTest(timeout = 10.seconds) {
             // Given: a provider that answers a new identity ID on each call, and the context it belongs to

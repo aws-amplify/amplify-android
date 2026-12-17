@@ -26,8 +26,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 
 /**
- * Resolves one operation's paths to object keys; make one per operation, and use it from one coroutine at a time. It
- * keeps the identity ID provider's first non-empty answer, so the operation's `fromIdentityId` paths share one ID.
+ * Resolves one operation's paths to object keys or key prefixes; make one per operation, and use it from one coroutine
+ * at a time. It keeps the identity ID provider's first non-empty answer, so the operation's `fromIdentityId` paths
+ * share one ID.
  */
 internal class PathResolver(private val identityIdProvider: IdentityIdProvider?) {
     // Not kept after a failed call, or an empty or null answer, so the next path asks again.
@@ -46,12 +47,24 @@ internal class PathResolver(private val identityIdProvider: IdentityIdProvider?)
      * @throws CancellationException when the caller is cancelled before the provider is asked, or by the time it fails.
      */
     suspend fun key(path: S3Path): String {
-        val key = when (val source = path.source) {
-            is S3Path.Source.Literal -> source.path
-            is S3Path.Source.IdentityBased -> build(source.resolver, identityId())
-        }
+        val key = resolve(path)
         validateKey(key)
         return key
+    }
+
+    /**
+     * [path]'s key prefix, for list and listAll: resolved as [key] resolves a key, and checked by [validatePrefix],
+     * which allows "." and ".." segments; it throws what [key] throws, for a prefix [validatePrefix] refuses.
+     */
+    suspend fun prefix(path: S3Path): String {
+        val prefix = resolve(path)
+        validatePrefix(prefix)
+        return prefix
+    }
+
+    private suspend fun resolve(path: S3Path): String = when (val source = path.source) {
+        is S3Path.Source.Literal -> source.path
+        is S3Path.Source.IdentityBased -> build(source.resolver, identityId())
     }
 
     private suspend fun identityId(): String {
@@ -123,10 +136,33 @@ internal class PathResolver(private val identityIdProvider: IdentityIdProvider?)
          * @throws AmplifyS3ValidationException for the first check it fails, with a text that never holds the key.
          */
         fun validateKey(key: String) {
-            if (key.isEmpty()) {
-                throw invalid("The path is empty.", "Pass the object's key, such as \"public/photo.jpg\".")
+            checkPath(key, ifEmpty = "Pass the object's key, such as \"public/photo.jpg\".")
+            // OkHttp resolves these segments, but S3 signs the path as it is, so the request can't name this key.
+            key.split('/').firstOrNull { it == "." || it == ".." }?.let { segment ->
+                throw invalid(
+                    "The path has a \"$segment\" segment.",
+                    "Remove the \".\" and \"..\" segments from the path: the HTTP client would resolve them, so a " +
+                        "key such as \"a/../b.jpg\" can't be sent as it is."
+                )
             }
-            if (key.startsWith('/')) {
+        }
+
+        /**
+         * Checks [prefix] as [validateKey] checks a key, with a suggestion of its own for an empty one, but allows "."
+         * and ".." segments: a prefix goes in the query, which OkHttp never resolves, and "photos/." lists
+         * "photos/.hidden".
+         *
+         * @throws AmplifyS3ValidationException for the first check it fails, with a text that never holds the prefix.
+         */
+        fun validatePrefix(prefix: String) = checkPath(
+            prefix,
+            ifEmpty = "Pass a key prefix, such as \"public/\". To list the whole bucket, use s3Client."
+        )
+
+        // The checks keys and prefixes share, in order; [ifEmpty] is the suggestion for an empty one.
+        private fun checkPath(path: String, ifEmpty: String) {
+            if (path.isEmpty()) throw invalid("The path is empty.", ifEmpty)
+            if (path.startsWith('/')) {
                 throw invalid(
                     "The path starts with \"/\".",
                     "Remove the leading \"/\": paths are used as given, so \"/photo.jpg\" and \"photo.jpg\" are " +
@@ -135,7 +171,7 @@ internal class PathResolver(private val identityIdProvider: IdentityIdProvider?)
             }
             // The bytes the SDK sends, so the length S3 counts; strict, as it sends an unpaired surrogate as "?".
             val bytes = try {
-                key.encodeToByteArray(throwOnInvalidSequence = true).size
+                path.encodeToByteArray(throwOnInvalidSequence = true).size
             } catch (e: CharacterCodingException) {
                 throw invalid(
                     "The path has an unpaired UTF-16 surrogate, which UTF-8 can't encode.",
@@ -147,14 +183,6 @@ internal class PathResolver(private val identityIdProvider: IdentityIdProvider?)
                 throw invalid(
                     "The path is $bytes bytes long in UTF-8; S3 keys are at most $MAXIMUM_KEY_BYTES bytes.",
                     "Use a shorter path."
-                )
-            }
-            // OkHttp resolves these segments, but S3 signs the path as it is, so the request can't name this key.
-            key.split('/').firstOrNull { it == "." || it == ".." }?.let { segment ->
-                throw invalid(
-                    "The path has a \"$segment\" segment.",
-                    "Remove the \".\" and \"..\" segments from the path: the HTTP client would resolve them, so a " +
-                        "key such as \"a/../b.jpg\" can't be sent as it is."
                 )
             }
         }

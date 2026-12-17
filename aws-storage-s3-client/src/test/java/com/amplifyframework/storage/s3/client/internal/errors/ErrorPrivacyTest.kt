@@ -36,7 +36,9 @@ import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3Bucket
 import com.amplifyframework.storage.s3.client.S3BucketInfo
 import com.amplifyframework.storage.s3.client.S3GetUrlOptions
+import com.amplifyframework.storage.s3.client.S3ListOptions
 import com.amplifyframework.storage.s3.client.S3Path
+import com.amplifyframework.storage.s3.client.S3SubpathStrategy
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.S3Call
@@ -196,6 +198,34 @@ class ErrorPrivacyTest {
         val engine = CapturingHttpEngine(answer)
         val client = testClient(engine = engine, options = clientOptions, credentials = credentials)
         return client.getUrl(S3Path.fromString(key), options).shouldBeFailure().error
+    }
+
+    // A key under the private prefix that a list response names.
+    private val listedKey = "private/$identityId/listed.jpg"
+
+    // A ListObjectsV2 body whose ListBucketResult holds [elements].
+    private fun listBody(elements: String) =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult>$elements</ListBucketResult>"
+
+    // list's failure for [path], the private prefix unless a source passes its own, with [options], on a client with
+    // an identity ID provider whose engine answers with [answer].
+    private suspend fun listFailure(
+        options: S3ListOptions = S3ListOptions.defaults(),
+        path: S3Path = S3Path.fromString("private/$identityId/"),
+        answer: suspend (HttpRequest) -> HttpResponse = { s3Response(200, listBody("")) }
+    ): AmplifyS3Exception {
+        val client = testClient(
+            engine = CapturingHttpEngine(answer),
+            options = AmplifyS3ClientOptions { identityIdProvider = IdentityIdProvider { identityId } }
+        )
+        return client.list(path, options).shouldBeFailure().error
+    }
+
+    // A list of a prefix that [build] makes from the identity ID; the error must show neither the ID nor the prefix.
+    private fun identityPrefix(name: String, build: (identityId: String) -> String): Source {
+        val seen = mutableListOf<String>()
+        val path = S3Path.fromIdentityId { identityId -> build(identityId).also { seen += listOf(identityId, it) } }
+        return Source(name, null, cause = Cause.NONE, given = { seen }) { listFailure(path = path) }
     }
 
     private val sources = listOf(
@@ -386,6 +416,44 @@ class ErrorPrivacyTest {
                 }
             }
             urlFailure(clientOptions = endpoint)
+        },
+        // list: its option checks, its prefix's, the page's own checks, and S3's error for the list.
+        Source("list's empty delimiter", null, cause = Cause.NONE, given = { listOf("private/$identityId/") }) {
+            listFailure(S3ListOptions { subpathStrategy = S3SubpathStrategy.Exclude("") })
+        },
+        Source(
+            "list's delimiter with an unpaired surrogate",
+            null,
+            cause = Cause.NONE,
+            given = { listOf("private/$identityId/") }
+        ) {
+            listFailure(S3ListOptions { subpathStrategy = S3SubpathStrategy.Exclude("\uD83D") })
+        },
+        Source("list's page size below 1", null, cause = Cause.NONE, given = { listOf("private/$identityId/") }) {
+            listFailure(S3ListOptions { pageSize = 0 })
+        },
+        identityPrefix("a listed identity prefix over 1,024 bytes") { "private/$it/" + "a".repeat(1_024) },
+        identityPrefix("a listed identity prefix that starts with \"/\"") { "/private/$it/" },
+        Source("a list page with an object without a key", null, cause = Cause.NONE, given = { listOf(listedKey) }) {
+            listFailure { s3Response(200, listBody("<Contents><Key>$listedKey</Key></Contents><Contents/>")) }
+        },
+        Source(
+            "a list page marked truncated without a token",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(listedKey) }
+        ) {
+            listFailure {
+                s3Response(200, listBody("<IsTruncated>true</IsTruncated><Contents><Key>$listedKey</Key></Contents>"))
+            }
+        },
+        Source("list's NoSuchBucket, whose message names the prefix", "cannot be listed") {
+            listFailure {
+                s3Response(
+                    404,
+                    s3ErrorXml("NoSuchBucket", "The bucket is gone, so private/$identityId/ cannot be listed")
+                )
+            }
         },
         // Bucket resolution: the client's own errors, with nothing underneath.
         bucketReference("a fromOutputs name that buckets doesn't have", S3Bucket.fromOutputs("videos")),

@@ -26,8 +26,8 @@ sealed class S3SubpathStrategy {
     data object Include : S3SubpathStrategy()
 
     /**
-     * Return only objects directly under the path; deeper prefixes go to `excludedSubpaths`. An empty [delimiter] fails
-     * with [AmplifyS3ValidationException]; directory buckets take only "/".
+     * Return only objects directly under the path; deeper prefixes go to `excludedSubpaths`. An empty [delimiter], or
+     * one with an unpaired surrogate, fails with [AmplifyS3ValidationException]; directory buckets take only "/".
      */
     data class Exclude(val delimiter: String = "/") : S3SubpathStrategy()
 
