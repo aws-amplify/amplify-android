@@ -58,7 +58,10 @@ data class AmplifyS3ClientOptions internal constructor(
     /**
      * Runs once in the constructor, after the region, credentials and S3 Express session auth (off) are set and before
      * the user-agent interceptor; changing the region or turning on acceleration is a validation error. Its retry
-     * settings apply to the request APIs; transfers retry under the client's own policy.
+     * settings apply to the request APIs; transfers retry under the client's own policy. A credentials provider set
+     * here is classified by the type of what it throws: the SDK's `CredentialsProviderException` or
+     * `IdentityProviderException` is [AmplifyS3CredentialsException], and its `ConfigurationException`
+     * [AmplifyS3ConfigurationException].
      */
     val configureClient: S3ClientConfigurationProvider?
 ) {

@@ -22,12 +22,15 @@ import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.foundation.credentials.toSmithyProvider
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 
 /**
  * The app's credentials provider as the client's SDK clients see it: it throws what the provider throws, unchanged, so
  * `s3Client` callers see their own provider's errors, and records each call's outcome in the calling coroutine's
- * [CredentialsRecorder], when [perform] has set one.
+ * [CredentialsRecorder], when [perform] has set one. A `CancellationException` that ends a call whose coroutine was
+ * cancelled, by the caller or by the SDK's attempt or call timeout, isn't the provider's failure.
  */
 internal class RecordingCredentialsProvider(provider: AwsCredentialsProvider<AwsCredentials>) : CredentialsProvider {
     private val delegate = provider.toSmithyProvider()
@@ -37,7 +40,8 @@ internal class RecordingCredentialsProvider(provider: AwsCredentialsProvider<Aws
         val credentials = try {
             delegate.resolve(attributes)
         } catch (failure: Throwable) {
-            recorder?.lastFailure = failure
+            recorder?.lastFailure =
+                failure.takeUnless { it is CancellationException && !currentCoroutineContext().isActive }
             throw failure
         }
         recorder?.lastFailure = null
@@ -45,7 +49,10 @@ internal class RecordingCredentialsProvider(provider: AwsCredentialsProvider<Aws
     }
 }
 
-/** What the credentials provider threw in its last call during one [perform] call; null if that call succeeded. */
+/**
+ * What the credentials provider threw in its last call during one [perform] call; null if that call succeeded or its
+ * coroutine was cancelled.
+ */
 internal class CredentialsRecorder : AbstractCoroutineContextElement(CredentialsRecorder) {
     @Volatile
     var lastFailure: Throwable? = null

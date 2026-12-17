@@ -29,10 +29,16 @@ sealed class AmplifyS3Exception(
     recoverySuggestion: String,
     cause: Throwable? = null
 ) : AmplifyException(message, recoverySuggestion, cause) {
-    /** The HTTP status of S3's response, for access-denied, not-found and service errors; null otherwise. */
+    /**
+     * The HTTP status of S3's response, for access-denied, not-found and service errors; null otherwise. The SDK
+     * reports a 200 whose body is S3's error as 500.
+     */
     open val statusCode: Int? get() = null
 
-    /** S3's error code for those, such as "NoSuchBucket" or "SlowDown"; null when S3 sent none, and otherwise. */
+    /**
+     * S3's error code for those, such as "NoSuchBucket" or "SlowDown"; null when S3 sent none, as for an error
+     * response without a body, and otherwise. The SDK reports a 404 without a body as "NotFound".
+     */
     open val s3ErrorCode: String? get() = null
 
     /** The class, message, [statusCode], [s3ErrorCode] and recovery suggestion; never the [cause], in any subtype. */
@@ -41,7 +47,11 @@ sealed class AmplifyS3Exception(
             "recoverySuggestion=$recoverySuggestion)"
 }
 
-/** S3 refused the request: HTTP 401, a 403 other than for an archived object, or a code rejecting its credentials. */
+/**
+ * S3 refused the request: HTTP 401, a 403 other than for an archived object, or a code rejecting its credentials. A
+ * HEAD's error response has no body, so a HEAD that S3 refuses with 400, as for an expired session token, is
+ * [AmplifyS3ServiceException] with [statusCode] 400 and no [s3ErrorCode].
+ */
 @ExperimentalAmplifyApi
 class AmplifyS3AccessDeniedException(
     message: String,
@@ -52,8 +62,10 @@ class AmplifyS3AccessDeniedException(
 ) : AmplifyS3Exception(message, recoverySuggestion, cause)
 
 /**
- * The credentials or identity ID provider failed, even with its own `CancellationException` while the operation wasn't
- * cancelled, or gave an empty identity ID; the cause is what it threw.
+ * The credentials or identity ID provider passed to the client failed, even with its own `CancellationException` while
+ * the operation wasn't cancelled, or gave an empty identity ID; the cause is what it threw. A credentials provider set
+ * in `configureClient` is this error only when it throws the SDK's `CredentialsProviderException` or
+ * `IdentityProviderException`, and the cause is then a redacted record of it.
  */
 @ExperimentalAmplifyApi
 class AmplifyS3CredentialsException(
@@ -121,8 +133,9 @@ class AmplifyS3CancelledException(
 ) : AmplifyS3Exception(message, recoverySuggestion, cause)
 
 /**
- * Invalid set-up: an amplify_outputs that can't be read, an SDK client that can't be built, endpoint rules, no identity
- * ID provider, a closed client, or WorkManager not initialized.
+ * Invalid set-up: an amplify_outputs that can't be read, an SDK client that can't be built, the SDK's configuration
+ * error when it sends, endpoint rules, a closed HTTP engine, no identity ID provider, a closed client, or WorkManager
+ * not initialized.
  */
 @ExperimentalAmplifyApi
 class AmplifyS3ConfigurationException(

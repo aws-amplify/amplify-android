@@ -14,46 +14,44 @@
  */
 package com.amplifyframework.storage.s3.client.internal.client
 
+import com.amplifyframework.foundation.logging.Logger
 import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
-import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
-import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
+import com.amplifyframework.storage.s3.client.internal.errors.S3Action
+import com.amplifyframework.storage.s3.client.internal.errors.S3ErrorMapper
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 /**
  * Runs one SDK call for an API with a fresh [CredentialsRecorder] in its context, and turns what it throws into an
- * [AmplifyS3Exception]: a failure of the app's credentials provider is [AmplifyS3CredentialsException], with what the
- * provider threw as the cause; until the error mapper lands, anything else is [AmplifyS3UnknownException], with a
- * redacted cause. An [AmplifyS3Exception] and a `CancellationException` pass through. A call that fails once its
- * caller is cancelled, whatever it throws, ends in the caller's `CancellationException`, as in Swift.
- *
- * @param action A fixed phrase that reads after "could not", such as "get the object's properties"; it never holds a
- *   key, a path or an identity ID.
+ * [AmplifyS3Exception] with [S3ErrorMapper], logging each failure at debug level, never with a key.
+ * - A caller cancelled by the time the call fails gets its own `CancellationException`, whatever the call threw, as in
+ *   Swift; the failure that hides is logged.
+ * - A failure of the app's credentials provider in its last call is [AmplifyS3CredentialsException], with what it
+ *   threw as the cause, whatever the call then threw, as in Swift; that includes its own `CancellationException`
+ *   while the coroutine that called it was active, but not one from that coroutine's cancellation, such as the SDK's
+ *   attempt or call timeout.
+ * - Any other `CancellationException` is rethrown.
  */
-internal suspend fun <T> perform(action: String, call: suspend () -> T): T {
+internal suspend fun <T> perform(action: S3Action, logger: Logger, call: suspend () -> T): T {
     val recorder = CredentialsRecorder()
     try {
         return withContext(recorder) { call() }
-    } catch (e: CancellationException) {
-        // The error mapper decides whether a provider's own CancellationException, its caller still active, is a
-        // credentials failure, as the API review answers.
-        throw e
-    } catch (e: AmplifyS3Exception) {
-        currentCoroutineContext().ensureActive()
-        throw e
     } catch (e: Exception) {
-        currentCoroutineContext().ensureActive()
-        val providerFailure = recorder.lastFailure
-        if (providerFailure != null) {
-            throw AmplifyS3CredentialsException(
-                "The credentials provider could not provide credentials.",
-                "Check the credentials provider passed to AmplifyS3Client; the cause is the error it threw.",
-                providerFailure
-            )
+        val context = currentCoroutineContext()
+        if (!context.isActive) {
+            if (e is CancellationException) throw e
+            logger.debug {
+                val hidden = S3ErrorMapper.map(e, action, recorder.lastFailure)
+                "Could not ${action.phrase}: cancelled, after ${S3ErrorMapper.describe(hidden)}."
+            }
+            context.ensureActive()
         }
-        throw AmplifyS3UnknownException("The client could not $action.", "Retry the operation.", RedactedCause(e))
+        val mapped = S3ErrorMapper.map(e, action, recorder.lastFailure)
+        logger.debug { "Could not ${action.phrase}: ${S3ErrorMapper.describe(mapped)}." }
+        throw mapped
     }
 }

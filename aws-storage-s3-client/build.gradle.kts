@@ -24,6 +24,9 @@ apply(from = rootProject.file("configuration/checkstyle.gradle"))
 
 android {
     namespace = "com.amplifyframework.storage.s3.client"
+    defaultConfig {
+        consumerProguardFiles += file("consumer-rules.pro")
+    }
 
     // The user-agent assertion that the unit and device tests share.
     sourceSets {
