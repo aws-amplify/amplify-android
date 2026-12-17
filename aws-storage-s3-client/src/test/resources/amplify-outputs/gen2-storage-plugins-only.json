@@ -1,0 +1,10 @@
+{
+  "version": "1.4",
+  "storage": {
+    "plugins": {
+      "awsS3StoragePlugin": {
+        "bucket": "my-app-bucket"
+      }
+    }
+  }
+}

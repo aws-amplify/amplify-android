@@ -1,0 +1,146 @@
+{
+  "about": "What loading each file in this directory as amplify_outputs.json gives, for the Android and Swift AmplifyS3Client loaders alike: a configuration, or an error's message and suggestion as Swift words them for a resource named amplify_outputs, and whether the error has a cause. The files are the documents of Swift's AmplifyS3ClientConfigurationOutputsTests (aws-amplify/amplify-swift#4442), filled out as ampx and the Gen1 CLI write them, and three no-version files, which no tool writes, that pin the Gen1 storage.plugins rule: beside aws_region or bucket_name, plugins doesn't make a file Gen1.",
+  "fixtures": [
+    {
+      "file": "gen1-auth-only.json",
+      "error": {
+        "message": "amplify_outputs.json (an amplifyconfiguration.json) is a Gen1 configuration, which AmplifyS3Client does not support.",
+        "suggestion": "Use the Gen2 amplify_outputs.json from your Amplify backend, or build an AmplifyS3ClientConfiguration in code.",
+        "cause": false
+      }
+    },
+    {
+      "file": "gen1-storage-without-top-level-keys.json",
+      "error": {
+        "message": "amplify_outputs.json (an amplifyconfiguration.json) is a Gen1 configuration, which AmplifyS3Client does not support.",
+        "suggestion": "Use the Gen2 amplify_outputs.json from your Amplify backend, or build an AmplifyS3ClientConfiguration in code.",
+        "cause": false
+      }
+    },
+    {
+      "file": "gen1-storage.json",
+      "error": {
+        "message": "amplify_outputs.json (an amplifyconfiguration.json) is a Gen1 configuration, which AmplifyS3Client does not support.",
+        "suggestion": "Use the Gen2 amplify_outputs.json from your Amplify backend, or build an AmplifyS3ClientConfiguration in code.",
+        "cause": false
+      }
+    },
+    {
+      "file": "gen2-bucket-listed-twice.json",
+      "configuration": {
+        "region": "us-east-1",
+        "bucket": "my-app-bucket",
+        "buckets": {
+          "photos": { "bucketName": "my-photos", "region": "eu-west-1" }
+        }
+      }
+    },
+    {
+      "file": "gen2-default-bucket.json",
+      "configuration": {
+        "region": "us-east-1",
+        "bucket": "my-app-bucket",
+        "buckets": {}
+      }
+    },
+    {
+      "file": "gen2-empty-bucket-name.json",
+      "error": {
+        "message": "amplify_outputs.json has an empty \"storage.buckets[1].name\".",
+        "suggestion": "Regenerate amplify_outputs.json from your Amplify backend.",
+        "cause": false
+      }
+    },
+    {
+      "file": "gen2-named-buckets.json",
+      "configuration": {
+        "region": "us-east-1",
+        "bucket": "my-app-bucket",
+        "buckets": {
+          "default": { "bucketName": "my-app-bucket", "region": "us-east-1" },
+          "photos": { "bucketName": "my-photos", "region": "eu-west-1" }
+        }
+      }
+    },
+    {
+      "file": "gen2-null-bucket-region.json",
+      "error": {
+        "message": "amplify_outputs.json is missing \"storage.buckets[0].aws_region\".",
+        "suggestion": "Regenerate amplify_outputs.json from your Amplify backend.",
+        "cause": false
+      }
+    },
+    {
+      "file": "gen2-numeric-region.json",
+      "error": {
+        "message": "amplify_outputs.json has an invalid \"storage.aws_region\".",
+        "suggestion": "Regenerate amplify_outputs.json from your Amplify backend.",
+        "cause": false
+      }
+    },
+    {
+      "file": "gen2-storage-plugins-only.json",
+      "error": {
+        "message": "amplify_outputs.json is missing \"storage.aws_region\".",
+        "suggestion": "Regenerate amplify_outputs.json from your Amplify backend.",
+        "cause": false
+      }
+    },
+    {
+      "file": "gen2-two-buckets-one-name.json",
+      "error": {
+        "message": "amplify_outputs.json has two buckets named \"photos\" in \"storage.buckets\".",
+        "suggestion": "Give each entry in storage.buckets its own name (check any backend.addOutput that adds buckets), or build an AmplifyS3ClientConfiguration in code.",
+        "cause": false
+      }
+    },
+    {
+      "file": "gen2-without-storage.json",
+      "error": {
+        "message": "amplify_outputs.json has no \"storage\" section.",
+        "suggestion": "Add storage to your backend and regenerate amplify_outputs.json.",
+        "cause": false
+      }
+    },
+    {
+      "file": "malformed.json",
+      "error": {
+        "message": "amplify_outputs.json is not a valid JSON object.",
+        "suggestion": "Regenerate amplify_outputs.json from your Amplify backend.",
+        "cause": true
+      }
+    },
+    {
+      "file": "no-version-plugins-with-aws-region.json",
+      "error": {
+        "message": "amplify_outputs.json is missing \"storage.bucket_name\".",
+        "suggestion": "Regenerate amplify_outputs.json from your Amplify backend.",
+        "cause": false
+      }
+    },
+    {
+      "file": "no-version-plugins-with-both-keys.json",
+      "configuration": {
+        "region": "us-east-1",
+        "bucket": "my-app-bucket",
+        "buckets": {}
+      }
+    },
+    {
+      "file": "no-version-plugins-with-bucket-name.json",
+      "error": {
+        "message": "amplify_outputs.json is missing \"storage.aws_region\".",
+        "suggestion": "Regenerate amplify_outputs.json from your Amplify backend.",
+        "cause": false
+      }
+    },
+    {
+      "file": "not-an-object.json",
+      "error": {
+        "message": "amplify_outputs.json is not a valid JSON object.",
+        "suggestion": "Regenerate amplify_outputs.json from your Amplify backend.",
+        "cause": false
+      }
+    }
+  ]
+}

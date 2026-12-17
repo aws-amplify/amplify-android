@@ -17,6 +17,7 @@ package com.amplifyframework.storage.s3.client;
 
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.res.Resources;
 
 import com.amplifyframework.foundation.credentials.AwsCredentials;
 import com.amplifyframework.foundation.credentials.AwsCredentialsProvider;
@@ -24,6 +25,7 @@ import com.amplifyframework.foundation.credentials.AwsCredentialsProvider;
 import org.junit.Test;
 
 import java.io.File;
+import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.Arrays;
@@ -362,7 +364,7 @@ public class AmplifyS3ClientJavaTest {
 
     /**
      * Both amplify_outputs loaders are static and declare their checked exception, caught here without a lambda, so
-     * javac fails this file if they stop declaring it; in PR 01 they throw "not implemented".
+     * javac fails this file if they stop declaring it; each throws AmplifyS3ConfigurationException.
      */
     @Test
     public void loadersAreStaticAndThrowTheTypedException() {
@@ -376,16 +378,33 @@ public class AmplifyS3ClientJavaTest {
             fromJson = error;
         }
         try {
-            AmplifyS3ClientConfiguration.fromAmplifyOutputs(context, 1);
+            AmplifyS3ClientConfiguration.fromAmplifyOutputs(contextWithoutRawResources(), 1);
             fail("The resource loader returned.");
         } catch (AmplifyS3Exception error) {
             fromResource = error;
         }
 
-        assertTrue(fromJson instanceof AmplifyS3UnknownException);
-        assertTrue(fromResource instanceof AmplifyS3UnknownException);
-        assertEquals("AmplifyS3ClientConfiguration.fromAmplifyOutputs is not implemented yet.", fromJson.getMessage());
-        assertEquals(fromJson.getMessage(), fromResource.getMessage());
+        assertTrue(fromJson instanceof AmplifyS3ConfigurationException);
+        assertTrue(fromResource instanceof AmplifyS3ConfigurationException);
+        assertEquals("amplify_outputs.json has no \"storage\" section.", fromJson.getMessage());
+        assertEquals("amplify_outputs.json was not found in the app's raw resources.", fromResource.getMessage());
+    }
+
+    // A Context whose resources hold no raw resource; AGP's unit-test android.jar keeps constructors as no-ops.
+    @SuppressWarnings("deprecation") // Resources' only public constructor
+    private static Context contextWithoutRawResources() {
+        Resources resources = new Resources(null, null, null) {
+            @Override
+            public InputStream openRawResource(int resourceId) {
+                throw new Resources.NotFoundException();
+            }
+        };
+        return new ContextWrapper(null) {
+            @Override
+            public Resources getResources() {
+                return resources;
+            }
+        };
     }
 
     // Never run in PR 01, which can't build a client or list a transfer: compiles every client API and transfer

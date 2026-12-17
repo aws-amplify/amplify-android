@@ -1,0 +1,7 @@
+{
+  "version": "1.4",
+  "storage": {
+    "aws_region": 42,
+    "bucket_name": "my-app-bucket"
+  }
+}

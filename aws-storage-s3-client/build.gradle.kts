@@ -35,6 +35,7 @@ dependencies {
 
     // implementation: used only inside the module.
     implementation(libs.androidx.annotation)
+    implementation(libs.kotlin.serializationJson)
 
     // testImplementation: JVM unit tests.
     testImplementation(libs.bundles.test.unit)

@@ -1,0 +1,9 @@
+{
+  "version": "1.4",
+  "auth": {
+    "aws_region": "us-east-1",
+    "user_pool_id": "us-east-1_EXAMPLE",
+    "user_pool_client_id": "exampleappclientid000000000",
+    "identity_pool_id": "us-east-1:00000000-0000-0000-0000-000000000000"
+  }
+}
