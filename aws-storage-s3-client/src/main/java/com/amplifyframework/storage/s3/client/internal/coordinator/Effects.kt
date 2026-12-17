@@ -25,6 +25,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
 import com.amplifyframework.storage.s3.client.internal.machines.PartialFileShortened
+import com.amplifyframework.storage.s3.client.internal.machines.PartialFileUnopenable
 import com.amplifyframework.storage.s3.client.internal.machines.Placement
 import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.machines.bodyLength
@@ -160,13 +161,7 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
     when (request) {
         is EffectRequest.ResolveKey -> EffectOutcome.Resolved(request.context.pathResolver().key(request.path))
         is EffectRequest.Attempt -> EffectOutcome.Attempted(attempt(request))
-        // The bytes it holds once durable: fewer than asked for a partial something cut or deleted.
-        is EffectRequest.Checkpoint -> EffectOutcome.Checkpointed(
-            sinkIo {
-                request.sink.force()
-                request.sink.holding(request.bytes)
-            }
-        )
+        is EffectRequest.Checkpoint -> EffectOutcome.Checkpointed(checkpoint(request))
         is EffectRequest.DeleteFile -> {
             request.file.delete()
             EffectOutcome.Deleted
@@ -219,6 +214,9 @@ private suspend fun send(effect: EffectRequest.Attempt): AttemptOutcome {
             // from what it holds, so no hole is ever written before the body (§5.15).
             val held = sinkIo { request.sink.holding(request.from) }
             if (held < request.from) throw PartialFileShortened(held)
+            // Opened, and made if it isn't there, before anything is sent: a name the folder refuses, or a partial the
+            // app may no longer open, fails before the request (spike S13).
+            sinkIo { request.sink.open() }
             // An attempt keeps only the bytes counted before it, so a stray chunk of an earlier one goes (§5.13, G10),
             // and writes its own from there, where its response puts them.
             sinkIo { request.sink.truncate(request.from) }
@@ -291,6 +289,18 @@ private fun outOfMemory(request: AttemptRequest, error: Throwable): AmplifyS3Exc
         .filterIsInstance<OutOfMemoryError>()
         .firstOrNull() ?: return null
     return DataSink.outOfMemoryDuring(sink.held, outOfMemory)
+}
+
+// The bytes the sink holds once durable: fewer than asked for a partial something cut or deleted, and none for one the
+// app may no longer open, which the machine goes on from as from a partial found short, so its next attempt finds it
+// and goes on under the next partial name (spike S13, 2b).
+private fun checkpoint(request: EffectRequest.Checkpoint): Long = try {
+    sinkIo {
+        request.sink.force()
+        request.sink.holding(request.bytes)
+    }
+} catch (e: PartialFileUnopenable) {
+    0
 }
 
 // A sink's own I/O, which no transport runs: its IOException is the local file's, never the network's (§5.7 step 7).

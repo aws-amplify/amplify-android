@@ -99,9 +99,11 @@ import kotlin.time.Instant
  *   succeeds completes the download, and one that fails, or a partial found short or not durable, ends it cancelled.
  *   Any other end waits for the attempt and checkpoint that may still write the partial, deletes the partial, then
  *   writes the terminal record; a cancel writes that record first, so no rebuild resumes it. A partial found shorter
- *   than the bytes kept, as when something cut or deleted it, goes on from what it holds. A rebuilt download, from its
- *   record ([rebuilt]), waits for its client's context; then it goes on from its checkpoint, a partial without a pin
- *   from 0, and a `moving` one, whose repair is part of its move, completes if its rename was made, else moves.
+ *   than the bytes kept, as when something cut or deleted it, goes on from what it holds; one the app may no longer
+ *   open goes on from 0 under the next partial name, which a confirmed record names before any attempt makes the file,
+ *   the old file deleted if it can be (spike S13). A rebuilt download, from its record ([rebuilt]), waits for its
+ *   client's context; then it goes on from its checkpoint, a partial without a pin from 0, and a `moving` one, whose
+ *   repair is part of its move, completes if its rename was made, else moves.
  * - Two departures from [TransferMachine]'s rules: the sink is the transfer's, which a copy shares, and downloadData's
  *   finish reads it, once its checkpoint is in and no effect writes it.
  */
@@ -112,8 +114,8 @@ internal class DownloadMachine private constructor(
     private val accelerate: Boolean,
     private val range: S3ByteRange?,
     // The transfer's bytes: the coordinator's effects write them, and only downloadData's finish reads them, once none
-    // does.
-    private val destination: DownloadDestination,
+    // does. A file download's is replaced by its next partial file's when the app may no longer open its partial.
+    private var destination: DownloadDestination,
     private var phase: Phase,
     private var key: String?,
     private var attempt: Int,
@@ -354,11 +356,11 @@ internal class DownloadMachine private constructor(
         return persist(WriteReason.KEY_RESOLVED, confirm = true) + next
     }
 
-    // The next attempt waits for a slot, once a file download's local file is checked in this process and its first
-    // record saved, so no partial is made that no record names (§5.22); with no pin, nothing kept can be checked, so
-    // it asks for the range again. With every byte of the pinned version kept, by the size a response that holds them
-    // gave, as a stop after the last one counted leaves them, nothing is left to ask for; with more, a body longer
-    // than its response said, the range starts again.
+    // The next attempt waits for a slot, once a file download's local file is checked in this process and the record
+    // that names its partial saved, its first or its next partial's, so no partial is made that no record names
+    // (§5.22); with no pin, nothing kept can be checked, so it asks for the range again. With every byte of the pinned
+    // version kept, by the size a response that holds them gave, as a stop after the last one counted leaves them,
+    // nothing is left to ask for; with more, a body longer than its response said, the range starts again.
     private fun beginAttempt(): List<TransferAction> {
         if (key == null) {
             phase = Phase.Resolving(paused = false)
@@ -609,6 +611,7 @@ internal class DownloadMachine private constructor(
         // What its body wrote of the pinned version stays for the next attempt (MC 19).
         kept = attempt.kept
         (failure.error as? PartialFileShortened)?.let { return shortened(it.held) }
+        if (failure.error is PartialFileUnopenable) return unopenable(paused = false)
         return when (RetryPolicy.classify(failure)) {
             // The pin no longer matches: the object changed (§5.14).
             RetryClass.PRECONDITION_FAILED -> if (attempt.ifMatch != null) {
@@ -635,6 +638,26 @@ internal class DownloadMachine private constructor(
         return beginAttempt()
     }
 
+    // The partial is there, but its attempt found that the app may no longer open it, as a device crash leaves a shared
+    // folder's (spike S13, 2b): as one holding nothing, the download goes on from 0, uncounted and still pinned, but
+    // under the next partial name, which a confirmed record names before any attempt makes the file; the old file is
+    // deleted if it can be, and only an end waits for that. Its next attempt waits for that record, [paused] or not; a
+    // checkpoint in flight, of the old file, no longer counts.
+    private fun unopenable(paused: Boolean): List<TransferAction> {
+        val state = fileState
+        val old = checkNotNull(localFile)
+        kept = 0
+        state.checkpointed = 0
+        state.checkpointing = null
+        state.checkpointWanted = false
+        state.checkpointForced = false
+        state.recordSaved = false
+        state.oldDeletes += 1
+        destination = old.next(id)
+        phase = Phase.CheckingDestination(paused)
+        return listOf(TransferAction.DeletePartial(old.partial)) + persist(WriteReason.RESTARTED, confirm = true)
+    }
+
     private fun retried(failure: AttemptOutcome.Failed, countable: Boolean, context: MachineContext) =
         when (val decision = context.retry.decide(failure, S3Action.DOWNLOAD, countable, budget)) {
             RetryDecision.RetryNow -> beginAttempt()
@@ -655,8 +678,9 @@ internal class DownloadMachine private constructor(
                     stoppedGot(attempt, outcome.result, paused)
                 } else {
                     kept = attempt.kept
-                    ((outcome as? AttemptOutcome.Failed)?.error as? PartialFileShortened)?.let { kept = it.held }
-                    next(paused)
+                    val error = (outcome as? AttemptOutcome.Failed)?.error
+                    (error as? PartialFileShortened)?.let { kept = it.held }
+                    if (error is PartialFileUnopenable) unopenable(paused) else next(paused)
                 }
             }
             AfterStop.RESTART -> next(paused = false)
@@ -757,7 +781,8 @@ internal class DownloadMachine private constructor(
     }
 
     private fun saved(reason: WriteReason): List<TransferAction> = when (reason) {
-        WriteReason.KEY_RESOLVED -> firstRecordSaved()
+        // The first record, and the one that names the next partial, which only that switch confirms.
+        WriteReason.KEY_RESOLVED, WriteReason.RESTARTED -> partialNamed()
         WriteReason.MOVING -> {
             val current = phase as? Phase.Moving
             if (current == null || current.renaming) {
@@ -771,8 +796,9 @@ internal class DownloadMachine private constructor(
         else -> NONE
     }
 
-    // A file download's first record is in the store: its first attempt may start once its local file is checked too.
-    private fun firstRecordSaved(): List<TransferAction> {
+    // A file download's record that names its partial, its first or its next partial's, is in the store: its next
+    // attempt may start once its local file is checked too.
+    private fun partialNamed(): List<TransferAction> {
         val state = file ?: return NONE
         state.recordSaved = true
         val current = phase as? Phase.CheckingDestination ?: return NONE
@@ -902,7 +928,14 @@ internal class DownloadMachine private constructor(
         return persist(WriteReason.RESTARTED) + next
     }
 
+    // A delete reported: while an old partial's is in flight it is that one's, which an end then goes on from, as the
+    // end's own delete waits for it; else the end's own, which finishes it.
     private fun partialDeleted(): List<TransferAction> {
+        val state = file ?: return NONE
+        if (state.oldDeletes > 0) {
+            state.oldDeletes -= 1
+            return endingStep()
+        }
         val current = phase as? Phase.Ending ?: return NONE
         if (!current.deleting) return NONE
         return finish(Result.Failure(current.error))
@@ -993,11 +1026,14 @@ internal class DownloadMachine private constructor(
         return stop + saved + endingStep()
     }
 
-    // The next step of an end, once nothing writes the partial: its delete, then, once deleted, the finish.
+    // The next step of an end, once nothing writes the partial and an old partial's delete has reported: its delete,
+    // then, once deleted, the finish.
     private fun endingStep(): List<TransferAction> {
         val current = phase as? Phase.Ending ?: return NONE
         val state = fileState
-        if (current.deleting || state.inFlight != null || state.checkpointing != null) return NONE
+        if (current.deleting || state.inFlight != null || state.checkpointing != null || state.oldDeletes > 0) {
+            return NONE
+        }
         if (!state.partialMayExist) return finish(Result.Failure(current.error))
         phase = current.copy(deleting = true)
         return listOf(TransferAction.DeletePartial(checkNotNull(localFile).partial))
@@ -1089,8 +1125,8 @@ internal class DownloadMachine private constructor(
         data class Resolving(val paused: Boolean) : Phase
 
         /**
-         * A file download's local file checked, and its first record saved, before its first request in this process;
-         * [paused] as above.
+         * A file download's local file checked, and the record that names its partial saved, before its first request
+         * in this process, or its first under its next partial name; [paused] as above.
          */
         data class CheckingDestination(val paused: Boolean) : Phase
 
@@ -1182,7 +1218,10 @@ internal class DownloadMachine private constructor(
     private class FileState(
         /** Whether its first record is written, from which on its writes go to the store. */
         var written: Boolean = false,
-        /** Whether its first record is saved, which its first request waits for (§5.22). */
+        /**
+         * Whether the record that names its partial is saved, its first or its next partial's, which its next request
+         * waits for (§5.22).
+         */
         var recordSaved: Boolean = false,
         /** The bytes of the partial a checkpoint made durable, which its records name. */
         var checkpointed: Long = 0,
@@ -1207,7 +1246,9 @@ internal class DownloadMachine private constructor(
         /** The first other end that came during a `moving` record's repair, which ends it if nothing is moved. */
         var failedWhileMoving: AmplifyS3Exception? = null,
         /** A rebuilt `moving` record's bytes, every one durable at its moving write, until its repair uses them. */
-        var movedSize: Long? = null
+        var movedSize: Long? = null,
+        /** The deletes in flight of partials the app could no longer open, which an end's own delete waits for. */
+        var oldDeletes: Int = 0
     ) {
         fun copy() = FileState(
             written = written,
@@ -1223,7 +1264,8 @@ internal class DownloadMachine private constructor(
             partialMayExist = partialMayExist,
             cancelledWhileMoving = cancelledWhileMoving,
             failedWhileMoving = failedWhileMoving,
-            movedSize = movedSize
+            movedSize = movedSize,
+            oldDeletes = oldDeletes
         )
     }
 
@@ -1268,9 +1310,13 @@ internal class DownloadMachine private constructor(
          * it: from its checkpoint, pinned, or from 0 without a pin; a paused one stays paused, and a `moving` one,
          * pinned or not, repairs first (§5.15, §5.22). Its progress starts at the checkpoint (T9). Null for a record it
          * can't go on from: of another kind, terminal, or without its local file, the file's directory or its partial's
-         * name.
+         * name. [partials] makes the sink of the partial file the record names; a test seam.
          */
-        fun rebuilt(record: TransferRecord, scope: ScopeKey): DownloadMachine? {
+        fun rebuilt(
+            record: TransferRecord,
+            scope: ScopeKey,
+            partials: (File) -> PartialFileSink = { PartialFileSink(it) }
+        ): DownloadMachine? {
             if (record.kind != TransferKind.DOWNLOAD_FILE) return null
             val status = record.status as? TransferStatus ?: return null
             if (status.isTerminal) return null
@@ -1289,7 +1335,7 @@ internal class DownloadMachine private constructor(
                 scope = scope,
                 accelerate = record.accelerate,
                 range = record.range,
-                destination = DownloadDestination.LocalFile(local, partial, PartialFileSink(partial)),
+                destination = DownloadDestination.LocalFile(local, partial, partials(partial)),
                 phase = if (status == TransferStatus.PAUSED) {
                     Phase.Paused
                 } else {

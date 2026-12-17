@@ -14,13 +14,18 @@
  */
 package com.amplifyframework.storage.s3.client
 
+import android.system.ErrnoException
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.storage.s3.client.S3TransferState.COMPLETED
 import com.amplifyframework.storage.s3.client.S3TransferState.FAILED
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.machines.DownloadDestination
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
+import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.support.ETAG_1
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
@@ -28,9 +33,11 @@ import com.amplifyframework.storage.s3.client.support.engineTest
 import com.amplifyframework.storage.s3.client.support.gets
 import com.amplifyframework.storage.s3.client.support.objectBytes
 import com.amplifyframework.storage.s3.client.support.partialObject
+import com.amplifyframework.storage.s3.client.support.resubmitDownload
 import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.serves
 import com.amplifyframework.storage.s3.client.support.servesHeld
+import com.amplifyframework.storage.s3.client.support.submitDownloadFile
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testConfiguration
 import com.amplifyframework.storage.s3.client.support.throwing
@@ -47,6 +54,8 @@ import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Instant
 import kotlinx.coroutines.CompletableDeferred
@@ -63,7 +72,9 @@ import org.robolectric.RobolectricTestRunner
  * downloadFile through the client, as Swift's DownloadFileTests test it, on the engine harness's runtime: a fake
  * transport, virtual time and the JVM's file seam over temporary directories, behind a real AmplifyS3Client. The file
  * it writes and its item, a range, acceleration, another bucket, the local file's checks before any request and at the
- * move, its check order, an empty object, the free space, and a released operation. Building the client reads
+ * move, its check order, an empty object, the free space, and a released operation; and, on the engine harness alone,
+ * a partial its folder refuses and a rebuilt download whose partial the app may no longer open, at an attempt or at the
+ * move's fsync (spike S13), their opens failing with the platform's `ErrnoException`. Building the client reads
  * `android.os.Build`, hence Robolectric.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
@@ -333,22 +344,175 @@ class DownloadFileTest {
     }
 
     @Test
-    fun `an empty object writes an empty file`() = engineTest { engine ->
-        // Given: S3's 200 for an object with no byte, and a local file that held some
+    fun `an empty object writes an empty file, its partial made before the GetObject is sent`() = engineTest { engine ->
+        // Given: S3's 200 for an object with no byte, whose GetObject notes the files in the local file's directory
+        // and their sizes as it is sent, and a local file that held some
         val client = engine.client()
-        val local = File(folder.newFolder(), "empty.txt").apply { writeText("old") }
-        engine.transport.script(GET, serves(wholeObject(0), ByteArray(0)))
+        val directory = folder.newFolder()
+        val local = File(directory, "empty.txt").apply { writeText("old") }
+        var atTheRequest: Map<String, Long>? = null
+        val serving = serves(wholeObject(0), ByteArray(0))
+        engine.transport.script(GET, {
+            atTheRequest = directory.listFiles().orEmpty().associate { it.name to it.length() }
+            serving(this)
+        })
 
         // When
         val operation = client.downloadFile(S3Path.fromString("public/empty.txt"), local)
         val result = operation.result().shouldBeSuccess().data
 
-        // Then: the local file is there and empty (V2-D35), its item 0 bytes, and 0 of 0 completed
+        // Then: the empty partial was there before the request, so a name its folder refuses fails before one (spike
+        // S13); the local file is there and empty (V2-D35), its item 0 bytes, and 0 of 0 completed
+        val partialName = DownloadDestination.partialName(local, TransferId(operation.transferId))
+        atTheRequest shouldBe mapOf(partialName to 0L, "empty.txt" to 3L)
         local.exists().shouldBeTrue()
         local.length() shouldBe 0
+        directory.names() shouldBe listOf("empty.txt")
         result.item.size shouldBe 0
         operation.collectLast() shouldBe S3TransferProgress(0, 0, COMPLETED)
     }
+
+    @Test
+    fun `a partial file its folder refuses fails as the local file's before any request, leaving nothing`() =
+        engineTest { engine ->
+            // Given: a download into a local file whose new partial its folder refuses with EPERM, as Pictures does a
+            // name that isn't an image's from API 30 (spike S13, 1a)
+            val directory = folder.newFolder()
+            val local = File(directory, "notes.txt")
+            val download = engine.submitDownloadFile(
+                local,
+                partials = { PartialFileSink(it) { file -> throw refusal(file, EPERM) } }
+            )
+
+            // When
+            val error = download.operation.result().shouldBeFailure().error
+            advanceUntilIdle()
+
+            // Then: the local file's error, once its first record was saved, with no request sent and nothing left;
+            // the failure is saved before the result, then deleted once taken
+            error.shouldBeInstanceOf<AmplifyS3LocalFileException>().message shouldBe
+                "The local file's folder doesn't accept a file with this name."
+            engine.transport.calls.shouldBeEmpty()
+            directory.names().shouldBeEmpty()
+            val id = download.id.value
+            engine.store.writes shouldBe listOf("upsert $id 1 waiting", "upsert $id 2 failed", "delete $id")
+        }
+
+    @Test
+    fun `a rebuilt download whose partial the app may no longer open starts from 0 under its next name, saved first`() =
+        engineTest { engine ->
+            // Given: a record an earlier process saved pinned at 400 of 1,000 bytes, its partial there but no longer
+            // the app's to open, whose open fails with EACCES, as after a device crash in a shared folder (spike S13,
+            // 2b); a GetObject that notes the partial names the store holds as it is sent
+            val directory = folder.newFolder()
+            val local = File(directory, "video.mp4")
+            val bytes = objectBytes(1_000)
+            val record = rebuiltRecord(local)
+            val old = File(directory, checkNotNull(record.partialName)).apply { writeBytes(bytes.copyOf(400)) }
+            engine.store.seed(record)
+            var namedAtTheRequest: List<String?>? = null
+            val serving = serves(wholeObject(1_000), bytes)
+            engine.transport.script(GET, {
+                namedAtTheRequest = engine.store.upserted.map { it.partialName }
+                serving(this)
+            })
+            val partials = { file: File ->
+                PartialFileSink(file) { if (it == old) throw refusal(it, EACCES) else RandomAccessFile(it, "rw") }
+            }
+
+            // When
+            val result = engine.resubmitDownload(record, partials = partials).operation.result().shouldBeSuccess().data
+            advanceUntilIdle()
+
+            // Then: before the one GetObject, its restart was saved, then a record naming the next partial with no
+            // bytes; it asked for the whole object from byte 0 with If-Match, into that partial, moved onto the local
+            // file; the old partial was deleted, as it can be here
+            val next = DownloadDestination.partialName(local, record.id, 1)
+            namedAtTheRequest shouldBe listOf(old.name, next)
+            engine.store.writes shouldBe listOf(
+                "upsert rebuilt 5 waiting",
+                "upsert rebuilt 6 waiting",
+                "upsert rebuilt 7 moving",
+                "upsert rebuilt 8 completed",
+                "delete rebuilt"
+            )
+            engine.store.upserted.map { it.bytesTransferred } shouldBe listOf(400L, 0L, 1_000L, 1_000L)
+            engine.transport.gets.map { it.range to it.ifMatch } shouldBe listOf(null to ETAG_1)
+            local.readBytes().contentEquals(bytes).shouldBeTrue()
+            result.localFile shouldBe local
+            directory.names() shouldBe listOf("video.mp4")
+        }
+
+    @Test
+    fun `a rebuilt download holding every byte whose partial the app may no longer open starts over, not failing`() =
+        engineTest { engine ->
+            // Given: a record an earlier process saved pinned with all 1,000 bytes checkpointed, its partial there but
+            // no longer the app's to open, whose open fails with EACCES, as after a device crash in a shared folder
+            // before the moving write (spike S13, 2b), so the move's fsync is the first to open it
+            val directory = folder.newFolder()
+            val local = File(directory, "video.mp4")
+            val bytes = objectBytes(1_000)
+            val record = rebuiltRecord(local).copy(bytesTransferred = 1_000)
+            val old = File(directory, checkNotNull(record.partialName)).apply { writeBytes(bytes) }
+            engine.store.seed(record)
+            engine.transport.script(GET, serves(wholeObject(1_000), bytes))
+            val partials = { file: File ->
+                PartialFileSink(file) { if (it == old) throw refusal(it, EACCES) else RandomAccessFile(it, "rw") }
+            }
+
+            // When
+            val result = engine.resubmitDownload(record, partials = partials).operation.result().shouldBeSuccess().data
+            advanceUntilIdle()
+
+            // Then: the fsync's refused open held none of the bytes, so no moving write named the old partial; its
+            // next attempt found it unopenable and sent nothing, and the record named the next partial with no bytes
+            // before the one GetObject, from byte 0 with If-Match, moved onto the local file
+            val next = DownloadDestination.partialName(local, record.id, 1)
+            engine.store.writes shouldBe listOf(
+                "upsert rebuilt 5 waiting",
+                "upsert rebuilt 6 waiting",
+                "upsert rebuilt 7 moving",
+                "upsert rebuilt 8 completed",
+                "delete rebuilt"
+            )
+            engine.store.upserted.map { it.partialName to it.bytesTransferred } shouldBe
+                listOf(old.name to 1_000L, next to 0L, next to 1_000L, next to 1_000L)
+            engine.transport.gets.map { it.range to it.ifMatch } shouldBe listOf(null to ETAG_1)
+            local.readBytes().contentEquals(bytes).shouldBeTrue()
+            result.localFile shouldBe local
+            directory.names() shouldBe listOf("video.mp4")
+        }
+
+    @Test
+    fun `a rebuilt download whose next partial name its folder refuses too fails as the local file's, unsent`() =
+        engineTest { engine ->
+            // Given: a record whose partial the app may no longer open, by EACCES, in a folder that refuses any new
+            // file of its name with EPERM
+            val directory = folder.newFolder()
+            val local = File(directory, "notes.txt")
+            val record = rebuiltRecord(local)
+            val old = File(directory, checkNotNull(record.partialName)).apply { writeBytes(ByteArray(400)) }
+            engine.store.seed(record)
+            val partials = { file: File ->
+                PartialFileSink(file) { throw refusal(it, if (it == old) EACCES else EPERM) }
+            }
+
+            // When
+            val error = engine.resubmitDownload(record, partials = partials).operation.result().shouldBeFailure().error
+            advanceUntilIdle()
+
+            // Then: the refused name's error, the next partial named first, with no request sent, and nothing left
+            error.shouldBeInstanceOf<AmplifyS3LocalFileException>().message shouldBe
+                "The local file's folder doesn't accept a file with this name."
+            engine.store.writes shouldBe listOf(
+                "upsert rebuilt 5 waiting",
+                "upsert rebuilt 6 waiting",
+                "upsert rebuilt 7 failed",
+                "delete rebuilt"
+            )
+            engine.transport.calls.shouldBeEmpty()
+            directory.names().shouldBeEmpty()
+        }
 
     @Test
     fun `a directory made at the local file during the download fails the move, which leaves it, the partial gone`() =
@@ -508,5 +672,32 @@ class DownloadFileTest {
         var last: S3TransferProgress? = null
         progress.collect { last = it }
         return checkNotNull(last)
+    }
+
+    // What Android's open throws for [file] with [errno]: a FileNotFoundException, the ErrnoException its cause.
+    private fun refusal(file: File, errno: Int) =
+        FileNotFoundException("${file.path}: open failed").apply { initCause(ErrnoException("open", errno)) }
+
+    // The record an earlier process saved of a download of public/video.mp4 into [local], pinned at 400 of 1,000 bytes.
+    private fun rebuiltRecord(local: File) = TransferRecord(
+        id = TransferId("rebuilt"),
+        revision = 4,
+        sequence = 9,
+        kind = TransferKind.DOWNLOAD_FILE,
+        status = TransferStatus.IN_PROGRESS,
+        key = "public/video.mp4",
+        createdAtMs = 1_234,
+        updatedAtMs = 5_678,
+        localPath = local,
+        partialName = DownloadDestination.partialName(local, TransferId("rebuilt")),
+        pinnedETag = ETAG_1,
+        bytesTransferred = 400,
+        totalBytes = 1_000
+    )
+
+    private companion object {
+        // Linux's values, as Android's open gives them.
+        const val EPERM = 1
+        const val EACCES = 13
     }
 }

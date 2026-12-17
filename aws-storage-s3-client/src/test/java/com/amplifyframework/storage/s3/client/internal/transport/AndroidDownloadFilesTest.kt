@@ -22,6 +22,7 @@ import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
+import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
@@ -40,9 +41,10 @@ import org.robolectric.annotation.Config
 
 /**
  * The device's file seam for downloads over fake `Os` calls (§4.7, §5.15): the checks before a first request by the
- * file types `stat` and `lstat` give and `access`'s answer, a name too long, the rename's errno values as errors, and
- * the free space from StatFs, or from StorageManager from API 26 where that gives more. Robolectric gives the
- * platform's `StructStat` and `ErrnoException`.
+ * file types `stat` and `lstat` give and `access`'s answer, a name too long, another app's file on FUSE and a file in a
+ * folder of the app's own there (spike S13), the rename's errno values as errors, and the free space from StatFs, or
+ * from StorageManager from API 26 where that gives more. Robolectric gives the platform's `StructStat` and
+ * `ErrnoException`.
  */
 @RunWith(RobolectricTestRunner::class)
 class AndroidDownloadFilesTest {
@@ -54,8 +56,13 @@ class AndroidDownloadFilesTest {
 
     private val local = File("/data/user/0/com.example/files/video.mp4")
 
-    // A status of the given type, with the API 24 constructor: a directory, a regular file or a symbolic link.
-    private fun status(mode: Int) = StructStat(65_056, 1, mode, 1, 10_074, 10_074, 0, 4_096, 0, 0, 0, 4_096, 8)
+    // A status of the given type on [device], owned by [uid], with the API 24 constructor: a directory, a regular file
+    // or a symbolic link, by default the app's own on a block device's ext4, major 254.
+    private fun status(mode: Int, device: Long = 65_056, uid: Int = APP) =
+        StructStat(device, 1, mode, 1, uid, uid, 0, 4_096, 0, 0, 0, 4_096, 8)
+
+    // A FUSE mount's device, as MediaProvider's from API 30: major 0, no block device below it.
+    private val fuse = 0x31L
 
     private val directory = 0x41F9
     private val regular = 0x81B0
@@ -63,7 +70,7 @@ class AndroidDownloadFilesTest {
 
     private fun errno(errno: Int) = ErrnoException("call", errno)
 
-    // Files whose calls answer as given; every call not given fails the test.
+    // Files whose calls answer as given, in the app [APP]'s process; every call not given fails the test.
     private fun files(
         stat: (String) -> StructStat = { status(directory) },
         lstat: (String) -> StructStat = { throw errno(ENOENT) },
@@ -71,7 +78,7 @@ class AndroidDownloadFilesTest {
         rename: (String, String) -> Unit = { _, _ -> error("No rename expected.") },
         statFs: (String) -> Long = { error("No StatFs expected.") },
         storage: StorageManager? = null
-    ) = AndroidDownloadFiles({ storage }, stat, lstat, access, rename, statFs)
+    ) = AndroidDownloadFiles({ storage }, stat, lstat, access, rename, statFs) { APP }
 
     @Test
     fun `a writable directory passes with nothing, a file or a link at the local file`() {
@@ -163,6 +170,110 @@ class AndroidDownloadFilesTest {
     }
 
     @Test
+    fun `a name over 255 bytes of UTF-8 fails as too long before any call, and one of 255 passes`() {
+        // Given: names of 256 bytes, in ASCII and in 2-byte UTF-8, as FUSE-BPF answers with ENOENT from API 34 (spike
+        // S13, 1d), and of 255 bytes, each in a directory whose every call is counted
+        val calls = mutableListOf<String>()
+        val counted = files(
+            stat = {
+                calls += "stat"
+                status(directory)
+            },
+            lstat = {
+                calls += "lstat"
+                throw errno(ENOENT)
+            },
+            access = { _, _ ->
+                calls += "access"
+                true
+            }
+        )
+        val tooLong = listOf("a".repeat(256), "é".repeat(128))
+        val longest = listOf("a".repeat(255), "é".repeat(127) + "a")
+
+        // When
+        val errors = tooLong.map { name ->
+            shouldThrow<AmplifyS3LocalFileException> { counted.checkDestination(File(local.parentFile, name)) }
+        }
+        val callsBefore = calls.toList()
+        longest.forEach { counted.checkDestination(File(local.parentFile, it)) }
+
+        // Then: each too long one fails as such with no call made, so before any request; the longest names pass
+        errors.forEach { error ->
+            error.message shouldBe "The local file's name or path is longer than the file system allows."
+            error.cause.shouldBeNull()
+        }
+        callsBefore.shouldBeEmpty()
+        calls shouldBe List(2) { listOf("stat", "access", "lstat") }.flatten()
+    }
+
+    @Test
+    fun `a regular file on FUSE the app may not write fails as not replaceable, on a block device it passes`() {
+        // Given: a regular file at the local file on FUSE, in a folder MediaProvider owns, as another app's in a shared
+        // folder from API 30 (spike S13, 1e), which access refuses with EACCES, with EPERM, or answers false; the same
+        // file on a block device, where access would refuse it; one on FUSE the app may write; and nothing there
+        val asked = mutableListOf<Pair<String, Int>>()
+        fun refusing(answer: () -> Boolean) = { path: String, mode: Int ->
+            asked += path to mode
+            if (path == local.path) answer() else true
+        }
+        val shared = { _: String -> status(directory, fuse, MEDIA_PROVIDER) }
+        val refusals = listOf<() -> Boolean>({ throw errno(EACCES) }, { throw errno(EPERM) }, { false })
+        val refused = refusals.map { answer ->
+            shouldThrow<AmplifyS3LocalFileException> {
+                files(shared, lstat = { status(regular, fuse) }, access = refusing(answer)).checkDestination(local)
+            }
+        }
+        val onFuseAsked = asked.toList()
+        asked.clear()
+
+        // When: the others are checked, the block device's in a folder not the app's either
+        files(
+            stat = { status(directory, uid = MEDIA_PROVIDER) },
+            lstat = { status(regular, uid = MEDIA_PROVIDER) },
+            access = refusing { throw errno(EACCES) }
+        ).checkDestination(local)
+        val onBlockAsked = asked.toList()
+        files(shared, lstat = { status(regular, fuse) }, access = refusing { true }).checkDestination(local)
+        val nothing = files(shared, lstat = { throw errno(ENOENT) }, access = refusing { throw errno(EACCES) })
+        nothing.checkDestination(local)
+
+        // Then: each refusal on FUSE fails before any request, with no cause, having asked to write the local file;
+        // on a block device only the directory is asked, the rename replacing a read-only file of the app's own
+        refused.forEach { error ->
+            error.message shouldBe "The local file exists, and the app isn't allowed to replace it."
+            error.recoverySuggestion shouldBe "Pass a new name, or a file this app created, then start the download " +
+                "again."
+            error.cause.shouldBeNull()
+        }
+        onFuseAsked.distinct() shouldBe listOf(local.parentFile!!.path to 3, local.path to 2)
+        onBlockAsked shouldBe listOf(local.parentFile!!.path to 3)
+    }
+
+    @Test
+    fun `a regular file on FUSE in a folder of the app's own is left to the rename, whatever access says of it`() {
+        // Given: a local file in the app's external files directory, on FUSE but in a folder the app's uid owns, as
+        // FUSE-BPF serves Android/data from API 34, where access reads a file's own mode bits (spike S13's facts); a
+        // file there the app made read-only, which access refuses with EACCES
+        val external = File("/storage/emulated/0/Android/data/com.example/files/video.mp4")
+        val asked = mutableListOf<Pair<String, Int>>()
+        val files = files(
+            stat = { status(directory, fuse) },
+            lstat = { status(regular, fuse) },
+            access = { path, mode ->
+                asked += path to mode
+                if (path == external.path) throw errno(EACCES) else true
+            }
+        )
+
+        // When
+        files.checkDestination(external)
+
+        // Then: it passes, only the directory asked, as the rename replaces a read-only file in a folder it may write
+        asked shouldBe listOf(external.parentFile!!.path to 3)
+    }
+
+    @Test
     fun `the rename gives the partial's size, and its errno decides the error`() {
         // Given: a partial of 7 bytes, beside a local file whose directory is there, and one whose directory is gone
         val partial = File(folder.root, ".video.mp4.amplify-s3-id.part").apply { writeBytes(ByteArray(7)) }
@@ -172,7 +283,7 @@ class AndroidDownloadFilesTest {
 
         // When
         val size = files(rename = { from, to -> renamed += from to to }).move(partial, beside)
-        val errors = listOf(EISDIR, ENOTEMPTY, EEXIST, ENOTDIR, ENOENT, EACCES).associateWith { code ->
+        val errors = listOf(EISDIR, ENOTEMPTY, EEXIST, ENOTDIR, ENOENT, EIO).associateWith { code ->
             shouldThrow<AmplifyS3LocalFileException> {
                 files(rename = { _, _ -> throw errno(code) }).move(partial, beside)
             }
@@ -191,13 +302,45 @@ class AndroidDownloadFilesTest {
         }
         errors.getValue(ENOTDIR).message shouldBe "The local file's directory is not a directory."
         missing.message shouldBe "The local file's directory does not exist."
-        listOf(ENOENT, EACCES).forEach { code ->
+        listOf(ENOENT, EIO).forEach { code ->
             val error = errors.getValue(code)
             error.message shouldBe "The downloaded file could not be moved to the local file."
             error.recoverySuggestion shouldBe "Check that the app can write to the local file's directory and that " +
                 "the device has free storage, then start the download again."
             error.cause.shouldBeInstanceOf<RedactedCause>().original().shouldBeInstanceOf<ErrnoException>()
         }
+    }
+
+    @Test
+    fun `a rename refused is the file there not replaceable, or the directory unwritable, and a long name too long`() {
+        // Given: a partial beside a local file; renames refused with EPERM and with EACCES, as for a file another app
+        // made in a shared folder during the download (spike S13, 1e), lstat finding the partial there, as it always is
+        // at the rename, and a file at the local file or none; and one refused with ENAMETOOLONG
+        val partial = File(folder.root, ".video.mp4.amplify-s3-id.mp4").apply { writeBytes(ByteArray(7)) }
+        val beside = File(folder.root, "video.mp4")
+        fun refused(code: Int, there: List<File>) = shouldThrow<AmplifyS3LocalFileException> {
+            val paths = there.map { it.path }
+            val lstat = { path: String -> if (path in paths) status(regular, fuse) else throw errno(ENOENT) }
+            files(lstat = lstat, rename = { _, _ -> throw errno(code) }).move(partial, beside)
+        }
+
+        // When
+        val withAFile = listOf(EPERM, EACCES).map { refused(it, listOf(partial, beside)) }
+        val withNone = listOf(EPERM, EACCES).map { refused(it, listOf(partial)) }
+        val tooLong = refused(ENAMETOOLONG, listOf(partial))
+
+        // Then: the file there can't be replaced, with no cause; with none, the directory can't be written, its errno
+        // redacted underneath; a name too long has its own text and no cause, never the move's
+        withAFile.forEach { error ->
+            error.message shouldBe "The local file exists, and the app isn't allowed to replace it."
+            error.cause.shouldBeNull()
+        }
+        withNone.forEach { error ->
+            error.message shouldBe "The app can't write to the local file's directory."
+            error.cause.shouldBeInstanceOf<RedactedCause>().original().shouldBeInstanceOf<ErrnoException>()
+        }
+        tooLong.message shouldBe "The local file's name or path is longer than the file system allows."
+        tooLong.cause.shouldBeNull()
     }
 
     @Test
@@ -242,7 +385,13 @@ class AndroidDownloadFilesTest {
     }
 
     private companion object {
+        // The app's uid, and MediaProvider's, which owns a shared folder from API 30, as S13 found them on API 34.
+        const val APP = 10_193
+        const val MEDIA_PROVIDER = 10_185
+
+        const val EPERM = 1
         const val ENOENT = 2
+        const val EIO = 5
         const val EACCES = 13
         const val EEXIST = 17
         const val ENOTDIR = 20

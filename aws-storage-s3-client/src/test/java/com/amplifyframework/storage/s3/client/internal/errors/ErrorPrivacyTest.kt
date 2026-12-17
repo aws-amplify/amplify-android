@@ -14,6 +14,8 @@
  */
 package com.amplifyframework.storage.s3.client.internal.errors
 
+import android.system.ErrnoException
+import android.system.StructStat
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import aws.sdk.kotlin.runtime.ConfigurationException
@@ -72,6 +74,7 @@ import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
+import com.amplifyframework.storage.s3.client.internal.transport.AndroidDownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
 import com.amplifyframework.storage.s3.client.internal.transport.DataSink
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadFileErrors
@@ -1281,6 +1284,38 @@ class ErrorPrivacyTest {
             DownloadFileErrors.moveFailed(
                 IOException("rename $localPath/.photo.amplify-s3-id.jpg failed: EROFS (Read-only file system)")
             )
+        },
+        // Gate S13: another app's file at the local file, and a partial name a shared media folder refuses.
+        Source(
+            "a downloadFile local file another app made in a shared folder, its access errno naming it",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(localPath, key) }
+        ) {
+            // A regular file on FUSE, device major 0, in a folder another uid owns, that access(W_OK) refuses with EACCES.
+            val status = { mode: Int -> StructStat(0x31, 1, mode, 1, 0, 0, 0, 9, 0, 0, 0, 4_096, 1) }
+            val files = AndroidDownloadFiles(
+                stat = { status(0x41F9) },
+                lstat = { status(0x81B0) },
+                access = { path, _ ->
+                    if (path.endsWith("photo.jpg")) throw ErrnoException("access $path", 13)
+                    true
+                },
+                uid = { 10_193 }
+            )
+            shouldThrow<AmplifyS3Exception> { files.checkDestination(File("$localPath/$key")) }
+        },
+        Source(
+            "a downloadFile partial file name its folder refuses, its open naming it",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(localPath) }
+        ) {
+            val partial = PartialFileSink(File("$localPath/.photo.amplify-s3-id.bin")) {
+                throw FileNotFoundException("${it.path}: open failed: EPERM")
+                    .apply { initCause(ErrnoException("open", 1)) }
+            }
+            shouldThrow<AmplifyS3Exception> { partial.open() }
         },
         Source(
             "a downloadFile local file with a relative path",

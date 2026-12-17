@@ -193,10 +193,10 @@ class EffectsTest {
         }
 
     @Test
-    fun `a download attempt cuts its sink to the bytes it keeps before it sends, then writes on from there`() =
+    fun `a download attempt opens its sink and cuts it to the bytes it keeps before it sends, then writes on`() =
         runTest(timeout = 10.seconds) {
-            // Given: a sink that records its cuts and writes, and a transport whose GetObject records the cuts made so
-            // far and writes its body's 60 bytes at its sink's position 0, as the SDK transport does
+            // Given: a sink that records its opens, cuts and writes, and a transport whose GetObject records the calls
+            // made so far and writes its body's 60 bytes at its sink's position 0, as the SDK transport does
             val calls = mutableListOf<String>()
             val sink = object : DownloadSink {
                 override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) {
@@ -208,6 +208,10 @@ class EffectsTest {
                 }
 
                 override fun force() = Unit
+
+                override fun open() {
+                    calls += "open"
+                }
             }
             val response = ObjectResponse(206, "\"pin\"", null, 60, ContentRange(40, 99, 100), null, null, emptyMap())
             val transport = FakeTransport().apply {
@@ -221,8 +225,9 @@ class EffectsTest {
             // When: an attempt resumes with 40 bytes kept
             val outcome = perform(attempt(testGet(sink = sink, from = 40), transport))
 
-            // Then: the sink was cut to 40 bytes before the request, and the body's first byte went at byte 40
-            calls shouldBe listOf("truncate 40", "get", "write 40")
+            // Then: the sink was opened, so a partial file is made and a refusal comes before the request (spike S13),
+            // then cut to 40 bytes, and the body's first byte went at byte 40
+            calls shouldBe listOf("open", "truncate 40", "get", "write 40")
             outcome shouldBe EffectOutcome.Attempted(AttemptOutcome.Get(GetOutcome(response, 60)))
         }
 

@@ -15,6 +15,10 @@
 package com.amplifyframework.storage.s3.client
 
 import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.system.Os
+import android.system.OsConstants
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import aws.sdk.kotlin.services.s3.S3Client
@@ -38,8 +42,10 @@ import org.junit.runner.RunWith
 /**
  * downloadFile against the test backend's bucket, signed as the guest, into a directory of the test's own: the stored
  * object, a closed range, a file there replaced, a pause and a resume, a missing directory, and the app's external
- * files directory, a volume of its own, where the partial beside the local file is renamed in place (spike S13). A
- * pause that the download outruns skips its test. Every object a test stores is under its own TestPrefix.
+ * files directory, a volume of its own, where the partial beside the local file is renamed in place (spike S13); a
+ * name over 255 bytes there, and from API 30 a name Pictures doesn't take, each refused before any request. A pause
+ * that the download outruns skips its test, and so does the Pictures test where Pictures refuses this APK's writes.
+ * Every object a test stores is under its own TestPrefix.
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(AndroidJUnit4::class)
@@ -212,6 +218,66 @@ class DownloadFileInstrumentationTest : S3DeviceTestBase() {
         } finally {
             target.deleteRecursively()
         }
+    }
+
+    /**
+     * A local file whose name is over 255 bytes fails with the local file's error before any request, in the app's
+     * external files directory too, where FUSE-BPF answers it with ENOENT from API 34 (spike S13, 1d).
+     */
+    @Test
+    fun downloadFileWithANameOver255BytesFailsWithLocalFile() = deviceTest {
+        // Given: the app's external files directory, when the device has one mounted, a directory of the test's own in
+        // it, a key under a new prefix, never stored, and a local file whose name is 256 bytes
+        val external = context.getExternalFilesDir(null)
+        assumeTrue("The device has no external files directory mounted.", external != null)
+        val target = File(checkNotNull(external), "s3-client-download-${UUID.randomUUID()}").apply { mkdirs() }
+        val client = IntegClients.client()
+        val key = TestPrefix.create().key("long.bin")
+        val local = File(target, "a".repeat(252) + ".bin")
+
+        try {
+            // When
+            val result = client.downloadFile(S3Path.fromString(key), local).result()
+
+            // Then: the name's own error, never a missing key's, so nothing was sent, and nothing was made
+            result.errorOrFail<AmplifyS3LocalFileException>().message shouldBe
+                "The local file's name or path is longer than the file system allows."
+            target.list().orEmpty().toList() shouldBe emptyList()
+        } finally {
+            target.deleteRecursively()
+        }
+    }
+
+    /**
+     * From API 30, a local file in Pictures whose name isn't an image's fails with the refused name's error before any
+     * request, and leaves nothing there (spike S13, 1a). This test APK targets API 24, so from API 30 MediaProvider
+     * takes it for a legacy app, which without a storage permission may not write to Pictures, and with one is held to
+     * no media type: Pictures refuses it first, and the test skips. An app targeting API 30 or later, such as the
+     * validation app, runs the real check.
+     */
+    @Test
+    fun downloadFileToPicturesWithANonImageNameFailsWithLocalFile() = deviceTest {
+        // Given: API 30 or later, where MediaProvider decides the names Pictures takes, and a Pictures that takes this
+        // APK's writes; a key under a new prefix, never stored; and a local file in Pictures, named for this test,
+        // with a .txt extension
+        assumeTrue("Pictures takes any name below API 30.", Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+        @Suppress("DEPRECATION")
+        val pictures = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        val writable = runCatching { Os.access(pictures.path, OsConstants.W_OK or OsConstants.X_OK) }
+        assumeTrue("Pictures doesn't accept this APK's writes.", writable.getOrDefault(false))
+        val client = IntegClients.client()
+        val key = TestPrefix.create().key("notes.txt")
+        val stem = "s3-client-download-${UUID.randomUUID()}"
+        val local = File(pictures, "$stem.txt")
+
+        // When
+        val result = client.downloadFile(S3Path.fromString(key), local).result()
+
+        // Then: the refused name's error, never a missing key's or the directory's, so the partial's open refused it
+        // and nothing was sent; neither the local file nor its partial, which carries its stem, is there
+        result.errorOrFail<AmplifyS3LocalFileException>().message shouldBe
+            "The local file's folder doesn't accept a file with this name."
+        pictures.list().orEmpty().filter { stem in it } shouldBe emptyList()
     }
 
     // Pauses once bytes have arrived, and returns the snapshot once paused; skips the test when the download finishes
