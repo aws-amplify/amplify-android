@@ -24,6 +24,12 @@ apply(from = rootProject.file("configuration/checkstyle.gradle"))
 
 android {
     namespace = "com.amplifyframework.storage.s3.client"
+
+    // The user-agent assertion that the unit and device tests share.
+    sourceSets {
+        getByName("test").kotlin.directories += "src/sharedTest/kotlin"
+        getByName("androidTest").kotlin.directories += "src/sharedTest/kotlin"
+    }
 }
 
 dependencies {
@@ -35,10 +41,13 @@ dependencies {
 
     // implementation: used only inside the module.
     implementation(libs.androidx.annotation)
+    implementation(project(":foundation-bridge"))
     implementation(libs.kotlin.serializationJson)
 
-    // testImplementation: JVM unit tests.
+    // testImplementation: JVM unit tests; Robolectric for the tests that build an SDK client or need a real Context.
     testImplementation(libs.bundles.test.unit)
+    testImplementation(libs.bundles.test.unit.android)
+    testImplementation(libs.test.kotlin.reflection)
     testImplementation(project(":testutils"))
 
     // androidTestImplementation: device tests only, so the published module never depends on :core.

@@ -14,41 +14,18 @@
  */
 package com.amplifyframework.storage.s3.client
 
-import android.content.Context
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
-import com.amplifyframework.foundation.credentials.AwsCredentials
-import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
-import io.mockk.mockk
 import kotlin.time.Duration.Companion.seconds
 import org.junit.Test
 
 /**
- * What PR 01's shells do without a client instance, as Swift's shell tests check. From PR 03, when the constructor
- * works, each stubbed API gets its own `shells/<Api>ShellTest.kt`, which that API's PR deletes.
+ * What PR 01's value types do before any API uses them, as Swift's shell tests check. Each stubbed API has its own
+ * `shells/<Api>ShellTest.kt`, which that API's PR deletes.
  */
 @OptIn(ExperimentalAmplifyApi::class)
 class ShellTest {
-
-    @Test
-    fun `the constructor fails as not implemented before it builds the SDK client`() {
-        // Given: a configuration and options that later PRs validate
-        val context = mockk<Context>()
-
-        // When
-        val error = shouldThrow<AmplifyS3UnknownException> {
-            AmplifyS3Client(
-                context,
-                { AwsCredentials.Static("AKIDEXAMPLE", "secret") },
-                AmplifyS3ClientConfiguration("us-east-1", "my-app-bucket")
-            )
-        }
-
-        // Then
-        error.message shouldBe "AmplifyS3Client is not implemented yet."
-        error.recoverySuggestion shouldBe "Do not use this API until it is implemented."
-    }
 
     @Test
     fun `value types build without validating`() {

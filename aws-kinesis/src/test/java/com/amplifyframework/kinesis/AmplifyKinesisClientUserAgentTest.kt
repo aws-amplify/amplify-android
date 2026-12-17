@@ -17,13 +17,10 @@ package com.amplifyframework.kinesis
 import aws.sdk.kotlin.services.kinesis.KinesisClient
 import aws.smithy.kotlin.runtime.auth.awscredentials.Credentials
 import aws.smithy.kotlin.runtime.auth.awscredentials.CredentialsProvider
-import aws.smithy.kotlin.runtime.client.ProtocolRequestInterceptorContext
 import aws.smithy.kotlin.runtime.collections.Attributes
-import aws.smithy.kotlin.runtime.http.interceptors.HttpInterceptor
-import aws.smithy.kotlin.runtime.http.request.HttpRequest
 import com.amplifyframework.foundation.useragent.AmplifyUserAgentInterceptor
 import io.kotest.matchers.nulls.shouldNotBeNull
-import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -34,7 +31,7 @@ class AmplifyKinesisClientUserAgentTest {
 
     @Test
     fun `user agent header contains kinesis and amplify metadata`() = runTest {
-        var capturedUserAgent: String? = null
+        val engine = UserAgentCapturingEngine()
 
         val kinesisClient = KinesisClient {
             region = "us-east-1"
@@ -42,15 +39,7 @@ class AmplifyKinesisClientUserAgentTest {
                 override suspend fun resolve(attributes: Attributes) = Credentials("fake-access-key", "fake-secret-key")
             }
             interceptors += AmplifyUserAgentInterceptor("amplify-kinesis", BuildConfig.VERSION_NAME)
-            interceptors += object : HttpInterceptor {
-                override suspend fun modifyBeforeTransmit(
-                    context: ProtocolRequestInterceptorContext<Any, HttpRequest>
-                ): HttpRequest {
-                    capturedUserAgent = context.protocolRequest.headers["User-Agent"]
-                    // Throw to short-circuit the actual HTTP call
-                    throw CapturedUserAgentException()
-                }
-            }
+            httpClient = engine
         }
 
         val request = aws.sdk.kotlin.services.kinesis.model.PutRecordsRequest {
@@ -65,13 +54,15 @@ class AmplifyKinesisClientUserAgentTest {
         try {
             kinesisClient.putRecords(request)
         } catch (_: Exception) {
-            // Expected — interceptor throws to avoid network call
+            // Expected: the engine fails the call after capturing the header
+        } finally {
+            kinesisClient.close()
+            engine.close()
         }
 
-        capturedUserAgent.shouldNotBeNull()
-        capturedUserAgent shouldContain "lib/amplify-android#${BuildConfig.VERSION_NAME}"
-        capturedUserAgent shouldContain "md/amplify-kinesis#${BuildConfig.VERSION_NAME}"
+        // The SDK appends its metrics token (m/...) after the Amplify tokens; each must stay a token of its own
+        val tokens = engine.userAgent.shouldNotBeNull().userAgentTokens()
+        tokens.filter { it.startsWith("lib/") } shouldBe listOf("lib/amplify-android#${BuildConfig.VERSION_NAME}")
+        tokens.count { it == "md/amplify-kinesis#${BuildConfig.VERSION_NAME}" } shouldBe 1
     }
-
-    private class CapturedUserAgentException : RuntimeException("User-Agent captured")
 }

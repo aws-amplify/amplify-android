@@ -22,10 +22,10 @@ import com.amplifyframework.storage.s3.client.S3Item
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 
-// PR 01 shell; the copy PR replaces this file's body.
+// PR 01 shell; the copy PR replaces the body inside request, which checks first that the client is open.
 @Suppress("UNUSED_PARAMETER")
 internal suspend fun AmplifyS3Client.copyShell(
     source: S3Path,
     destination: S3Path,
     options: S3CopyOptions
-): Result<S3Item, AmplifyS3Exception> = Result.Failure(notYetImplemented("copy"))
+): Result<S3Item, AmplifyS3Exception> = core.request { throw notYetImplemented("copy") }

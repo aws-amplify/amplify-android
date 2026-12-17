@@ -56,7 +56,7 @@ public class AmplifyS3ClientJavaTest {
     private final AwsCredentialsProvider<AwsCredentials> credentials =
         (Continuation<? super AwsCredentials> continuation) -> new AwsCredentials.Static("AKIDEXAMPLE", "secret");
 
-    // AGP's unit-test android.jar keeps constructors, so this is a Context the PR 01 shells never touch.
+    // AGP's unit-test android.jar keeps constructors, so this is a Context a refused constructor never touches.
     private final Context context = new ContextWrapper(null);
 
     /** The configuration builds through its constructors and both builders, and compares by value. */
@@ -334,11 +334,11 @@ public class AmplifyS3ClientJavaTest {
 
     /**
      * The constructor's error is a checked AmplifyS3Exception, caught here without a lambda, so javac fails this file
-     * if the constructors stop declaring it; in PR 01 it is "not implemented".
+     * if the constructors stop declaring it; an empty region fails before the client reads the context.
      */
     @Test
     public void constructorThrowsTheTypedCheckedException() {
-        AmplifyS3ClientConfiguration configuration = new AmplifyS3ClientConfiguration("us-east-1", "my-app-bucket");
+        AmplifyS3ClientConfiguration configuration = new AmplifyS3ClientConfiguration("", "my-app-bucket");
         AmplifyS3Exception threeArguments = null;
         AmplifyS3Exception fourArguments = null;
 
@@ -355,9 +355,9 @@ public class AmplifyS3ClientJavaTest {
             fourArguments = error;
         }
 
-        assertTrue(threeArguments instanceof AmplifyS3UnknownException);
-        assertTrue(fourArguments instanceof AmplifyS3UnknownException);
-        assertEquals("AmplifyS3Client is not implemented yet.", threeArguments.getMessage());
+        assertTrue(threeArguments instanceof AmplifyS3ValidationException);
+        assertTrue(fourArguments instanceof AmplifyS3ValidationException);
+        assertEquals("The region is empty or blank.", threeArguments.getMessage());
         assertEquals(threeArguments.getMessage(), fourArguments.getMessage());
         assertFalse(threeArguments.getRecoverySuggestion().isEmpty());
     }

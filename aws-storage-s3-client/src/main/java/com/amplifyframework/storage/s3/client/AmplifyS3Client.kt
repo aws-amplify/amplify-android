@@ -34,7 +34,9 @@ import com.amplifyframework.storage.s3.client.internal.api.removeManyShell
 import com.amplifyframework.storage.s3.client.internal.api.removeShell
 import com.amplifyframework.storage.s3.client.internal.api.uploadDataShell
 import com.amplifyframework.storage.s3.client.internal.api.uploadFileShell
-import com.amplifyframework.storage.s3.client.internal.buildBaseS3Client
+import com.amplifyframework.storage.s3.client.internal.client.ClientCore
+import com.amplifyframework.storage.s3.client.internal.client.ClientDependencies
+import com.amplifyframework.storage.s3.client.internal.createClient
 import java.io.File
 
 /**
@@ -45,32 +47,51 @@ import java.io.File
  * that has saved transfers in the background, so they resume. Create the clients an app transfers with in
  * `Application.onCreate` and keep them referenced, so work WorkManager resumes after a process death finds their
  * credentials: a client the GC collects counts as closed.
- *
- * @param context Any context; the client keeps only its application context.
- * @param credentialsProvider Signs every request unless `configureClient` replaces it; must be safe to call
- *   concurrently and must not block, since it can run on the main thread. Any failure of it, even its own
- *   `CancellationException` while the operation isn't cancelled, is [AmplifyS3CredentialsException].
- * @param clientConfiguration The default bucket and region, and the buckets [S3Bucket.fromOutputs] names.
- * @param options Client tuning; every field has a default.
- * @throws AmplifyS3ValidationException for an invalid configuration value or option (checked in the documented order),
- *   or a `configureClient` that changes the region or turns on acceleration.
- * @throws AmplifyS3ConfigurationException if the S3 SDK client cannot be built.
  */
 @ExperimentalAmplifyApi
-class AmplifyS3Client
-@Throws(AmplifyS3Exception::class)
-@JvmOverloads
-constructor(
+class AmplifyS3Client internal constructor(
     context: Context,
     credentialsProvider: AwsCredentialsProvider<AwsCredentials>,
     clientConfiguration: AmplifyS3ClientConfiguration,
-    options: AmplifyS3ClientOptions = AmplifyS3ClientOptions.defaults()
+    options: AmplifyS3ClientOptions,
+    // Tests pass their own engine, registry, directory and logger.
+    dependencies: ClientDependencies
 ) {
+    /**
+     * Creates a client for [clientConfiguration]'s default bucket and region.
+     *
+     * @param context Any context; the client keeps only its application context.
+     * @param credentialsProvider Signs every request unless `configureClient` replaces it; must be safe to call
+     *   concurrently and must not block, since it can run on the main thread. Any failure of it, even its own
+     *   `CancellationException` while the operation isn't cancelled, is [AmplifyS3CredentialsException].
+     * @param clientConfiguration The default bucket and region, and the buckets [S3Bucket.fromOutputs] names.
+     * @param options Client tuning; every field has a default.
+     * @throws AmplifyS3ValidationException for an invalid configuration value or option (checked in the documented
+     *   order), or a `configureClient` that changes the region or turns on acceleration.
+     * @throws AmplifyS3ConfigurationException if the S3 SDK client cannot be built.
+     */
+    @Throws(AmplifyS3Exception::class)
+    @JvmOverloads
+    constructor(
+        context: Context,
+        credentialsProvider: AwsCredentialsProvider<AwsCredentials>,
+        clientConfiguration: AmplifyS3ClientConfiguration,
+        options: AmplifyS3ClientOptions = AmplifyS3ClientOptions.defaults()
+    ) : this(context, credentialsProvider, clientConfiguration, options, ClientDependencies())
+
     /**
      * The SDK client for `clientConfiguration.region`, with `configureClient` applied. [close] doesn't close it; the
      * client's own requests use copies of it (`withConfig`), so close it at most once, and only when done with it.
      */
-    val s3Client: S3Client = buildBaseS3Client(context, credentialsProvider, clientConfiguration, options)
+    val s3Client: S3Client
+
+    internal val core: ClientCore
+
+    init {
+        val parts = createClient(context, credentialsProvider, clientConfiguration, options, dependencies)
+        s3Client = parts.s3Client
+        core = parts.core
+    }
 
     /**
      * Uploads [local], an absolute path, to [path]; returns at once and never fails at the call: every error comes
