@@ -31,14 +31,19 @@ import com.amplifyframework.foundation.credentials.AwsCredentials
 import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
+import com.amplifyframework.storage.s3.client.IdentityIdProvider
+import com.amplifyframework.storage.s3.client.S3Path
+import com.amplifyframework.storage.s3.client.internal.client.pathResolver
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.S3Call
+import com.amplifyframework.storage.s3.client.support.javaNull
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testCredentials
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
@@ -59,10 +64,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 /**
- * The privacy suite (D25): for every error source in [sources], no key, identity ID, presigned-URL parameter, local
- * path or foreign message reaches an error's message, recovery suggestion, `toString()` or stack trace, except that the
- * app's own provider's throwable stays the cause and prints in the stack trace as the provider wrote it (D25 (2)). A PR
- * that adds an error source adds its rows to [sources].
+ * The privacy suite (D25): for every error source in [sources], SDK calls and path resolution, no key, identity ID,
+ * presigned-URL parameter, local path or foreign message reaches an error's message, recovery suggestion, `toString()`
+ * or stack trace, except that the app's own provider's throwable stays the cause, so the stack trace, and only the
+ * stack trace, prints its message as the provider wrote it (D25 (2)). A PR that adds an error source adds its rows to
+ * [sources].
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -86,14 +92,20 @@ class ErrorPrivacyTest {
     // What no rendering of any error may hold, besides each source's own foreign text.
     private val secrets = listOf(key, identityId, "X-Amz-", localPath, "arn:aws", "123456789012")
 
+    /** What an error's cause must be: none, for the client's own errors; a [RedactedCause]; or the raw throwable. */
+    private enum class Cause { NONE, REDACTED, RAW }
+
     /**
-     * One error source: how its error comes about, the foreign text the error underneath holds, and whether that
-     * holds a whole secret too.
+     * One error source: how its error comes about, the foreign text the error underneath holds, whether that holds a
+     * whole secret too, and what its [cause] must be. The client's own errors have nothing underneath ([Cause.NONE]):
+     * [foreign] is then null, and [given] is what the client was given as it resolved, such as the key.
      */
     private class Source(
         val name: String,
-        val foreign: String,
+        val foreign: String?,
         val holdsSecret: Boolean = true,
+        val cause: Cause = Cause.REDACTED,
+        val given: () -> List<String> = { emptyList() },
         val error: suspend () -> AmplifyS3Exception
     )
 
@@ -123,6 +135,30 @@ class ErrorPrivacyTest {
                 override suspend fun resolve(attributes: Attributes): Credentials = throw failure
             }
         }
+    }
+
+    // A failure to resolve [path] for an operation of a client whose identity ID provider is [provider].
+    private suspend fun resolution(
+        path: S3Path,
+        provider: IdentityIdProvider? = IdentityIdProvider { identityId }
+    ): AmplifyS3Exception {
+        val client = testClient(options = AmplifyS3ClientOptions { identityIdProvider = provider })
+        return shouldThrow<AmplifyS3Exception> { client.core.context.pathResolver().key(path) }
+    }
+
+    // An invalid string path, which the error must not show.
+    private fun stringPath(name: String, path: String) =
+        Source(name, null, cause = Cause.NONE, given = { listOf(path) }) { resolution(S3Path.fromString(path)) }
+
+    // An identity path whose function returns what [build] makes of the identity ID, null included, as Java code can;
+    // the error must show neither the identity ID the function was given nor the key it built.
+    private fun identityPath(name: String, build: (identityId: String) -> String?): Source {
+        val seen = mutableListOf<String>()
+        val function = { identityId: String -> build(identityId).also { seen += listOfNotNull(identityId, it) } }
+
+        @Suppress("UNCHECKED_CAST")
+        val path = S3Path.fromIdentityId(function as (identityId: String) -> String)
+        return Source(name, null, cause = Cause.NONE, given = { seen.filter { it.isNotEmpty() } }) { resolution(path) }
     }
 
     private val sources = listOf(
@@ -182,7 +218,12 @@ class ErrorPrivacyTest {
         Source("a success body the SDK can't read, which starts the key", "<<pri", holdsSecret = false) {
             failure(S3Call.LIST) { s3Response(200, "<<$key") }
         },
-        Source("the app's credentials provider failing during a request", "The session expired.", false) {
+        Source(
+            "the app's credentials provider failing during a request",
+            "The session expired.",
+            holdsSecret = false,
+            cause = Cause.RAW
+        ) {
             failure(credentials = AwsCredentialsProvider { throw IllegalStateException("The session expired.") }) {
                 s3Response(200)
             }
@@ -206,6 +247,55 @@ class ErrorPrivacyTest {
             failure(options = replacedProvider(IllegalStateException("Can't read $localPath/credentials"))) {
                 s3Response(200)
             }
+        },
+        // Path resolution: the client's own errors, and the app's identity ID provider's and path function's failures.
+        stringPath("a key with a \"..\" segment", "private/$identityId/../photo.jpg"),
+        identityPath("an identity path whose key has a \".\" segment") { "private/$it/./photo.jpg" },
+        stringPath("a key over 1,024 bytes", key + "a".repeat(1_024)),
+        identityPath("an identity path whose key is over 1,024 bytes") { "private/$it/photo.jpg" + "a".repeat(1_024) },
+        stringPath("a key that starts with \"/\"", "/$key"),
+        identityPath("an identity path whose key starts with \"/\"") { "/private/$it/photo.jpg" },
+        stringPath("a key with an unpaired surrogate", "private/$identityId/photo\uD800.jpg"),
+        identityPath("an identity path whose key has an unpaired surrogate") { "private/$it/photo\uDC00.jpg" },
+        identityPath("an identity path that builds an empty key from the identity ID") { "" },
+        identityPath("an identity path whose function returns null, as Java code can") { null },
+        Source("an identity path whose function throws, naming the identity ID", "No folder for") {
+            resolution(S3Path.fromIdentityId { throw IllegalStateException("No folder for $it") })
+        },
+        Source(
+            "an identity path on a client with no identity ID provider",
+            foreign = null,
+            holdsSecret = false,
+            cause = Cause.NONE
+        ) {
+            resolution(S3Path.fromIdentityId { "private/$it/photo.jpg" }, provider = null)
+        },
+        Source(
+            "the app's identity ID provider failing",
+            "The session expired.",
+            holdsSecret = false,
+            cause = Cause.RAW
+        ) {
+            resolution(
+                S3Path.fromIdentityId { "private/$it/photo.jpg" },
+                provider = IdentityIdProvider { throw IllegalStateException("The session expired.") }
+            )
+        },
+        Source(
+            "the app's identity ID provider returning an empty ID",
+            foreign = null,
+            holdsSecret = false,
+            cause = Cause.NONE
+        ) {
+            resolution(S3Path.fromIdentityId { "private/$it/photo.jpg" }, provider = IdentityIdProvider { "" })
+        },
+        Source(
+            "the app's identity ID provider returning null, as Java code can",
+            foreign = null,
+            holdsSecret = false,
+            cause = Cause.NONE
+        ) {
+            resolution(S3Path.fromIdentityId { "private/$it/photo.jpg" }, provider = IdentityIdProvider { javaNull() })
         }
     )
 
@@ -217,9 +307,10 @@ class ErrorPrivacyTest {
                 // When
                 val error = source.error()
 
-                // Then: no rendering holds a secret or the foreign text; every cause is a surrogate, except the app's
-                // own provider's throwable, which stays the cause as it is (D25 (2)), so the stack trace prints its
-                // message, and holds no secret here
+                // Then: no rendering holds a secret, the foreign text or what the client was given; the client's own
+                // errors have no cause, and every other cause is a surrogate, except the app's own provider's
+                // throwable, which stays the cause as it is (D25 (2)), so only the stack trace prints its message,
+                // which holds no secret here
                 withClue(source.name) {
                     val renderings = listOf(
                         error.message.orEmpty(),
@@ -229,33 +320,49 @@ class ErrorPrivacyTest {
                         error.stackTraceToString()
                     )
                     secrets.forEach { secret -> renderings.forEach { it shouldNotContain secret } }
-                    val raw = error.cause !is RedactedCause
-                    if (raw) {
-                        error.cause.shouldBeInstanceOf<IllegalStateException>()
-                        error.stackTraceToString() shouldContain source.foreign
-                    } else {
-                        renderings.forEach { it shouldNotContain source.foreign }
-                        generateSequence(error.cause) { it.cause }.forEach { it.shouldBeInstanceOf<RedactedCause>() }
+                    val cause = error.cause
+                    when (source.cause) {
+                        Cause.NONE -> {
+                            cause.shouldBeNull()
+                            source.given().forEach { given -> renderings.forEach { it shouldNotContain given } }
+                        }
+                        Cause.REDACTED -> {
+                            cause.shouldBeInstanceOf<RedactedCause>()
+                            renderings.forEach { it shouldNotContain source.foreign!! }
+                            generateSequence<Throwable>(cause) { it.cause }
+                                .forEach { it.shouldBeInstanceOf<RedactedCause>() }
+                        }
+                        Cause.RAW -> {
+                            cause.shouldBeInstanceOf<IllegalStateException>()
+                            renderings.dropLast(1).forEach { it shouldNotContain source.foreign!! }
+                            error.stackTraceToString() shouldContain source.foreign!!
+                        }
                     }
                 }
             }
         }
 
     @Test
-    fun `each source's error underneath holds its foreign text and a secret, so the suite checks something`() =
+    fun `each source's error underneath, or what the client was given, holds its foreign text and a secret`() =
         runTest(timeout = 100.seconds) {
             // Given: every error source
             sources.forEach { source ->
-                // When: the error underneath is rendered, the response body the SDK kept included
+                // When: the error underneath is rendered, the response body the SDK kept included; for the client's
+                // own errors, which have none, what the client was given as it resolved
                 val error = source.error()
-                val original = (error.cause as? RedactedCause)?.original() ?: error.cause!!
-                val rendered = generateSequence(original) { it.cause }.joinToString("\n") { it.toString() } +
-                    ((original as? ServiceException)?.httpResponse?.body as? HttpBody.Bytes)?.bytes()?.decodeToString()
-                        .orEmpty()
+                val rendered = if (source.cause == Cause.NONE) {
+                    source.given().joinToString("\n")
+                } else {
+                    val original = (error.cause as? RedactedCause)?.original() ?: error.cause!!
+                    generateSequence(original) { it.cause }.joinToString("\n") { it.toString() } +
+                        ((original as? ServiceException)?.httpResponse?.body as? HttpBody.Bytes)?.bytes()
+                            ?.decodeToString()
+                            .orEmpty()
+                }
 
-                // Then: it holds the foreign text, and a secret where the source says so
+                // Then: it holds the foreign text, and a secret where the source says so, so the suite checks something
                 withClue(source.name) {
-                    rendered shouldContain source.foreign
+                    if (source.cause != Cause.NONE) rendered shouldContain source.foreign!!
                     secrets.any { it in rendered } shouldBe source.holdsSecret
                 }
             }
