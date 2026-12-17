@@ -85,10 +85,14 @@ internal class AppSyncSubscriber(
      * - `complete` from the service, and a clean socket close, both end the flow normally.
      */
     fun <T> subscribe(request: GraphQLRequest<T>): Flow<SubscriptionEvent<T>> = channelFlow {
+        // Resolved before connecting: a request that names an auth mode with no authorizer can never be
+        // sent, so it must not cost a handshake or be reported on events as a connection failure.
+        val candidates = authModeResolver.resolve(request)
+
         send(SubscriptionEvent.Connecting)
 
         val socket = connectedSocket()
-        val registration = Registration(request, authModeResolver.resolve(request))
+        val registration = Registration(request, candidates)
 
         // Bounds the wait for the service to acknowledge. Without it a subscription whose start message
         // is never answered stays on Connecting indefinitely: no further frames arrive, so nothing in

@@ -26,9 +26,11 @@ import com.amplifyframework.core.model.ModelOperation
 import com.amplifyframework.core.model.ModelSchema
 import com.amplifyframework.foundation.credentials.AwsCredentials
 import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.collections.shouldNotContain
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
 import io.mockk.every
 import io.mockk.mockk
 import org.junit.Test
@@ -223,8 +225,9 @@ class AppSyncAuthModeResolverTest {
     }
 
     @Test
-    fun `an override naming an unconfigured mode is ignored rather than used`() {
-        // Honouring it would mean sending an unauthorized request; falling back is the safe reading.
+    fun `an override naming an unconfigured mode fails rather than using another identity`() {
+        // Falling back would authorize the request as an identity the caller did not ask for — the
+        // service could then answer with data that identity can see and the requested one cannot.
         val resolver = AppSyncAuthModeResolver(
             AppSyncAuthorization.Multi(
                 defaultAuthMode = AppSyncAuthMode.API_KEY,
@@ -232,9 +235,31 @@ class AppSyncAuthModeResolverTest {
             )
         )
 
+        val error = shouldThrow<AppSyncProviderNotConfiguredException> {
+            resolver.resolve(modelRequest(publicRule(), authorizationType = AuthorizationType.AWS_LAMBDA))
+        }
+
+        error.message shouldContain "LAMBDA"
+    }
+
+    @Test
+    fun `an override naming a mode other than the single authorizer's fails`() {
+        val resolver =
+            AppSyncAuthModeResolver(AppSyncAuthorization.Single(AppSyncClientAuthorizer.ApiKey("da2-fakekey")))
+
+        shouldThrow<AppSyncProviderNotConfiguredException> {
+            resolver.resolve(modelRequest(authorizationType = AuthorizationType.AMAZON_COGNITO_USER_POOLS))
+        }
+    }
+
+    @Test
+    fun `an override of NONE is treated as no override`() {
+        // NONE has no client equivalent, so it cannot name an identity the caller is relying on.
+        val resolver = AppSyncAuthModeResolver(multi())
+
         resolver.modesFor(
-            modelRequest(authorizationType = AuthorizationType.AWS_LAMBDA)
-        ) shouldContainExactly listOf(AppSyncAuthMode.API_KEY)
+            modelRequest(ownerRule(), publicRule(), authorizationType = AuthorizationType.NONE)
+        ) shouldContainExactly listOf(AppSyncAuthMode.USER_POOLS, AppSyncAuthMode.API_KEY)
     }
 
     // ── AuthorizationType mapping ───────────────────────────────────────

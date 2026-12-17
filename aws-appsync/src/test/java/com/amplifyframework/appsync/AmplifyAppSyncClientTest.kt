@@ -378,14 +378,15 @@ class AmplifyAppSyncClientTest {
 
     @Test
     fun `subscribe on a closed client fails the collector`() = runTest {
-        // Deliberately a different mechanism from query/mutate: subscribe returns a cold flow, so the
-        // check belongs at collection rather than at the call that merely builds it.
+        // Delivered differently from query/mutate: subscribe returns a cold flow, so the check belongs
+        // at collection rather than at the call that merely builds it. The exception is the same, so one
+        // handler covers a closed client whichever operation found it.
         val client = client()
         client.close()
 
         val error = runCatching { client.subscribe(request()).first() }.exceptionOrNull()
 
-        error.shouldBeInstanceOf<AppSyncValidationException>()
+        error.shouldBeInstanceOf<AppSyncInvalidConfigException>()
         error.message shouldContain "closed"
     }
 
@@ -645,6 +646,16 @@ class AmplifyAppSyncClientTest {
         response.errors shouldHaveSize 1
         server.requestCount shouldBe 1
         server.awaitRequest().headers["x-api-key"] shouldBe "da2-fakekey"
+    }
+
+    @Test
+    fun `a per-request override naming an unconfigured mode fails without sending`() = runTest {
+        val error = multiAuthClient()
+            .query(modelRequest(authorizationType = AuthorizationType.AWS_IAM))
+            .shouldBeFailure().error
+
+        error.shouldBeInstanceOf<AppSyncProviderNotConfiguredException>()
+        server.requestCount shouldBe 0
     }
 
     @Test

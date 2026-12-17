@@ -16,6 +16,7 @@ package com.amplifyframework.appsync
 
 import app.cash.turbine.test
 import com.amplifyframework.api.aws.AppSyncGraphQLRequest
+import com.amplifyframework.api.aws.AuthorizationType
 import com.amplifyframework.api.aws.GsonVariablesSerializer
 import com.amplifyframework.api.graphql.GraphQLRequest
 import com.amplifyframework.api.graphql.SimpleGraphQLRequest
@@ -27,6 +28,7 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
@@ -116,7 +118,7 @@ class AppSyncSubscriberTest {
      * Mocked rather than built because a real [AppSyncGraphQLRequest] also runs selection-set
      * generation, which needs a code-generated model class.
      */
-    private fun modelRequest(): AppSyncGraphQLRequest<String> {
+    private fun modelRequest(authorizationType: AuthorizationType? = null): AppSyncGraphQLRequest<String> {
         val ownerRule = AuthRule.builder()
             .authStrategy(AuthStrategy.OWNER)
             .authProvider(AuthStrategy.OWNER.defaultAuthProvider)
@@ -138,7 +140,7 @@ class AppSyncSubscriberTest {
                 .authRules(listOf(ownerRule, publicRule))
                 .build()
             every { authRuleOperation } returns ModelOperation.READ
-            every { authorizationType } returns null
+            every { this@mockk.authorizationType } returns authorizationType
             // The owner rule means claim injection rebuilds the request; the rebuilt one only needs to
             // answer content.
             every { newBuilder() } returns mockk(relaxed = true) {
@@ -343,6 +345,18 @@ class AppSyncSubscriberTest {
             awaitItem() shouldBe SubscriptionEvent.Connecting
             awaitError().shouldBeInstanceOf<AppSyncTokenFetchException>()
         }
+    }
+
+    @Test
+    fun `an override naming an unconfigured mode fails before connecting`() = runTest {
+        // Failing on the socket would cost a handshake for a request that can never be sent, and would
+        // report the failure on events as though the connection were at fault.
+        subscriber().subscribe(modelRequest(AuthorizationType.AMAZON_COGNITO_USER_POOLS)).test {
+            awaitError().shouldBeInstanceOf<AppSyncProviderNotConfiguredException>()
+        }
+
+        coVerify(exactly = 0) { socket.connect() }
+        verify(exactly = 0) { socket.send(any()) }
     }
 
     // ── Normal completion ───────────────────────────────────────────────
