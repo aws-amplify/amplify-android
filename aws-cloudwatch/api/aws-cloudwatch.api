@@ -98,6 +98,7 @@ public abstract class com/amplifyframework/cloudwatch/FlushStrategy {
 }
 
 public final class com/amplifyframework/cloudwatch/FlushStrategy$Interval : com/amplifyframework/cloudwatch/FlushStrategy {
+	public fun <init> ()V
 	public synthetic fun <init> (JILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public synthetic fun <init> (JLkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1-UwyO8pc ()J

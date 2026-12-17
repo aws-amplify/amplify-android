@@ -25,15 +25,23 @@ env:
 jobs:
   create-rollback-branch:
     runs-on: ubuntu-latest
+    environment: publish-release
     permissions:
       id-token: write
       contents: write
     steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: Iv23lil6abCFOvhL0fxO
+          private-key: ${{ secrets.AWS_AMPLIFY_OPS_APP_PRIVATE_KEY }}
+          permission-contents: write
       - name: Checkout Source Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ format('release_v{0}', env.BRANCH_FROM) }}
-          token: ${{ secrets.GH_WORKFLOW_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
       - name: Create Rollback Branch
         run: git checkout -b ${{ env.ROLLBACK_BRANCH }}
       - name: Update Version
@@ -57,7 +65,7 @@ jobs:
       id-token: write
     steps:
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c #6.2.4
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e #6.3.2
         with:
           role-to-assume: ${{ secrets.AMPLIFY_ANDROID_RELEASE_PUBLISHER_ROLE }}
           aws-region: ${{ env.AWS_REGION }}

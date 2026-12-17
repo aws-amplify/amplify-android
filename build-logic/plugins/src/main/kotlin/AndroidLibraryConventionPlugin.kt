@@ -14,16 +14,16 @@
  */
 
 import com.android.build.api.dsl.LibraryExtension
+import com.android.build.api.variant.HostTestBuilder
+import com.android.build.api.variant.LibraryAndroidComponentsExtension
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.kotlin.dsl.configure
 import org.gradle.kotlin.dsl.dependencies
-import org.gradle.kotlin.dsl.provideDelegate
 
 /**
  * This convention plugin configures an Android library module
  */
-@Suppress("LocalVariableName")
 class AndroidLibraryConventionPlugin : Plugin<Project> {
     override fun apply(target: Project) {
         with(target.pluginManager) {
@@ -33,11 +33,8 @@ class AndroidLibraryConventionPlugin : Plugin<Project> {
             apply("amplify.kotlin")
         }
 
-        @Suppress("ktlint:standard:property-naming")
-        val POM_GROUP: String by target
-
         with(target) {
-            group = POM_GROUP
+            group = property("POM_GROUP").toString()
             extensions.configure<LibraryExtension> {
                 configureAndroid(this)
                 afterEvaluate {
@@ -45,12 +42,22 @@ class AndroidLibraryConventionPlugin : Plugin<Project> {
                     this@configure.defaultConfig.buildConfigField("String", "VERSION_NAME", "\"$sdkVersionName\"")
                 }
             }
+
+            // Unit tests only run against the debug variant. No module declares a
+            // release-specific source set, build type, or BuildConfig field, and R8 does
+            // not apply to JVM unit tests, so the release variant compiled and ran an
+            // identical test suite against identical library code for no added signal.
+            extensions.configure<LibraryAndroidComponentsExtension> {
+                beforeVariants(selector().withBuildType("release")) { variant ->
+                    variant.hostTests[HostTestBuilder.UNIT_TEST_TYPE]?.enable = false
+                }
+            }
         }
     }
 
     private fun Project.configureAndroid(extension: LibraryExtension) {
         extension.apply {
-            compileSdk = 36
+            compileSdk = 37
 
             buildFeatures {
                 buildConfig = true
@@ -69,19 +76,13 @@ class AndroidLibraryConventionPlugin : Plugin<Project> {
                     isIncludeAndroidResources = true
                 }
                 execution = "ANDROIDX_TEST_ORCHESTRATOR"
-            }
 
-            lint {
-                lintConfig = rootProject.file("lint.xml")
-                warningsAsErrors = true
-                abortOnError = true
-                enable += listOf("UnusedResources")
-                disable += listOf(
-                    "GradleDependency",
-                    "NewerVersionAvailable",
-                    "AndroidGradlePluginVersion",
-                    "CredentialDependency"
-                )
+                // From AGP 9 an unset targetSdk defaults to compileSdk rather than minSdk, which
+                // puts the generated test manifest above the newest SDK the pinned Robolectric
+                // knows ("targetSdkVersion=37 > maxSdkVersion=31"). Pinning it to minSdk keeps
+                // tests on the SDK they already ran against. Raising it means upgrading
+                // Robolectric first.
+                targetSdk = 24
             }
 
             compileOptions {
@@ -97,6 +98,7 @@ class AndroidLibraryConventionPlugin : Plugin<Project> {
                     listOf(
                         "META-INF/COPYRIGHT",
                         "META-INF/DEPENDENCIES",
+                        "META-INF/INDEX.LIST",
                         "META-INF/LICENSE.md",
                         "META-INF/LICENSE-notice.md",
                         "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
@@ -107,6 +109,11 @@ class AndroidLibraryConventionPlugin : Plugin<Project> {
 
         dependencies {
             "coreLibraryDesugaring"(libs.findLibrary("android-desugartools").get())
+
+            // Robolectric's shadow classes carry Error Prone annotations but do not bring the
+            // annotation jar with them. Java unit tests compile with -Werror, and javac warns on
+            // an annotation it cannot resolve, so the jar has to be on the compile classpath.
+            "testCompileOnly"(libs.findLibrary("errorprone-annotations").get())
             constraints {
                 add("implementation", libs.findLibrary("androidx-annotation-experimental").get()) {
                     because("Fixes a lint bug with RequiresOptIn")

@@ -168,10 +168,11 @@ internal object AuthenticationCognitoActions : AuthenticationActions {
 
     override fun initiateSignOutAction(
         event: AuthenticationEvent.EventType.SignOutRequested,
-        signedInData: SignedInData?
+        stateSignedInData: SignedInData?
     ) = Action<AuthEnvironment>("InitSignOut") { id, dispatcher ->
         logger.verbose("$id Starting execution")
 
+        val signedInData = stateSignedInData?.let { latestSignedInData(it) }
         val evt = when {
             signedInData != null && signedInData.signInMethod is SignInMethod.HostedUI -> {
                 SignOutEvent(SignOutEvent.EventType.InvokeHostedUISignOut(event.signOutData, signedInData))
@@ -196,5 +197,17 @@ internal object AuthenticationCognitoActions : AuthenticationActions {
         }
         logger.verbose("$id Sending event ${evt.type}")
         dispatcher.send(evt)
+    }
+
+    // AuthenticationState.SignedIn keeps the tokens from sign-in; a refresh only updates the credential store.
+    // Sign out must use the stored tokens so GlobalSignOut and RevokeToken don't send expired or rotated ones.
+    private suspend fun AuthEnvironment.latestSignedInData(stateSignedInData: SignedInData): SignedInData {
+        val stored = try {
+            credentialStoreClient.loadCredentials(CredentialType.Amplify) as? AmplifyCredential.UserPoolTypeCredential
+        } catch (e: Exception) {
+            logger.warn("Failed to load stored credentials for sign out, using cached tokens.", e)
+            null
+        }
+        return stored?.signedInData?.takeIf { it.userId == stateSignedInData.userId } ?: stateSignedInData
     }
 }

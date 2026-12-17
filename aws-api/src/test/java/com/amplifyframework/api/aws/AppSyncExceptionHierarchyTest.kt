@@ -18,6 +18,7 @@ import com.amplifyframework.api.ApiException
 import com.amplifyframework.api.ApiException.ApiAuthException
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.kotest.matchers.types.shouldNotBeInstanceOf
 import org.junit.Test
 
 /**
@@ -66,13 +67,13 @@ class AppSyncExceptionHierarchyTest {
     @Test
     fun `AppSyncAuthException is not AppSyncException`() {
         val auth = AppSyncTokenFetchException("msg", null, "recovery")
-        (auth is AppSyncException) shouldBe false
+        auth.shouldNotBeInstanceOf<AppSyncException>()
     }
 
     @Test
     fun `AppSyncException is not ApiAuthException`() {
         val ex = AppSyncNetworkException("msg", RuntimeException(), "recovery")
-        (ex is ApiAuthException) shouldBe false
+        ex.shouldNotBeInstanceOf<ApiAuthException>()
     }
 
     @Test
