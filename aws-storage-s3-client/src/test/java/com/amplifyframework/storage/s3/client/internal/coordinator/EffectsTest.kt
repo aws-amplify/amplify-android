@@ -20,6 +20,7 @@ import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
 import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
+import com.amplifyframework.storage.s3.client.S3ByteRange
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
@@ -32,9 +33,11 @@ import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellat
 import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ContentRange
+import com.amplifyframework.storage.s3.client.internal.transport.DataSink
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
+import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ListPartsRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
@@ -44,17 +47,23 @@ import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.UploadSourceErrors
 import com.amplifyframework.storage.s3.client.support.Answer
+import com.amplifyframework.storage.s3.client.support.ETAG_1
+import com.amplifyframework.storage.s3.client.support.ETAG_2
 import com.amplifyframework.storage.s3.client.support.FakeTransport
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.LIST_PARTS
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
+import com.amplifyframework.storage.s3.client.support.objectBytes
+import com.amplifyframework.storage.s3.client.support.partialObject
 import com.amplifyframework.storage.s3.client.support.photos
 import com.amplifyframework.storage.s3.client.support.returning
+import com.amplifyframework.storage.s3.client.support.serves
 import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.storage.s3.client.support.testGet
 import com.amplifyframework.storage.s3.client.support.testPut
 import com.amplifyframework.storage.s3.client.support.throwing
+import com.amplifyframework.storage.s3.client.support.wholeObject
 import io.kotest.assertions.withClue
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -206,6 +215,59 @@ class EffectsTest {
             // Then: the sink was cut to 40 bytes before the request, and the body's first byte went at byte 40
             calls shouldBe listOf("truncate 40", "get", "write 40")
             outcome shouldBe EffectOutcome.Attempted(AttemptOutcome.Get(GetOutcome(response, 60)))
+        }
+
+    @Test
+    fun `a download attempt's sink puts its body where its response does, and writes nothing it doesn't take`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a transfer's sink holding 400 bytes of a pinned 1,000-byte object, and resumed attempts that S3
+            // answers with the rest, an endpoint with the whole object, from another byte, and with another version;
+            // and a resumed attempt of bytes 0 to 999, which hold at most 1,000 bytes, that an endpoint answers with a
+            // 206 without Content-Range whose 5,000 bytes would run past them
+            val object1000 = objectBytes(1_000)
+            val other = objectBytes(1_000, seed = 9)
+            val resumed = AttemptRequest.Get(
+                GetRequest(target, S3ByteRange.From(400), ETAG_1),
+                DataSink(),
+                from = 400,
+                expected = null,
+                wholeObject = true
+            )
+            val ranged = resumed.copy(
+                request = GetRequest(target, S3ByteRange.Closed(400, 999), ETAG_1),
+                expected = 600,
+                wholeObject = false,
+                limit = 1_000
+            )
+            val runsOn = partialObject(400, 999, 1_000).copy(contentRange = null, contentLength = 5_000)
+            val cases = listOf(
+                Triple(resumed, partialObject(400, 999, 1_000), object1000.copyOfRange(400, 1_000)),
+                Triple(resumed, wholeObject(1_000), object1000),
+                Triple(resumed, partialObject(350, 999, 1_000), other.copyOfRange(350, 1_000)),
+                Triple(resumed, partialObject(400, 999, 1_000, eTag = ETAG_2), other.copyOfRange(400, 1_000)),
+                Triple(ranged, runsOn, objectBytes(5_000, seed = 9))
+            )
+
+            // When: each body goes through an attempt that kept the 400 bytes, and the sink is cut to its data
+            val results = cases.map { (request, response, body) ->
+                val sink = DataSink().apply {
+                    reserve(1_000)
+                    write(0, object1000, 0, 400)
+                }
+                val transport = FakeTransport().apply { script(GET, serves(response, body)) }
+                perform(attempt(request.copy(sink = sink), transport))
+                sink.force()
+                sink.data
+            }
+
+            // Then: the rest went on after the kept bytes, and the whole object over them from its byte 0, both making
+            // the object; the other start's, the other version's and the longer body's wrote nothing, so the kept
+            // bytes stand
+            results[0] shouldBe object1000
+            results[1] shouldBe object1000
+            results[2] shouldBe object1000.copyOf(400)
+            results[3] shouldBe object1000.copyOf(400)
+            results[4] shouldBe object1000.copyOf(400)
         }
 
     @Test

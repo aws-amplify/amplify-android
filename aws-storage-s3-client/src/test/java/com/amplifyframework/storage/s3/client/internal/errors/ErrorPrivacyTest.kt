@@ -39,10 +39,12 @@ import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
+import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3Bucket
 import com.amplifyframework.storage.s3.client.S3BucketInfo
+import com.amplifyframework.storage.s3.client.S3ByteRange
 import com.amplifyframework.storage.s3.client.S3CopyOptions
 import com.amplifyframework.storage.s3.client.S3DownloadDataResult
 import com.amplifyframework.storage.s3.client.S3GetUrlOptions
@@ -59,6 +61,7 @@ import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
 import com.amplifyframework.storage.s3.client.internal.coordinator.perform
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.DownloadErrors
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
@@ -70,8 +73,11 @@ import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
+import com.amplifyframework.storage.s3.client.internal.transport.DataSink
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
+import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
+import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
@@ -81,8 +87,11 @@ import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
 import com.amplifyframework.storage.s3.client.internal.transport.copyBody
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.DeviceFailures
+import com.amplifyframework.storage.s3.client.support.DownloadSubmitted
+import com.amplifyframework.storage.s3.client.support.ETAG_2
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
 import com.amplifyframework.storage.s3.client.support.JvmFileInspector
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
@@ -99,6 +108,8 @@ import com.amplifyframework.storage.s3.client.support.putSucceeds
 import com.amplifyframework.storage.s3.client.support.s3DeleteResult
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
+import com.amplifyframework.storage.s3.client.support.serves
+import com.amplifyframework.storage.s3.client.support.submitDownload
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testConfiguration
 import com.amplifyframework.storage.s3.client.support.testContext
@@ -106,6 +117,7 @@ import com.amplifyframework.storage.s3.client.support.testCredentials
 import com.amplifyframework.storage.s3.client.support.testGet
 import com.amplifyframework.storage.s3.client.support.testRecord
 import com.amplifyframework.storage.s3.client.support.waitsFor
+import com.amplifyframework.storage.s3.client.support.wholeObject
 import com.amplifyframework.testutils.assertions.shouldBeFailure
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
@@ -1129,6 +1141,92 @@ class ErrorPrivacyTest {
         // damaged work database would, naming the database's path.
         Source("a saved transfer whose WorkManager can't be had, the error naming a path", "Cannot open") {
             holdFailure(IllegalStateException("Cannot open $localPath/no_backup/androidx.work.workdb"))
+        },
+        // downloadData (PR 21): S3's 412 and 416 rows, and the download's own errors, the allocation's included.
+        Source("S3's 412 to a resumed download, whose message names the key", "pre-conditions") {
+            failure {
+                s3Response(
+                    412,
+                    s3ErrorXml(
+                        "PreconditionFailed",
+                        "At least one of the pre-conditions you specified did not hold for $key",
+                        extra = "<Condition>If-Match</Condition>"
+                    )
+                )
+            }
+        },
+        Source("S3's 416 to a download, whose message names the key", "not satisfiable") {
+            failure {
+                s3Response(
+                    416,
+                    s3ErrorXml(
+                        "InvalidRange",
+                        "The requested range is not satisfiable for $key",
+                        extra = "<RangeRequested>bytes=5000-</RangeRequested><ActualObjectSize>10</ActualObjectSize>"
+                    )
+                )
+            }
+        },
+        Source("a downloadData range that starts below 0", null, cause = Cause.NONE, given = { listOf(key) }) {
+            downloadFailure { engine -> engine.submitDownload(S3ByteRange.Closed(-1, 10), S3Path.fromString(key)) }
+        },
+        Source("a downloadData range that ends before it starts", null, cause = Cause.NONE, given = { listOf(key) }) {
+            downloadFailure { engine -> engine.submitDownload(S3ByteRange.Closed(10, 1), S3Path.fromString(key)) }
+        },
+        Source("a downloadData object larger than one ByteArray", null, cause = Cause.NONE, given = { listOf(key) }) {
+            downloadFailure { engine ->
+                engine.transport.script(GET, serves(wholeObject(Int.MAX_VALUE - 7L), ByteArray(0)))
+                engine.submitDownload(path = S3Path.fromString(key))
+            }
+        },
+        Source("an OutOfMemoryError at downloadData's allocation, whose message names the key", "Failed to allocate") {
+            downloadFailure { engine ->
+                engine.transport.script(GET, serves(wholeObject(10), ByteArray(10)))
+                val sink = DataSink { size -> throw OutOfMemoryError("Failed to allocate $size bytes for $key") }
+                engine.submitDownload(path = S3Path.fromString(key), sink = sink)
+            }
+        },
+        Source("an OutOfMemoryError growing downloadData's array, whose message names the key", "Failed to allocate") {
+            downloadFailure { engine ->
+                engine.transport.script(GET, serves(wholeObject(10, contentLength = null), ByteArray(10)))
+                val sink = DataSink { size -> throw OutOfMemoryError("Failed to allocate $size bytes for $key") }
+                engine.submitDownload(path = S3Path.fromString(key), sink = sink)
+            }
+        },
+        // The SDK transport tells a GetObject's sink its response before the body: a partial file's I/O there.
+        Source("a download sink that can't take a GetObject's response", "Read-only file system") {
+            val readOnly = IOException("$localPath/.photo.jpg.part: Read-only file system")
+            val sink = object : DownloadSink {
+                override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) = Unit
+
+                override fun truncate(size: Long) = Unit
+
+                override fun force() = Unit
+
+                override fun respond(response: ObjectResponse): Unit = throw readOnly
+            }
+            val transport = testClient(engine = CapturingHttpEngine()).core.context.transport
+            val target = ObjectTarget(ScopeKey.of("my-app-bucket", "us-east-1"), key, false)
+            shouldThrow<AmplifyS3LocalFileException> {
+                transport.getObject(GetRequest(target, null, null), sink, counter())
+            }.asThrown() as AmplifyS3Exception
+        },
+        Source("a downloadData range that a whole object answers", null, cause = Cause.NONE, given = { listOf(key) }) {
+            downloadFailure { engine ->
+                engine.transport.script(GET, serves(wholeObject(10), ByteArray(10)))
+                engine.submitDownload(S3ByteRange.Closed(5, 9), S3Path.fromString(key))
+            }
+        },
+        // Built directly: its texts hold the status alone, never either ETag.
+        Source("a downloadData object that changed again, by its ETag", null, cause = Cause.NONE, given = {
+            listOf(key, ETAG_2)
+        }) {
+            DownloadErrors.changed(206)
+        },
+        Source("a cancelled downloadData", null, cause = Cause.NONE, given = { listOf(key) }) {
+            downloadFailure { engine ->
+                engine.submitDownload(path = S3Path.fromString(key)).also { it.operation.cancel() }
+            }
         }
     )
 
@@ -1148,6 +1246,20 @@ class ErrorPrivacyTest {
         scheduler.advanceUntilIdle()
         engine.checkEnd()
         return failure
+    }
+
+    // What a downloadData transfer that [submit] submits on an engine of its own fails with, on a scheduler this
+    // drives. The engine stops afterwards, and its end is checked.
+    private suspend fun downloadFailure(submit: (EngineHarness) -> DownloadSubmitted): AmplifyS3Exception {
+        val scheduler = TestCoroutineScheduler()
+        val engine = EngineHarness(scheduler)
+        val download = submit(engine)
+        scheduler.advanceUntilIdle()
+        val error = download.operation.result().shouldBeFailure().error
+        CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
+        scheduler.advanceUntilIdle()
+        engine.checkEnd()
+        return error
     }
 
     // What the retry policy fails a transfer's request for [action] with once [failure], each attempt's, counted, has

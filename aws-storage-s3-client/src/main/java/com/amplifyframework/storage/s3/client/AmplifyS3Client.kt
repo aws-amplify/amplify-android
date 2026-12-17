@@ -131,7 +131,10 @@ class AmplifyS3Client internal constructor(
     ): S3Operation<S3DownloadResult> = downloadFileShell(path, local, options)
 
     /**
-     * Downloads [path], or a range of it, into memory; returns at once, never fails at the call; an object too large
+     * Downloads [path], or a range of it, into memory, the bytes as S3 stores them, not decoded for a Content-Encoding
+     * such as gzip; returns at once, never fails at the call. A pause keeps the bytes received and a resume continues
+     * from them, pinned to one ETag: if the object changed, the download starts over once for the new version, whose
+     * ETag the result's item has, and fails with [AmplifyS3ServiceException] if it changes again. An object too large
      * for one `ByteArray` fails with [AmplifyS3ValidationException]: use [downloadFile]. Not persisted, never listed,
      * and cancelled once nothing references its operation or a progress collector, when the GC notices, so
      * [S3Operation.cancel] one you no longer need.

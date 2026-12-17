@@ -905,11 +905,15 @@ internal class TransferCoordinator(
     }
 
     // Cancels the transfer's attempts and the effects that end with it; their results are stale from now on. Its wants,
-    // its waits for the gate and its deadline go; its uploads' slots are free at once, its download's once it ends.
+    // its waits for the gate and its deadline go; its uploads' slots are free at once, its download's once it ends. A
+    // download's sink lets go of its bytes at once, off the pump, where a large allocation may hold its lock (D48).
     private fun endWork(entry: TransferEntry) {
         entry.attempts.values.forEach { attempt ->
             if (attempt.freesSlotAtStop) releaseSlot(attempt.effect)
             cancel(attempt.effect)
+            (attempt.request as? AttemptRequest.Get)?.sink?.let { sink ->
+                io.dispatch(EmptyCoroutineContext, Runnable { sink.discard() })
+            }
         }
         entry.attempts.clear()
         entry.slotWants.clear()

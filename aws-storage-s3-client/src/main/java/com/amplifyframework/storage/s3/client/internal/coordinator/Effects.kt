@@ -23,7 +23,10 @@ import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.internal.machines.Placement
 import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
+import com.amplifyframework.storage.s3.client.internal.machines.bodyLength
+import com.amplifyframework.storage.s3.client.internal.machines.placement
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
@@ -31,7 +34,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.ListPartsRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
-import com.amplifyframework.storage.s3.client.internal.transport.OffsetSink
+import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
 import com.amplifyframework.storage.s3.client.internal.work.HoldAnswer
@@ -198,16 +201,60 @@ private suspend fun send(effect: EffectRequest.Attempt): AttemptOutcome {
             AttemptOutcome.UploadPart(transport.uploadPart(request.request, request.body, effect.counter))
         is AttemptRequest.Get -> {
             // An attempt keeps only the bytes counted before it, so a stray chunk of an earlier one goes (§5.13, G10),
-            // and writes its own from there.
+            // and writes its own from there, where its response puts them.
             sinkIo { request.sink.truncate(request.from) }
-            val sink = OffsetSink(request.sink, request.from)
-            AttemptOutcome.Get(transport.getObject(request.request, sink, effect.counter))
+            AttemptOutcome.Get(transport.getObject(request.request, AttemptSink(request), effect.counter))
         }
         is AttemptRequest.Create -> AttemptOutcome.Created(transport.createMultipartUpload(request.request))
         is AttemptRequest.Complete -> AttemptOutcome.Completed(transport.completeMultipartUpload(request.request))
         is AttemptRequest.ListParts -> AttemptOutcome.PartsListed(everyPart(transport, request.request))
         is AttemptRequest.Head -> AttemptOutcome.Headed(transport.headObject(request.request))
     }
+}
+
+/**
+ * One download attempt's view of its transfer's sink: the transport writes the body from position 0, and this puts it
+ * where [placement] says its response does, as the machine reads the same response (§5.14). The body goes on from the
+ * bytes the attempt kept, or, as a whole object's 200 to a resumed request, from the object's byte 0, rewriting the kept
+ * bytes with the same pinned ones; a body placed nowhere, another version's, one of another range than a ranged or
+ * resumed attempt asked for, or one that would run past a resumed range, writes nothing, so the kept bytes stay the
+ * pinned version's whatever comes (G10). A placed body makes room for the transfer's bytes first.
+ */
+internal class AttemptSink(private val request: AttemptRequest.Get) : DownloadSink {
+    private val sink = request.sink
+
+    // Written by respond before the body's first write, on the thread that then writes; null writes nothing.
+    @Volatile
+    private var base: Long? = request.from
+
+    override fun respond(response: ObjectResponse) {
+        val asked = request.request
+        val start = (
+            placement(
+                response,
+                asked.range,
+                asked.ifMatch,
+                request.from,
+                request.wholeObject,
+                request.limit
+            ) as? Placement.At
+            )
+            ?.base
+        base = start
+        if (start != null) response.bodyLength?.let { sink.reserve(start + it) }
+    }
+
+    override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) {
+        val start = base ?: return
+        sink.write(start + position, buffer, offset, length)
+    }
+
+    override fun truncate(size: Long) {
+        val start = base ?: return
+        sink.truncate(start + size)
+    }
+
+    override fun force() = sink.force()
 }
 
 // A sink's own I/O, which no transport runs: its IOException is the local file's, never the network's (§5.7 step 7).

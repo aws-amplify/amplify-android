@@ -19,10 +19,13 @@ import com.amplifyframework.annotations.ExperimentalAmplifyApi
 /** Where a transfer is in its life. May gain values in a minor release: give a `when` over it an `else` branch. */
 @ExperimentalAmplifyApi
 enum class S3TransferState {
-    /** No bytes move: queued, waiting for a network, credentials, a retry or a worker, or between parts. */
+    /**
+     * No request of it is being sent: waiting for its turn, a network, the identity ID, a retry or a worker, or between
+     * parts. Credentials are resolved while a request is sent, which is `IN_PROGRESS`.
+     */
     WAITING,
 
-    /** Moving bytes. */
+    /** A request of it was sent, which may not have moved a byte yet; or every byte has moved, and it is finishing. */
     IN_PROGRESS,
 
     /** Paused by [S3Operation.pause]. */

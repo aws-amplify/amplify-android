@@ -353,12 +353,15 @@ class S3ErrorMapperTest {
     fun `S3's other responses are service errors that say whether to retry, set the region or restore`() =
         runTest(timeout = 60.seconds) {
             // Given: S3 answering with the transient codes and statuses, a redirect, the region mismatches, the
-            // presigned-parameter error, archived objects, a 412 with and without a body, acceleration that is off, a
-            // copy source over 5 GiB, other codes, and a CopyObject 200 whose body is S3's error, which the SDK
-            // reports as 500
+            // presigned-parameter error, archived objects, a 412 with and without a body (only a resumed download sends
+            // a precondition, so S3's coded one says the object changed), acceleration that is off, a copy source over
+            // 5 GiB, a 416 with and without a code, other codes, and a CopyObject 200 whose body is S3's error, which
+            // the SDK reports as 500
             val fixture = Fixture()
             val region = mapOf("x-amz-bucket-region" to "eu-west-1")
             val archived = "Restore the archived object, then try again."
+            val invalidRange = "Check bytesRange against the object's size: a range must start at or before the " +
+                "object's last byte, so an empty object has none; pass no bytesRange to download a whole object."
             val cases = listOf(
                 Triple(
                     S3Call.GET,
@@ -563,8 +566,8 @@ class S3ErrorMapperTest {
                     S3Call.GET,
                     s3Response(412, s3ErrorXml("PreconditionFailed", "A precondition failed.")),
                     service(
-                        "S3 refused the request. S3 returned HTTP 412 PreconditionFailed.",
-                        checkWithCode,
+                        "The object changed while it was being downloaded. S3 returned HTTP 412 PreconditionFailed.",
+                        "Start the download again.",
                         412,
                         "PreconditionFailed"
                     )
@@ -646,10 +649,20 @@ class S3ErrorMapperTest {
                     S3Call.GET,
                     s3Response(416, s3ErrorXml("InvalidRange", "Not satisfiable.")),
                     service(
-                        "S3 refused the request. S3 returned HTTP 416 InvalidRange.",
-                        checkWithCode,
+                        "The byte range starts at or past the object's end. S3 returned HTTP 416 InvalidRange.",
+                        invalidRange,
                         416,
                         "InvalidRange"
+                    )
+                ),
+                Triple(
+                    S3Call.GET,
+                    s3Response(416),
+                    service(
+                        "The byte range starts at or past the object's end. S3 returned HTTP 416 with no error code.",
+                        invalidRange,
+                        416,
+                        null
                     )
                 ),
                 Triple(
