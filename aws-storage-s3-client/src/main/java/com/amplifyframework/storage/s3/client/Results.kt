@@ -42,9 +42,9 @@ class S3DownloadDataResult(val item: S3Item, val data: ByteArray) {
 }
 
 /**
- * A presigned URL and when it expires: S3 refuses it up to a second before [expiresAt], or sooner if the signing
- * credentials expire first, and refuses every use of a URL signed for more than 7 days (604,800 s). Equal by the URL's
- * text ([URL.equals] resolves host names).
+ * A presigned URL and when it expires: S3 refuses it from [expiresAt], or sooner if the signing credentials expire
+ * first, and refuses every use of a URL signed for more than 7 days (604,800 s). Equal by the URL's text ([URL.equals]
+ * resolves host names); [toString] leaves the URL out, since anyone who has it can use it.
  */
 @ExperimentalAmplifyApi
 class S3GetUrlResult(val url: URL, val expiresAt: Instant) {

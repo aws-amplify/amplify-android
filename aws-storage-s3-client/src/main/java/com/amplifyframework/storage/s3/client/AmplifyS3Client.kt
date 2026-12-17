@@ -143,7 +143,11 @@ class AmplifyS3Client internal constructor(
         options: S3DownloadDataOptions = S3DownloadDataOptions.defaults()
     ): S3Operation<S3DownloadDataResult> = downloadDataShell(path, options)
 
-    /** Presigns a GET or PUT URL; sends nothing, except one HeadObject for a GET with `validateObjectExistence`. */
+    /**
+     * Presigns a GET or PUT URL; sends nothing, except one HeadObject for a GET with `validateObjectExistence`. Anyone
+     * who has the URL can use it until `expiresAt`, so treat it as a secret. It stops working when the credentials that
+     * signed it expire, even before `expiresAt`.
+     */
     suspend fun getUrl(
         path: S3Path,
         options: S3GetUrlOptions = S3GetUrlOptions.defaults()

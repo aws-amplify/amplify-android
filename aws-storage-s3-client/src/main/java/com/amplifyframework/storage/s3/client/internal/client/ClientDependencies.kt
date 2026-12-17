@@ -36,7 +36,7 @@ internal class ClientDependencies(
     val baseDirectory: File? = null,
     /** The registry the client registers its context in. */
     val registry: CoordinatorRegistry = CoordinatorRegistry.shared,
-    /** The transfer engine's clocks. */
+    /** The transfer engine's clocks; getUrl reads its signing time from [EngineClock.wallNow]. */
     val clock: EngineClock = EngineClock.Default,
     /** Where the client logs; made at construction, so it sees the sinks the app added before. */
     val logger: Logger = AmplifyLogging.logger<AmplifyS3Client>()
@@ -48,12 +48,12 @@ internal class EngineDispatchers(
     val default: CoroutineDispatcher = Dispatchers.Default
 )
 
-/** The transfer engine's two clocks: [now] for deadlines within the process, [wallNow] for dates it stores. */
+/** The client's two clocks: [now] for in-process deadlines, [wallNow] for stored dates and getUrl's signing time. */
 internal interface EngineClock {
     /** Monotonic nanoseconds, the clock `delay` uses; never compared across processes or after a restart. */
     fun now(): Long
 
-    /** Milliseconds since the epoch, for record dates and the 7-day rules. */
+    /** Milliseconds since the epoch, for record dates, the 7-day rules and getUrl's signing time. */
     fun wallNow(): Long
 
     /** The system's clocks. */

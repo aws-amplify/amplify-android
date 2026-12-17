@@ -29,10 +29,13 @@ import com.amplifyframework.storage.s3.client.AmplifyS3Client
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientConfiguration
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.internal.client.ClientDependencies
+import com.amplifyframework.storage.s3.client.internal.client.EngineClock
 import com.amplifyframework.storage.s3.client.internal.registry.CoordinatorRegistry
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.time.Instant
 
 /** The configuration test clients use unless a test passes its own: one bucket, in us-east-1. */
 internal val testConfiguration = AmplifyS3ClientConfiguration(region = "us-east-1", bucket = "my-app-bucket")
@@ -41,10 +44,11 @@ internal val testConfiguration = AmplifyS3ClientConfiguration(region = "us-east-
 internal val testCredentials = AwsCredentialsProvider<AwsCredentials> { AwsCredentials.Static("AKIDEXAMPLE", "secret") }
 
 /**
- * A client made through the internal constructor, whose requests all reach [engine], with a registry of its own and a
- * recording logger. A `configureClient` that sets an engine replaces [engine], and even its block form `httpClient { }`
- * builds the SDK's default engine, which sends to AWS; `httpClient(engine.managed()) { }` keeps a capturing engine.
- * Building the SDK client reads `android.os.Build`, so its tests run on Robolectric.
+ * A client made through the internal constructor, whose requests all reach [engine], with a registry of its own, a
+ * recording logger and the system's clocks unless a test passes its own. A `configureClient` that sets an engine
+ * replaces [engine], and even its block form `httpClient { }` builds the SDK's default engine, which sends to AWS;
+ * `httpClient(engine.managed()) { }` keeps a capturing engine. Building the SDK client reads `android.os.Build`, so its
+ * tests run on Robolectric.
  */
 internal fun testClient(
     configuration: AmplifyS3ClientConfiguration = testConfiguration,
@@ -54,13 +58,20 @@ internal fun testClient(
     logger: Logger = RecordingLogger(),
     baseDirectory: File? = null,
     credentials: AwsCredentialsProvider<AwsCredentials> = testCredentials,
-    context: Context = ApplicationProvider.getApplicationContext()
+    context: Context = ApplicationProvider.getApplicationContext(),
+    clock: EngineClock = EngineClock.Default
 ): AmplifyS3Client = AmplifyS3Client(
     context,
     credentials,
     configuration,
     options,
-    ClientDependencies(httpEngine = engine, registry = registry, baseDirectory = baseDirectory, logger = logger)
+    ClientDependencies(
+        httpEngine = engine,
+        registry = registry,
+        baseDirectory = baseDirectory,
+        clock = clock,
+        logger = logger
+    )
 )
 
 /** One HeadObject of `a.txt` in the test bucket, which a [CapturingHttpEngine] answers with an empty 200. */
@@ -86,6 +97,27 @@ internal fun Throwable.asThrown(): Throwable = cause?.takeIf { it.javaClass == j
 /** Null as a [T] whose type says it can't be null, as Java code can return it. */
 @Suppress("UNCHECKED_CAST")
 internal fun <T> javaNull(): T = null as T
+
+/**
+ * A wall clock that stays at [wall] until a test moves it, counting its reads; its monotonic clock moves with it from
+ * 0, an origin as arbitrary as `System.nanoTime()`'s, so a monotonic reading taken for a date is far off.
+ */
+internal class TestClock(wall: Instant) : EngineClock {
+    private val origin = wall
+
+    @Volatile
+    var wall: Instant = wall
+
+    /** How many times [wallNow] has been read. */
+    val wallReads = AtomicInteger()
+
+    override fun now(): Long = (wall - origin).inWholeNanoseconds
+
+    override fun wallNow(): Long {
+        wallReads.incrementAndGet()
+        return wall.toEpochMilliseconds()
+    }
+}
 
 /** A logger that keeps each message it is asked to log, with its level and the throwable passed with it. */
 internal class RecordingLogger : Logger {
