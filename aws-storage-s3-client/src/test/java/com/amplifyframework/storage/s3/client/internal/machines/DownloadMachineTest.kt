@@ -31,6 +31,7 @@ import com.amplifyframework.storage.s3.client.S3TransferState.PAUSED
 import com.amplifyframework.storage.s3.client.S3TransferState.WAITING
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.transport.ContentRange
 import com.amplifyframework.storage.s3.client.internal.transport.DataSink
@@ -543,6 +544,76 @@ class DownloadMachineTest {
         deadlines.count { it != null } shouldBe 5
         wants shouldBe (2..5).map { listOf(TransferAction.WantSlot(driver.tag(it))) }
         retries.map { it.range to it.ifMatch } shouldBe List(4) { S3ByteRange.From(400) to ETAG_1 }
+    }
+
+    @Test
+    fun `a gate change of any kind leaves a running GetObject alone, as no watchdog runs for a download`() {
+        // Given: a download of a 1,000-byte object whose first attempt took its 200 and 400 bytes
+        val driver = Driver()
+        driver.running(1)
+        driver.step(TransferEvent.AttemptStarted(driver.tag(1), wholeObject(1_000)))
+        driver.step(TransferEvent.Progress(driver.tag(1), 400))
+
+        // When: the coordinator tells it that the run gate closed under its GetObject, opened again, and that the
+        // network's and the grant's epochs grew under an open gate (§5.8)
+        val changed = GateChange.entries.map { driver.step(TransferEvent.GateChanged(it)) }
+
+        // Then: it asks for nothing and arms no deadline, as only an upload's watchdog follows the gate (§5.19); its
+        // attempt runs on, and the 2xx it then returns finishes the data
+        changed shouldBe List(GateChange.entries.size) { emptyList() }
+        driver.machine.deadline.shouldBeNull()
+        driver.machine.progress shouldBe S3TransferProgress(400, 1_000, IN_PROGRESS)
+        driver.step(TransferEvent.Progress(driver.tag(1), 1_000))
+        val returned = TransferEvent.AttemptEnded(driver.tag(1), get(wholeObject(1_000), 1_000), countable = false)
+        driver.step(returned) shouldBe listOf(TransferAction.Checkpoint(driver.tag(1), sink, 1_000))
+    }
+
+    @Test
+    fun `a block's cut asks for the rest again at once, never counted, and leaves the budget as it was`() {
+        // Given: a download of a 1,000-byte object whose first attempt took its 200 and 400 bytes, then failed with no
+        // response, counted, as did the next two: three of the 1 + 3 attempts its budget counts
+        val driver = Driver()
+        driver.running(1)
+        driver.step(TransferEvent.AttemptStarted(driver.tag(1), wholeObject(1_000)))
+        driver.step(TransferEvent.Progress(driver.tag(1), 400))
+        val timedOut = AttemptOutcome.Failed(socketTimeout())
+        for (attempt in 1..3) {
+            if (attempt > 1) {
+                driver.now = checkNotNull(driver.machine.deadline)
+                driver.step(TransferEvent.Due)
+                driver.running(attempt)
+            }
+            driver.step(TransferEvent.AttemptEnded(driver.tag(attempt), timedOut, countable = true))
+        }
+        driver.now = checkNotNull(driver.machine.deadline)
+        driver.step(TransferEvent.Due)
+
+        // When: the coordinator cuts each of its next five attempts short, the network having been blocked for 2 s,
+        // and each ends as a cut attempt does: failed with the cut's interruption, not countable (§5.8 rule 2)
+        val cut = AttemptOutcome.Failed(AttemptInterruption.blocked())
+        val retries = mutableListOf<GetRequest>()
+        val ended = mutableListOf<List<TransferAction>>()
+        val deadlines = mutableListOf<Long?>()
+        for (attempt in 4..8) {
+            retries += driver.running(attempt)
+            ended += driver.step(TransferEvent.AttemptEnded(driver.tag(attempt), cut, countable = false))
+            deadlines += driver.machine.deadline
+        }
+
+        // Then: each wants its slot again at once, with no backoff, for the closed gate to hold; each asked for the
+        // bytes after the 400 kept, with If-Match on the pin
+        ended shouldBe (5..9).map { listOf(TransferAction.WantSlot(driver.tag(it))) }
+        deadlines shouldBe List(5) { null }
+        retries.map { it.range to it.ifMatch } shouldBe List(5) { S3ByteRange.From(400) to ETAG_1 }
+        driver.state shouldBe WAITING
+
+        // When: its next attempt fails with no response, counted
+        driver.running(9)
+        val last = driver.step(TransferEvent.AttemptEnded(driver.tag(9), timedOut, countable = true)).single()
+
+        // Then: it is the budget's fourth counted failure, which fails the download, as it would have with no cut
+        last.shouldBeInstanceOf<TransferAction.Finish>().outcome.shouldBeInstanceOf<Result.Failure<*>>()
+        driver.state shouldBe FAILED
     }
 
     @Test

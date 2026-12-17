@@ -41,6 +41,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.PeerFailures
+import com.amplifyframework.storage.s3.client.support.REQUEST_TIMEOUT_MESSAGE
 import com.amplifyframework.storage.s3.client.support.S3Call
 import com.amplifyframework.storage.s3.client.support.asThrown
 import com.amplifyframework.storage.s3.client.support.connectTimeout
@@ -50,6 +51,8 @@ import com.amplifyframework.storage.s3.client.support.failed
 import com.amplifyframework.storage.s3.client.support.fixedRandom
 import com.amplifyframework.storage.s3.client.support.gate
 import com.amplifyframework.storage.s3.client.support.measuredBodyFailures
+import com.amplifyframework.storage.s3.client.support.okHttpFailure
+import com.amplifyframework.storage.s3.client.support.requestTimeout
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.s3Response
@@ -152,10 +155,10 @@ class RetryClassificationTest {
             Triple(S3Call.GET, xml(400, "TokenRefreshRequired"), RetryClass.EXPIRED_CREDENTIALS),
             Triple(S3Call.GET, xml(403, "ExpiredToken"), RetryClass.REFUSED),
             // Swift's rows "429", "408", "503", "503 SlowDown", "503 ServiceUnavailable" and "400 Throttling"
-            // (RetryPolicyTests.swift:53-63): throttling is a 429, SlowDown or Throttling, and a 408 or a 503 with
-            // another code or none is transient
+            // (RetryPolicyTests.swift:53-63): throttling is a 429, SlowDown or Throttling, and a 503 with another code
+            // or none is transient; a 408 is a request timeout, which takes the no-response rule (spikes S8, S6)
             Triple(S3Call.HEAD, s3Response(429), RetryClass.THROTTLED),
-            Triple(S3Call.GET, s3Response(408), RetryClass.TRANSIENT),
+            Triple(S3Call.GET, s3Response(408), RetryClass.REQUEST_TIMEOUT),
             Triple(S3Call.HEAD, s3Response(503), RetryClass.TRANSIENT),
             Triple(S3Call.GET, xml(503, "SlowDown"), RetryClass.THROTTLED),
             Triple(S3Call.GET, xml(503, "ServiceUnavailable"), RetryClass.TRANSIENT),
@@ -170,7 +173,19 @@ class RetryClassificationTest {
             Triple(S3Call.HEAD, s3Response(500), RetryClass.TRANSIENT),
             Triple(S3Call.HEAD, s3Response(502), RetryClass.TRANSIENT),
             Triple(S3Call.HEAD, s3Response(504), RetryClass.TRANSIENT),
-            Triple(S3Call.GET, xml(400, "RequestTimeout"), RetryClass.TRANSIENT),
+            // S3's RequestTimeout whatever its status, as the devices got it at a thaw: S3's message, and the
+            // connection closed (spike S8)
+            Triple(S3Call.GET, xml(400, "RequestTimeout"), RetryClass.REQUEST_TIMEOUT),
+            Triple(
+                S3Call.PUT,
+                s3Response(
+                    400,
+                    s3ErrorXml("RequestTimeout", REQUEST_TIMEOUT_MESSAGE),
+                    headers = mapOf("Connection" to "close")
+                ),
+                RetryClass.REQUEST_TIMEOUT
+            ),
+            Triple(S3Call.GET, xml(500, "RequestTimeout"), RetryClass.REQUEST_TIMEOUT),
             Triple(S3Call.GET, xml(500, "InternalError"), RetryClass.TRANSIENT),
             Triple(S3Call.GET, xml(409, "OperationAborted"), RetryClass.TRANSIENT),
             Triple(S3Call.GET, xml(503, "InternalError"), RetryClass.TRANSIENT),
@@ -252,7 +267,8 @@ class RetryClassificationTest {
             // short as OkHttp and okio report them, a reset, h2's bare length check, a stale chunked upload and a
             // broken pipe; on ART, a host lookup over a GaiException, refused connections over an ErrnoException and a
             // ConnectException, a connect timeout, and a handshake closed early, whose EOFException isn't a cut body
-            // and which refused no certificate
+            // and which refused no certificate; and S2's and S8's at a network cut or a thaw (gate 0c): an aborted
+            // socket, a connect aborted over ECONNABORTED, and Okio's timeouts over a closed or an aborted socket
             val fixture = Fixture()
             val rows = measuredBodyFailures() + DeviceFailures.network + DeviceFailures.unknownHost
 
@@ -490,13 +506,17 @@ class RetryClassificationTest {
 
     @Test
     fun `the countability matrix, visible x usable x epoch x response`() = runTest(timeout = 100.seconds) {
-        // Given: a failure with no response, a read timeout, and one with S3's response, a 500, both from real calls;
-        // and an attempt's start, visible or only held, on a usable network or not, and its end: unchanged, either
-        // epoch grown, visibility or validation gained, or either lost with no epoch grown
+        // Given: a failure with no response, a read timeout; one with S3's response, a 500; and request timeouts, S3's
+        // 400 RequestTimeout as the devices got it and a 408, all from real calls; and an attempt's start, visible or
+        // only held, on a usable network or not, and its end: unchanged, either epoch grown, visibility or validation
+        // gained, or either lost with no epoch grown
         val fixture = Fixture()
         fixture.answer = { throw socketTimeout() }
         val noResponse = fixture.failure { S3Call.PUT.send(fixture.own) }
         val response = fixture.failure(S3Call.PUT, s3Response(500))
+        val requestTimeout =
+            fixture.failure(S3Call.PUT, s3Response(400, s3ErrorXml("RequestTimeout", REQUEST_TIMEOUT_MESSAGE)))
+        val proxyTimeout = fixture.failure(S3Call.GET, s3Response(408))
         val ends = mapOf<String, (RunGate) -> RunGate>(
             "unchanged" to { it },
             "grant epoch grown" to { it.with(it.grant.copy(epoch = it.grant.epoch + 1)) },
@@ -509,14 +529,20 @@ class RetryClassificationTest {
         val keepsCountable = setOf("unchanged", "made visible", "validated")
         val policy = RetryPolicy(fixedRandom(0.5))
 
-        // When / Then: S3's response counts whatever the attempt was; no response counts only for an attempt visible
-        // and usable from its start to its end, with neither epoch changed (G2)
+        // When / Then: S3's response counts whatever the attempt was; no response and a request timeout count only for
+        // an attempt visible and usable from its start to its end, with neither epoch changed (G2)
+        val failures = mapOf(
+            "no response" to noResponse,
+            "S3's 500" to response,
+            "S3's RequestTimeout" to requestTimeout,
+            "a 408" to proxyTimeout
+        )
         listOf(true, false).forEach { visible ->
             listOf(true, false).forEach { usable ->
                 ends.forEach { (change, end) ->
                     val start = gate(visible = visible, usable = usable)
                     val countable = RunGate.countable(start, end(start))
-                    mapOf("no response" to noResponse, "S3's 500" to response).forEach { (kind, failure) ->
+                    failures.forEach { (kind, failure) ->
                         withClue("visible=$visible usable=$usable $change $kind") {
                             val budget = RetryBudget()
                             val decision = policy.decide(failure, S3Action.UPLOAD, countable, budget)
@@ -525,6 +551,50 @@ class RetryClassificationTest {
                             budget.transient shouldBe if (counted) 1 else 0
                         }
                     }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `the devices' orderings of a failure and the network's block are uncounted`() = runTest(timeout = 100.seconds) {
+        // Given: what the devices' attempts failed with, from real calls: an open socket the platform aborted (spike
+        // S2's and S6's shape) and S3's RequestTimeout at a thaw (S8); and the states the monitors post, each epoch
+        // grown as their then() grows it
+        val fixture = Fixture()
+        fixture.answer = { throw okHttpFailure(SocketException("Software caused connection abort")) }
+        val aborted = fixture.failure { S3Call.PUT.send(fixture.own) }
+        val timedOut =
+            fixture.failure(S3Call.PUT, s3Response(400, s3ErrorXml("RequestTimeout", REQUEST_TIMEOUT_MESSAGE)))
+        val usable = NetworkState(available = true, validated = true, blocked = false, epoch = 0)
+        val blocked = usable.then(available = true, validated = true, blocked = true)
+        val visible = GrantState(visible = true, holdAttached = false, epoch = 0)
+        val held = GrantState(visible = false, holdAttached = true, epoch = 1)
+        val orderings = mapOf(
+            // S6, under Doze and battery saver while hidden: the socket error up to 9 ms before
+            // onBlockedStatusChanged(true), so the attempt ends before the block reaches the gate
+            "hidden, the failure before the block" to (RunGate(held, usable) to RunGate(held, usable)),
+            // And the order S2 measured, the callback 1-13 ms first
+            "hidden, the block before the failure" to (RunGate(held, usable) to RunGate(held, blocked)),
+            // S6's HOME runs: a visible start, the block 0-52 ms before onActivityStopped, and the failure 5-30 s later
+            "visible, the block at HOME before the activity stop" to (
+                RunGate(visible, usable) to
+                    RunGate(visible, blocked).with(visible.then(visible = false, holdAttached = false))
+                )
+        )
+        val policy = RetryPolicy(fixedRandom(0.5))
+
+        // When / Then: each is uncounted, whichever failure, so it backs off and never fails (G2, unchanged)
+        orderings.forEach { (ordering, ends) ->
+            val (start, end) = ends
+            mapOf("aborted" to aborted, "RequestTimeout" to timedOut).forEach { (kind, failure) ->
+                withClue("$ordering, $kind") {
+                    val countable = RunGate.countable(start, end)
+                    countable shouldBe false
+                    val budget = RetryBudget()
+                    (policy.decide(failure, S3Action.UPLOAD, countable, budget) as RetryDecision.RetryAfter)
+                        .counted shouldBe false
+                    budget.transient shouldBe 0
                 }
             }
         }
@@ -551,7 +621,8 @@ class RetryClassificationTest {
             s3Failure(400, "RequestExpired") to xml(400, "RequestExpired"),
             s3Failure(403, "RequestInTheFuture") to xml(403, "RequestInTheFuture"),
             s3Failure(403, "AccessDenied") to xml(403, "AccessDenied"),
-            s3Failure(404, "NoSuchKey") to xml(404, "NoSuchKey")
+            s3Failure(404, "NoSuchKey") to xml(404, "NoSuchKey"),
+            requestTimeout() to s3Response(400, s3ErrorXml("RequestTimeout", REQUEST_TIMEOUT_MESSAGE))
         )
 
         // When / Then: both carry S3's message and request ID alike, classify alike, and map to the same leaf, texts,

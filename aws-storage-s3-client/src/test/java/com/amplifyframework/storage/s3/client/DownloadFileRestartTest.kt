@@ -19,6 +19,7 @@ import com.amplifyframework.storage.s3.client.internal.coordinator.EffectOutcome
 import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
 import com.amplifyframework.storage.s3.client.internal.coordinator.perform
 import com.amplifyframework.storage.s3.client.internal.machines.DownloadMachine
+import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
@@ -51,7 +52,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
@@ -64,9 +67,9 @@ import org.junit.rules.Timeout
  * downloadFile across a process death, with the process-death harness (§7 rule 6) over real SQLite stores and a
  * temporary directory: a process downloads and is killed at an input boundary, and the next rebuilds the transfer
  * from its saved record, as reattach will (§5.15, §5.22): from min(checkpoint, length) with If-Match, from 0 without a
- * pin, from what a stop of its hold run saved, and a `moving` record, pinned or not, completed if its rename was made,
- * a cancel at once included, or moved if it wasn't; a cancel is saved before its stopped attempt reports, so a death
- * then leaves no record to resume.
+ * pin, from what a stop of its hold run saved, after a 2 s block's cut too, and a `moving` record, pinned or not,
+ * completed if its rename was made, a cancel at once included, or moved if it wasn't; a cancel is saved before its
+ * stopped attempt reports, so a death then leaves no record to resume.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 class DownloadFileRestartTest {
@@ -201,6 +204,57 @@ class DownloadFileRestartTest {
             // Then: the stop saved all 12 MiB, not the 8 its last checkpoint had (§5.9, §5.11), so the rebuilt
             // download asked only for the rest, with If-Match, and wrote the object, whole
             record.status shouldBe TransferStatus.IN_PROGRESS
+            record.bytesTransferred shouldBe 12L * mib
+            record.pinnedETag shouldBe ETAG_1
+            result.shouldBeSuccess()
+            second.transport.gets.map { it.range to it.ifMatch } shouldBe listOf(S3ByteRange.From(12L * mib) to ETAG_1)
+            local.readBytes().contentEquals(bytes).shouldBeTrue()
+        }
+
+    @Test
+    fun `a download a 2 s block cut short, killed after a stop of its hold run, resumes from the bytes the cut kept`() =
+        runTest(timeout = 50.seconds) {
+            // Given: a first process with 12 MiB of a 20 MiB object in, its checkpoint at 8 MiB, and a hold run
+            // attached for it
+            val stores = folder.newFolder()
+            val local = File(folder.newFolder(), "video.mp4")
+            val harness = ProcessDeathHarness(stores, testScheduler)
+            val first = harness.start()
+            first.transport.script(GET, servesUntilKilled(wholeObject(bytes.size.toLong()), bytes, before = 12 * mib))
+            val download = first.submitDownloadFile(local)
+            advanceUntilIdle()
+            val fake = checkNotNull(first.holds)
+            val run = fake.start()
+            advanceUntilIdle()
+
+            // When: the network is blocked for 2 s, which cuts the GetObject short, and the download waits behind the
+            // closed gate; WorkManager then stops the hold run, and the process is killed
+            first.coordinator.network(NetworkState(available = true, validated = true, blocked = true, epoch = 1))
+            runCurrent()
+            advanceTimeBy(2.seconds)
+            runCurrent()
+            val shownBehindTheBlock = download.handle.snapshot
+            fake.stop(run)
+            runCurrent()
+            harness.kill(first)
+            val record = savedRecord(stores)
+
+            // When: the next process rebuilds it from its record
+            val second = harness.start()
+            second.transport.script(
+                GET,
+                serves(partialObject(12L * mib, 20L * mib - 1, 20L * mib), bytes.copyOfRange(12 * mib, 20 * mib))
+            )
+            val result = second.resubmitDownload(record).operation.result()
+            advanceUntilIdle()
+            harness.killAll()
+
+            // Then: the cut ended the GetObject, uncounted, its 12 MiB kept, and nothing more went out behind the
+            // block; the stop saved all 12, not the 8 its last checkpoint had, waiting, pinned (§5.8, §5.9, §5.11), so
+            // the rebuilt download asked only for the rest, with If-Match, and wrote the object, whole
+            shownBehindTheBlock shouldBe S3TransferProgress(12L * mib, 20L * mib, S3TransferState.WAITING)
+            first.transport.calls.single().cancelled.shouldBeTrue()
+            record.status shouldBe TransferStatus.WAITING
             record.bytesTransferred shouldBe 12L * mib
             record.pinnedETag shouldBe ETAG_1
             result.shouldBeSuccess()

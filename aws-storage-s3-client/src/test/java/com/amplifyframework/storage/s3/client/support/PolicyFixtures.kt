@@ -45,16 +45,16 @@ internal fun failed(error: Throwable, providerFailure: Throwable? = null) =
 /**
  * An `S3Exception` as S3's error deserializer leaves one (s3 `S3ErrorMetadata.kt:37-56`, over aws-protocol-core
  * `ProtocolErrors.kt:45-52`): S3's [status] in the response it keeps, and its request ID, the body's, else the
- * `x-amz-request-id` header's; with a [code], S3's message as the exception's own and as its `ErrorMessage`; without
- * a body, no message, and the status's own text as the code, such as "503: Service Unavailable", which the error
- * mapper reads as no code. Real SDK calls make these in `RetryClassificationTest`, which also checks that the two carry
- * and map alike.
+ * `x-amz-request-id` header's; with a [code], S3's message, [s3Message] if given, as the exception's own and as its
+ * `ErrorMessage`; without a body, no message, and the status's own text as the code, such as "503: Service
+ * Unavailable", which the error mapper reads as no code. Real SDK calls make these in `RetryClassificationTest`, which
+ * also checks that the two carry and map alike.
  */
 // Test-only: the attributes the deserializer sets, through its internal setter, so the pure policy tests need no SDK
 // client, which Robolectric would have to build.
 @OptIn(InternalApi::class)
-internal fun s3Failure(status: Int, code: String? = null): S3Exception {
-    val message = code?.let { "S3's message for $it" }
+internal fun s3Failure(status: Int, code: String? = null, s3Message: String? = null): S3Exception {
+    val message = code?.let { s3Message ?: "S3's message for $it" }
     return S3Exception(message).apply {
         val attributes = sdkErrorMetadata.attributes
         attributes[ServiceErrorMetadata.ProtocolResponse] =
@@ -65,6 +65,16 @@ internal fun s3Failure(status: Int, code: String? = null): S3Exception {
         attributes[ServiceErrorMetadata.RequestId] = if (code == null) "REQHDR" else "REQXML"
     }
 }
+
+/** S3's message with a `RequestTimeout`, as spike S8's fake S3 sent it, after S3's own. */
+internal const val REQUEST_TIMEOUT_MESSAGE = "Your socket connection to the server was not read from or written to " +
+    "within the timeout period. Idle connections will be closed."
+
+/**
+ * Spike S8's device failure: S3's 400 `RequestTimeout` for an upload whose bytes stopped coming, as a frozen process's
+ * do, which came back at the thaw as `S3Exception[status=400 code=RequestTimeout]` (`summary-s8-table.txt:2-3`).
+ */
+internal fun requestTimeout() = s3Failure(400, "RequestTimeout", REQUEST_TIMEOUT_MESSAGE)
 
 /** What the OkHttp engine throws for [failure]: `HttpException`, retryable, with OkHttpUtils.kt:254-260's code. */
 internal fun okHttpFailure(failure: IOException): HttpException = HttpException(failure, errorCode(failure), true)
@@ -138,7 +148,10 @@ internal fun measuredBodyFailures(): List<Throwable> = listOf(
     HttpException(SocketException("Broken pipe"), retryable = true)
 )
 
-/** Spike S10's chains on ART (API 24-36), with stand-ins for the platform's leaves that aren't I/O errors. */
+/**
+ * Spike S10's chains on ART (API 24-36), and spikes S2's and S8's after a network cut or a freeze (API 34-36, gate 0c
+ * §3 item 7), with stand-ins for the platform's leaves that aren't I/O errors.
+ */
 internal object DeviceFailures {
     val unknownHost = HttpException(
         UnknownHostException(
@@ -211,6 +224,38 @@ internal object DeviceFailures {
 
     val reset = HttpException(SocketException("Connection reset"), retryable = true)
 
+    /** S2: a socket open at Android 15's network cut (`s2-api35-previous-logcat.txt`). */
+    val connectionAbort = HttpException(SocketException("Software caused connection abort"), retryable = true)
+
+    /** S2: a connect in progress at the cut (`s2-api35-cached-logcat.txt`). */
+    val connectAborted = HttpException(
+        ConnectException("Failed to connect to /10.0.2.2:18780").apply {
+            initCause(
+                ConnectException(
+                    "failed to connect to /10.0.2.2 (port 18780) from /10.0.2.16 (port 53040) after 2000ms: " +
+                        "isConnected failed: ECONNABORTED (Software caused connection abort)"
+                ).apply {
+                    initCause(ErrnoStandIn("isConnected failed: ECONNABORTED (Software caused connection abort)"))
+                }
+            )
+        },
+        retryable = true
+    )
+
+    /** S8: Okio's timeout at a thaw, over the socket it closed (`s8-api35-1m-forced-logcat.txt`). */
+    val thawTimeout = HttpException(
+        SocketTimeoutException("timeout").apply { initCause(SocketException("Socket closed")) },
+        HttpErrorCode.SOCKET_TIMEOUT,
+        true
+    )
+
+    /** S8: the same timeout over the cut's abort (`s8-api35-1m-forced-logcat.txt`). */
+    val thawTimeoutAborted = HttpException(
+        SocketTimeoutException("timeout").apply { initCause(SocketException("Software caused connection abort")) },
+        HttpErrorCode.SOCKET_TIMEOUT,
+        true
+    )
+
     val hostnameMismatch = HttpException(
         SSLPeerUnverifiedException(
             "Hostname 10.0.2.2 not verified: certificate: sha256/0Abc=, DN: CN=wrong.invalid, " +
@@ -220,7 +265,17 @@ internal object DeviceFailures {
     )
 
     /** Every chain but the host lookup, the hostname mismatch and the untrusted chains, which get texts of their own. */
-    val network = listOf(refused, refusedOnApi24, connectTimeout, handshakeClosed, reset)
+    val network = listOf(
+        refused,
+        refusedOnApi24,
+        connectTimeout,
+        handshakeClosed,
+        reset,
+        connectionAbort,
+        connectAborted,
+        thawTimeout,
+        thawTimeoutAborted
+    )
 }
 
 /**

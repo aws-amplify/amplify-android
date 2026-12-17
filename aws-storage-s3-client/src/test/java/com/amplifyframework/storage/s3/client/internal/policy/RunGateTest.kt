@@ -17,10 +17,14 @@ package com.amplifyframework.storage.s3.client.internal.policy
 import io.kotest.assertions.withClue
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import org.junit.Test
 
-/** The run gate's states, their epochs, when the gate opens, and when an attempt counts (§5.8, G2). */
+/**
+ * The run gate's states, their epochs, when the gate opens, when an attempt counts, and how a change under attempts in
+ * flight is told (§5.8, G2).
+ */
 class RunGateTest {
     private val visible = GrantState(visible = true, holdAttached = false, epoch = 3)
     private val usable = NetworkState(available = true, validated = true, blocked = false, epoch = 7)
@@ -125,6 +129,35 @@ class RunGateTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun `a change under attempts in flight is a closure, a reopening or an epoch grown under an open gate`() {
+        // Given: an open gate, visible on a usable network, and one closed by a lost grant
+        val open = RunGate(visible, usable)
+        val closed = open.with(visible.then(visible = false, holdAttached = false))
+
+        // When / Then: losing the grant or the network, or a block, closes it; regaining either opens it again
+        GateChange.of(open, closed) shouldBe GateChange.CLOSED
+        GateChange.of(open, open.with(usable.then(available = false, validated = false, blocked = false))) shouldBe
+            GateChange.CLOSED
+        GateChange.of(open, open.with(usable.then(available = true, validated = true, blocked = true))) shouldBe
+            GateChange.CLOSED
+        GateChange.of(closed, closed.with(closed.grant.then(visible = false, holdAttached = true))) shouldBe
+            GateChange.OPENED
+
+        // And: under an open gate, a lost validation grows the network's epoch, and a visibility lost under a hold
+        // run the grant's
+        GateChange.of(open, open.with(usable.then(available = true, validated = false, blocked = false))) shouldBe
+            GateChange.NETWORK_CHANGED
+        GateChange.of(open, open.with(visible.then(visible = false, holdAttached = true))) shouldBe
+            GateChange.GRANT_CHANGED
+
+        // And: a gain under an open gate, a change under a gate that stays closed, and no change tell nothing
+        GateChange.of(open, open.with(visible.then(visible = true, holdAttached = true))).shouldBeNull()
+        GateChange.of(closed, closed.with(usable.then(available = true, validated = true, blocked = true)))
+            .shouldBeNull()
+        GateChange.of(open, open).shouldBeNull()
     }
 
     @Test
