@@ -21,6 +21,10 @@ import java.text.Normalizer
  * store. Kotlin compares strings by code unit, so two spellings of one name have to give one key.
  */
 internal data class ScopeKey private constructor(val bucket: String, val region: String) {
+    /** The hash that names the scope's store, lock file and staging directory. */
+    val hash16: Hash16
+        get() = Hash16.of(this)
+
     companion object {
         /** The key for [bucket] in [region], each normalized to NFD. */
         fun of(bucket: String, region: String) = ScopeKey(bucket.toNfd(), region.toNfd())
