@@ -90,3 +90,35 @@ internal data class RunGate(val grant: GrantState, val network: NetworkState) {
             start.network.epoch == end.network.epoch
     }
 }
+
+/**
+ * How the run gate changed under attempts in flight (§5.8, §5.19): after any of these they didn't run wholly with the
+ * gate open and no epoch change, so a stall of them is an uncounted interruption; each says what an upload's watchdog
+ * does now (spike S6).
+ */
+internal enum class GateChange {
+    /** It closed: the watchdog is disarmed until it opens again, and progress arms nothing meanwhile. */
+    CLOSED,
+
+    /** It opened again: the watchdog is armed with a full interval. */
+    OPENED,
+
+    /** The network's epoch grew while it stayed open: the watchdog is armed with a full interval. */
+    NETWORK_CHANGED,
+
+    /** The grant's epoch grew while it stayed open, as at a visibility loss under a hold run: the watchdog runs on. */
+    GRANT_CHANGED;
+
+    companion object {
+        /** How the gate went from [previous] to [next], if attempts in flight are told; null if they aren't. */
+        fun of(previous: RunGate, next: RunGate): GateChange? = when {
+            previous.isOpen && !next.isOpen -> CLOSED
+            // Still closed: an epoch that grows changes nothing more for an attempt the closure already reached.
+            !next.isOpen -> null
+            !previous.isOpen -> OPENED
+            next.network.epoch != previous.network.epoch -> NETWORK_CHANGED
+            next.grant.epoch != previous.grant.epoch -> GRANT_CHANGED
+            else -> null
+        }
+    }
+}

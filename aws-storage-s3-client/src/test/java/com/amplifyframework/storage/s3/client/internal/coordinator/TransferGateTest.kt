@@ -28,6 +28,7 @@ import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.RecordingCredentialsProvider
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
@@ -61,8 +62,10 @@ import com.amplifyframework.storage.s3.client.support.TestTransferMachine
 import com.amplifyframework.storage.s3.client.support.droppedConnection
 import com.amplifyframework.storage.s3.client.support.engineTest
 import com.amplifyframework.storage.s3.client.support.fixedRandom
+import com.amplifyframework.storage.s3.client.support.okHttpFailure
 import com.amplifyframework.storage.s3.client.support.photos
 import com.amplifyframework.storage.s3.client.support.putSucceeds
+import com.amplifyframework.storage.s3.client.support.requestTimeout
 import com.amplifyframework.storage.s3.client.support.returning
 import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.socketTimeout
@@ -77,6 +80,7 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.matchers.types.shouldBeSameInstanceAs
 import java.io.File
+import java.net.SocketException
 import java.net.UnknownHostException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -139,7 +143,7 @@ class TransferGateTest {
         return id
     }
 
-    // How many times the coordinator logged an uncounted failure with no response.
+    // How many times the coordinator logged an uncounted failure with no response, or a request timeout.
     private fun EngineHarness.uncountedLogs() =
         logger.messages.count { (level, message) -> level == LogLevel.Info && "got no response" in message }
 
@@ -495,6 +499,93 @@ class TransferGateTest {
     }
 
     @Test
+    fun `S3's request timeout at the thaw of an upload that started visible counts nothing, and the upload resumes`() =
+        engineTest(random = fixedRandom(0.5)) { engine ->
+            // Given: a visible upload whose request S3 has failed three times with a 500, counted, as many as a budget
+            // lets a request retry, after 0.25, 0.5 and 1 s at a jitter of one half; its fourth attempt is in flight
+            val thawed = CompletableDeferred<Unit>()
+            engine.transport.script(
+                PUT,
+                *Array(3) { throwing(s3Failure(500)) },
+                waitsFor(thawed, throwing(requestTimeout())),
+                putSucceeds()
+            )
+            val upload = engine.submit(engine.machine(retries = true))
+            runCurrent()
+            advanceTimeBy(2_000)
+            runCurrent()
+            engine.transport.calls.size shouldBe 4
+
+            // When: the app goes HOME with no hold run, which closes the gate but, on Android 14, blocks no network;
+            // the process freezes a minute mid-attempt; and at the thaw S3's 400 RequestTimeout, sent once the
+            // upload's bytes stopped coming, ends the attempt (spike S8; S6's rare-bucket window end)
+            engine.coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 1))
+            advanceTimeBy(60_000)
+            runCurrent()
+            thawed.complete(Unit)
+            runCurrent()
+
+            // Then: it counted nothing, where a counted fourth failure would fail the upload, and was logged once: the
+            // upload waits, for an hour if need be, sending nothing behind the closed gate
+            upload.handle.state shouldBe WAITING
+            engine.uncountedLogs() shouldBe 1
+            advanceTimeBy(3_600_000)
+            runCurrent()
+            upload.handle.state shouldBe WAITING
+            engine.transport.calls.size shouldBe 4
+
+            // When: the app is visible again
+            engine.coordinator.grant(GrantState(visible = true, holdAttached = false, epoch = 1))
+            advanceUntilIdle()
+
+            // Then: the upload resumed, and completed
+            engine.transport.calls.size shouldBe 5
+            upload.handle.state shouldBe COMPLETED
+        }
+
+    @Test
+    fun `a failure is uncounted in each order the devices showed it beside the block`() = engineTest { engine ->
+        // Given: a hidden process under a hold run, on a usable network
+        engine.coordinator.grant(GrantState(visible = false, holdAttached = true, epoch = 1))
+        runCurrent()
+
+        // When / Then: the platform aborts a HeadObject's socket up to 9 ms before onBlockedStatusChanged(true), as
+        // S6 saw under Doze and battery saver, and its attempt ends before the block reaches the gate: uncounted
+        val abortedFirst = CompletableDeferred<Unit>()
+        val aborted = okHttpFailure(SocketException("Software caused connection abort"))
+        engine.transport.script(HEAD, waitsFor(abortedFirst, throwing(aborted)))
+        val (first, _) = engine.control()
+        runCurrent()
+        abortedFirst.complete(Unit)
+        runCurrent()
+        engine.coordinator.network(usable.copy(blocked = true, epoch = 1))
+        runCurrent()
+        first.events.filterIsInstance<TransferEvent.AttemptEnded>().single().countable shouldBe false
+
+        // Given: the process visible again, its hold run detached, on a usable network
+        engine.coordinator.network(usable.copy(epoch = 1))
+        engine.coordinator.grant(GrantState(visible = true, holdAttached = false, epoch = 2))
+        runCurrent()
+
+        // When: a HeadObject starts visible, and at HOME the block comes 52 ms before the activity stop, as in S6's
+        // HOME runs under battery saver and Data Saver, and the failure 5 s later
+        engine.transport.script(HEAD, waitsFor(CompletableDeferred(), throwing(aborted)))
+        val (second, _) = engine.control()
+        runCurrent()
+        engine.coordinator.network(usable.copy(blocked = true, epoch = 2))
+        advanceTimeBy(52)
+        engine.coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 3))
+        advanceTimeBy(5_000)
+        runCurrent()
+
+        // Then: uncounted too; the block had lasted 2 s by then, so the attempt ended cut short, before its failure
+        val ended = second.events.filterIsInstance<TransferEvent.AttemptEnded>().single()
+        ended.countable shouldBe false
+        (ended.outcome as AttemptOutcome.Failed).error.shouldBeInstanceOf<AttemptInterruption>()
+        engine.transport.calls.last().cancelled shouldBe true
+    }
+
+    @Test
     fun `a transfer outlasts a network drop`() = engineTest(gate = { held }, random = fixedRandom(0.5)) { engine ->
         // Given: a background upload under a hold run, so none of its attempts is countable, with a jitter of one half;
         // its first attempt loses its connection, the next eight find no network, and the tenth succeeds
@@ -592,35 +683,33 @@ class TransferGateTest {
     }
 
     @Test
-    fun `only a failure with no response is logged as uncounted, and once per transfer`() = engineTest(
-        gate = { held },
-        random = fixedRandom(0.5)
-    ) { engine ->
-        // Given: an upload under a hold run, whose first attempt S3 throttles, and whose next two get no response
-        engine.transport.script(
-            PUT,
-            throwing(s3Failure(503, "SlowDown")),
-            throwing(socketTimeout()),
-            throwing(socketTimeout()),
-            putSucceeds()
-        )
+    fun `only a failure with no response, or a request timeout, is logged as uncounted, and once per transfer`() =
+        engineTest(gate = { held }, random = fixedRandom(0.5)) { engine ->
+            // Given: an upload under a hold run, whose first attempt S3 throttles, and whose next two get no response
+            engine.transport.script(
+                PUT,
+                throwing(s3Failure(503, "SlowDown")),
+                throwing(socketTimeout()),
+                throwing(socketTimeout()),
+                putSucceeds()
+            )
 
-        // When: the throttled attempt fails
-        val upload = engine.submit(engine.machine(retries = true))
-        runCurrent()
+            // When: the throttled attempt fails
+            val upload = engine.submit(engine.machine(retries = true))
+            runCurrent()
 
-        // Then: S3 answered it, so it isn't logged as one with no response, though its attempt wasn't countable
-        engine.transport.calls.size shouldBe 1
-        engine.uncountedLogs() shouldBe 0
+            // Then: throttling is S3's answer, so it isn't logged, though its attempt wasn't countable
+            engine.transport.calls.size shouldBe 1
+            engine.uncountedLogs() shouldBe 0
 
-        // When: the two with no response fail, and the next attempt completes
-        advanceUntilIdle()
+            // When: the two with no response fail, and the next attempt completes
+            advanceUntilIdle()
 
-        // Then: the first of them was logged, once
-        upload.handle.state shouldBe COMPLETED
-        engine.transport.calls.size shouldBe 4
-        engine.uncountedLogs() shouldBe 1
-    }
+            // Then: the first of them was logged, once
+            upload.handle.state shouldBe COMPLETED
+            engine.transport.calls.size shouldBe 4
+            engine.uncountedLogs() shouldBe 1
+        }
 
     // A transfer shaped like a multipart upload's end: one part, sent with its slot, then CompleteMultipartUpload, a
     // control request. It shows IN_PROGRESS from the part's start to its end, as Swift's completing phase does, and
