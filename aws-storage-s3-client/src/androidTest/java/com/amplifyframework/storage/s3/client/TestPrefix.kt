@@ -30,7 +30,8 @@ import kotlinx.coroutines.withTimeout
 
 /**
  * A key prefix that one test owns, `public/s3-client-integ/<UUID>/`, in the area guests can reach. V2's suites share
- * the bucket and run at the same time, so a test writes, lists and deletes only under its own prefix.
+ * the bucket and run at the same time, so a test writes, lists and removes only under its own prefix; outside it, it
+ * may only read, or try to remove, a random key where nothing can be stored and the guest may not delete.
  */
 internal class TestPrefix private constructor(
     /** The prefix, ending in "/". */

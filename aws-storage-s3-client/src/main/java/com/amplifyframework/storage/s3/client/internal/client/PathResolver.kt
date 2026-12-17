@@ -137,12 +137,12 @@ internal class PathResolver(private val identityIdProvider: IdentityIdProvider?)
          */
         fun validateKey(key: String) {
             checkPath(key, ifEmpty = "Pass the object's key, such as \"public/photo.jpg\".")
-            // OkHttp resolves these segments, but S3 signs the path as it is, so the request can't name this key.
+            // OkHttp resolves these in a URL's path, which S3 signs as it is; one rule for every key, wherever it goes.
             key.split('/').firstOrNull { it == "." || it == ".." }?.let { segment ->
                 throw invalid(
                     "The path has a \"$segment\" segment.",
-                    "Remove the \".\" and \"..\" segments from the path: the HTTP client would resolve them, so a " +
-                        "key such as \"a/../b.jpg\" can't be sent as it is."
+                    "Remove the \".\" and \"..\" segments from the path: this client refuses them in every key, " +
+                        "since the HTTP client would resolve them in a URL's path."
                 )
             }
         }

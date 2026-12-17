@@ -81,12 +81,13 @@ data class S3ListResult(
 @ExperimentalAmplifyApi
 data class S3ListAllResult(val items: List<S3Item>, val excludedSubpaths: List<String>)
 
-/** What a `removeMany` call did. */
+/** What a `removeMany` call did; deleting is idempotent, so retrying [failures] and [unsentPaths] is safe. */
 @ExperimentalAmplifyApi
 data class S3RemoveManyResult @JvmOverloads constructor(
     /**
-     * One item per key S3 reported deleted, keys that never existed included, in S3's order per batch: its key and,
-     * in a versioned bucket, the delete marker's version ID; its other fields are null and its metadata empty.
+     * One item per key S3 reported deleted, keys that never existed included, in S3's order per batch: its key as sent,
+     * or S3's echo when no single sent key matches it, and, in a versioned bucket, the delete marker's version ID; its
+     * other fields are null and its metadata empty.
      */
     val removedItems: List<S3Item>,
     /** S3's per-key errors, then each key of a later batch that failed as a whole, with that batch's S3 code. */
@@ -94,13 +95,19 @@ data class S3RemoveManyResult @JvmOverloads constructor(
     /** Keys never sent, in input order, because an earlier batch failed as a whole; empty otherwise. */
     val unsentPaths: List<String> = emptyList()
 ) {
-    /** A key S3 did not report deleted. */
+    /** A key S3 did not report deleted, or a key of a later batch that failed as a whole. */
     data class Failure(
-        /** The key as sent. */
+        /** The key as sent, or S3's echo when no single sent key matches it. */
         val path: String,
-        /** S3's error code, such as "AccessDenied"; null when the batch got no S3 response. */
+        /**
+         * S3's error code, such as "AccessDenied", for the key or its whole batch; null when S3 sent none, though the
+         * SDK reports a 404 without a body as "NotFound".
+         */
         val code: String?,
-        /** S3's message; data, which may hold the key. */
+        /**
+         * S3's message for the key, data that may hold it; null when S3 sent none, and for a key of a batch that
+         * failed as a whole.
+         */
         val message: String?,
         /** The version ID the entry named, if any. */
         val versionId: String?
