@@ -20,6 +20,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.WorkerFactory
 import androidx.work.impl.WorkManagerImpl
 import androidx.work.impl.model.WorkSpec
 import androidx.work.impl.model.WorkSpecDao
@@ -45,11 +46,13 @@ import kotlinx.coroutines.test.runTest
 /**
  * Real WorkManager under Robolectric (§7): `WorkManagerTestInitHelper` with [clock] as WorkManager's clock, a
  * synchronous worker executor and, unless a test gives its own [taskExecutor], WorkManager's synchronous task executors.
- * Its scheduler starts work only when [driver] says its constraints are met, and stops it when [driver] says.
+ * Its scheduler starts work only when [driver] says its constraints are met, and stops it when [driver] says. It builds
+ * workers by their class names unless a test gives an app's [workerFactory].
  */
 internal class TestWorkManager(
     val clock: TestClock = TestClock(EPOCH_MS),
-    taskExecutor: Executor? = null
+    taskExecutor: Executor? = null,
+    workerFactory: WorkerFactory? = null
 ) {
     val context: Context = ApplicationProvider.getApplicationContext()
 
@@ -59,6 +62,7 @@ internal class TestWorkManager(
             .setExecutor(SynchronousExecutor())
             .setClock(clock)
             .apply { taskExecutor?.let(::setTaskExecutor) }
+            .apply { workerFactory?.let(::setWorkerFactory) }
             .build()
         if (taskExecutor == null) {
             WorkManagerTestInitHelper.initializeTestWorkManager(context, configuration)
@@ -84,6 +88,12 @@ internal class TestWorkManager(
     /** [scope]'s hold work, as WorkManager reports it. */
     fun infos(scope: ScopeKey = photos): List<WorkInfo> =
         workManager.getWorkInfosForUniqueWork(HoldWorkData.uniqueName(scope.hash16)).get()
+
+    /** Work [id]'s state, as WorkManager reports it; null once it is gone. */
+    fun state(id: UUID): WorkInfo.State? = workManager.getWorkInfoById(id).get()?.state
+
+    /** Whether WorkManager's processor still runs work [id], awaiting its worker's future. */
+    fun awaitsWorker(id: UUID): Boolean = WorkManagerImpl.getInstance(context).processor.isEnqueued(id.toString())
 
     /**
      * Work [id]'s spec as WorkManager saved it: what the request asked for, expedited or not included. Read through

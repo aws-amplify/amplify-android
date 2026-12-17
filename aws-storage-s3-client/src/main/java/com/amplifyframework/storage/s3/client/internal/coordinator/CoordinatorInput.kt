@@ -77,9 +77,17 @@ internal sealed interface CoordinatorInput {
     /** A run of the scope's hold work started and attached (§5.9). */
     data class HoldAttached(val run: HoldRun) : CoordinatorInput
 
-    /** [run] ended, [stopped] by WorkManager or [retried], with the stop's reason on API 31+. */
-    data class HoldDetached(val run: HoldRun, val stopped: Boolean, val retried: Boolean, val stopReason: Int?) :
-        CoordinatorInput
+    /**
+     * [run] ended: [stopped] by WorkManager, with the stop's reason on API 31+; [retried]; or [cancelled] by a
+     * cancellation that isn't a stop.
+     */
+    data class HoldDetached(
+        val run: HoldRun,
+        val stopped: Boolean,
+        val retried: Boolean,
+        val cancelled: Boolean,
+        val stopReason: Int?
+    ) : CoordinatorInput
 
     /** Enqueue [token]'s operation ended, with its [failure] or null. */
     data class WorkOp(val token: Long, val failure: Throwable?) : CoordinatorInput

@@ -96,10 +96,12 @@ import kotlinx.coroutines.selects.select
  *   earlier; its tick gives `Due` to every transfer whose deadline has passed, then finds the next with one scan.
  * - **The hold (§5.9).** While a persisted transfer is runnable, or one that isn't while the process is known not to
  *   be visible, its hold machine keeps the scope's hold work enqueued, and each run attached here holds the process
- *   until nothing has been runnable for 5 s. A persisted transfer starts once WorkManager is found, or found not needed
- *   in a process its workers don't run in; in WorkManager's own process, one that can't be had fails it before it
- *   writes or sends anything (D53). While visibility rests on the importance alone, or work waits with no grant, it
- *   has the importance read every 30 s, since an FGS has no callback.
+ *   until nothing has been runnable for 5 s; from API 31 a run grants only while job-backed (§5.8). A persisted
+ *   transfer starts once WorkManager is found, or found not needed in a process its workers don't run in; in
+ *   WorkManager's own process, one that can't be had fails it before it writes or sends anything (D53). While
+ *   visibility rests on the importance alone, work waits with no grant, or a run here with no network is attached in
+ *   a hidden process, it has the importance read every 30 s, since neither an FGS nor a job's start or end has a
+ *   callback.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
@@ -283,10 +285,11 @@ internal class TransferCoordinator(
     }
 
     /**
-     * [run] ended, [stopped] by WorkManager or [retried]; non-suspending, so a stopped worker's `finally` can call it.
+     * [run] ended, [stopped] by WorkManager, [retried], or [cancelled] otherwise; non-suspending, so a stopped worker's
+     * `finally` can call it.
      */
-    fun detachHold(run: HoldRun, stopped: Boolean, retried: Boolean, stopReason: Int?) {
-        inbox.trySend(CoordinatorInput.HoldDetached(run, stopped, retried, stopReason))
+    fun detachHold(run: HoldRun, stopped: Boolean, retried: Boolean, stopReason: Int?, cancelled: Boolean = false) {
+        inbox.trySend(CoordinatorInput.HoldDetached(run, stopped, retried, cancelled, stopReason))
     }
 
     /** A tick as the wake sends one: a test seam, so a test can send a late or a stale one. */
@@ -397,7 +400,13 @@ internal class TransferCoordinator(
                         "Transfer coordinator $hash16: WorkManager stopped a hold run$reason."
                     }
                 }
-                hold.detached(input.run, input.stopped, input.retried)
+                if (input.cancelled) {
+                    logger.warn {
+                        "Transfer coordinator $hash16: a hold run was cancelled without a stop; it asks WorkManager " +
+                            "about its work."
+                    }
+                }
+                hold.detached(input.run, input.stopped, input.retried, input.cancelled)
             }
             is CoordinatorInput.WorkOp -> hold.workOp(input.token, input.failure)
             is CoordinatorInput.Barrier -> barriers.addLast(PendingBarrier(lastWrite, input.done))
@@ -1113,11 +1122,14 @@ internal class TransferCoordinator(
     // Every 30 s while work waits with no grant, so an FGS that starts opens the gate, or while transfers run visible
     // on the importance alone, so one that stops ends visibility: neither has a callback (§5.8). An attached hold run
     // keeps the gate open, not visibility, so it still polls: visibility decides what counts and what wants a hold.
+    // A hidden process with a run here that has no network polls too, as its grant may rest on the importance alone,
+    // so a job's binding, or the end of the one that backs it, is seen.
     private fun keepImportancePoll() {
         val grant = gate.grant
         val waiting = !grant.isGranted && hasParkedWork()
         val onImportance = persistedRunnable + unpersistedRunnable > 0 && grant.visible && !grant.activityStarted
-        if (!environment.monitors.pollsImportance || !(waiting || onImportance)) {
+        val runOnImportance = hold.hasLiveRunWithoutNetwork && !grant.visible
+        if (!environment.monitors.pollsImportance || !(waiting || onImportance || runOnImportance)) {
             importancePollAt = null
         } else if (importancePollAt == null) {
             importancePollAt = clock.now().plusSaturating(IMPORTANCE_POLL_INTERVAL).also(::note)
@@ -1163,7 +1175,7 @@ internal class TransferCoordinator(
             later { run.outcome.complete(outcome) }
         }
 
-        override fun runsChanged(delta: Int) = environment.monitors.holdRuns(delta)
+        override fun runsChanged(delta: Int, withNetwork: Boolean) = environment.monitors.holdRuns(delta, withNetwork)
 
         override fun otherProcess() {
             if (!workersHere) return

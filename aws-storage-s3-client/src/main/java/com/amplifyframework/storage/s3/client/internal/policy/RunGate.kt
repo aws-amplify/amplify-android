@@ -16,10 +16,11 @@ package com.amplifyframework.storage.s3.client.internal.policy
 
 /**
  * Whether the process may make network requests (§5.8): it is [visible], with a started activity or an importance of
- * 100, 125 (its own foreground service) or 200, or some coordinator has a hold run attached. [epoch] grows at each
- * loss of either, never at a gain. [activityStarted] says whether an activity is started: visibility without one rests
- * on the importance alone, which an FGS changes with no callback. [known] is false until the monitor's first read or
- * started activity, so an unread process isn't taken for a hidden one.
+ * 100, 125 (its own foreground service) or 200, or [holdAttached], some coordinator has a hold run attached that is
+ * job-backed, any below API 31. [epoch] grows at each loss of either, never at a gain. [activityStarted] says whether
+ * an activity is started: visibility without one rests on the importance alone, which an FGS changes with no callback.
+ * [known] is false until the monitor's first read or started activity, so an unread process isn't taken for a hidden
+ * one.
  */
 internal data class GrantState(
     val visible: Boolean,

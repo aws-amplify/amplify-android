@@ -33,6 +33,7 @@ internal class TransferHoldWorker(context: Context, params: WorkerParameters) : 
         runHold(
             id,
             runAttemptCount,
+            Build.VERSION.SDK_INT >= 28 && network != null,
             inputData,
             tags,
             { TransferRuntime.get(applicationContext) },
@@ -53,15 +54,22 @@ internal class TransferHoldWorker(context: Context, params: WorkerParameters) : 
 internal enum class HoldResult { SUCCESS, RETRY, FAILURE }
 
 /**
- * One run of hold work [id], the worker's [attempt]: decodes its scope from [data] and [tags], attaches to the scope's
- * coordinator in [runtime], headless if no client is registered, and waits for the coordinator to let it go; it
- * detaches whatever happens, without suspending, saying whether it retried. Work of a foreign or newer format fails.
- * Only a stop's cancellation propagates, as WorkManager expects; any other exception while it waits is a bug, retried,
- * so it never FAILs the work.
+ * One run of hold work [id], the worker's [attempt], [withNetwork] if WorkManager gave it one: decodes its scope from
+ * [data] and [tags], attaches to the scope's coordinator in [runtime], headless if no client is registered, and waits
+ * for the coordinator to let it go; it detaches whatever happens, without suspending, saying how it ended. Work of a
+ * foreign or newer format fails. Only a stop's cancellation propagates, as WorkManager expects; any other exception
+ * while it waits is a bug, retried, so the worker never returns failure for an attached run.
+ *
+ * WorkManager still FAILs the work, past this `catch`, if the worker's future is collected while it waits: its
+ * completer is reachable only through what the run awaits (spike S14). That can't happen here: [TransferRuntime]'s
+ * registry holds the coordinator, which holds the run, in `attaching` and then in `HoldControl`'s runs, and so its
+ * `outcome`; and the run never suspends on anything only it references. The other cancellation, a bug or a collected
+ * future, detaches with a query, as a stop does, rather than as a retry WorkManager backs off: its work may be FAILED.
  */
 internal suspend fun runHold(
     id: UUID,
     attempt: Int,
+    withNetwork: Boolean,
     data: Data,
     tags: Set<String>,
     runtime: () -> TransferRuntime,
@@ -82,9 +90,10 @@ internal suspend fun runHold(
         // Its runtime has stopped, which only tests do.
         return HoldResult.RETRY
     }
-    val run = HoldRun(id, scope, attempt)
+    val run = HoldRun(id, scope, attempt, withNetwork)
     if (!coordinator.attachHold(run)) return HoldResult.RETRY
     var result = HoldResult.RETRY
+    var cancelled = false
     try {
         result = when (run.outcome.await()) {
             HoldOutcome.IDLE -> HoldResult.SUCCESS
@@ -92,13 +101,18 @@ internal suspend fun runHold(
         }
     } catch (e: CancellationException) {
         if (isStopped()) throw e
-        result = HoldResult.RETRY
+        cancelled = true
     } catch (e: Exception) {
         result = HoldResult.RETRY
     } finally {
         val stopped = isStopped()
-        val retried = !stopped && result == HoldResult.RETRY
-        coordinator.detachHold(run, stopped = stopped, retried = retried, stopReason = stopReason())
+        coordinator.detachHold(
+            run,
+            stopped = stopped,
+            retried = !stopped && !cancelled && result == HoldResult.RETRY,
+            cancelled = !stopped && cancelled,
+            stopReason = stopReason()
+        )
     }
     return result
 }

@@ -252,7 +252,8 @@ class RetryClassificationTest {
             // short as OkHttp and okio report them, a reset, h2's bare length check, a stale chunked upload and a
             // broken pipe; on ART, a host lookup over a GaiException, refused connections over an ErrnoException and a
             // ConnectException, a connect timeout, and a handshake closed early, whose EOFException isn't a cut body
-            // and which refused no certificate
+            // and which refused no certificate; and S2's and S8's at a network cut or a thaw (gate 0c): an aborted
+            // socket, a connect aborted over ECONNABORTED, and Okio's timeouts over a closed or an aborted socket
             val fixture = Fixture()
             val rows = measuredBodyFailures() + DeviceFailures.network + DeviceFailures.unknownHost
 
