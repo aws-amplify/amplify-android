@@ -37,6 +37,9 @@ internal class AppSyncAuthModeResolver(private val authorization: AppSyncAuthori
     /**
      * Returns the candidates to try, in order. Never empty: it falls back to the configured default,
      * so a caller always has something to attempt.
+     *
+     * @throws AppSyncProviderNotConfiguredException if the request overrides its auth mode with one
+     *   that has no configured authorizer.
      */
     fun resolve(request: GraphQLRequest<*>): List<AppSyncAuthCandidate> {
         val default = authorization.defaultAuthorizer.let { AppSyncAuthCandidate(it.authMode, it) }
@@ -55,7 +58,10 @@ internal class AppSyncAuthModeResolver(private val authorization: AppSyncAuthori
         val override = (request as? AppSyncGraphQLRequest<*>)?.authorizationType?.toAuthMode() ?: return null
         // An override naming a mode with no authorizer is a configuration error, not a reason to
         // silently use a different identity than the caller asked for.
-        return candidateFor(override)
+        return candidateFor(override) ?: throw AppSyncProviderNotConfiguredException(
+            message = "The request overrides its auth mode with $override, but the client has no " +
+                "authorizer for that mode."
+        )
     }
 
     /**

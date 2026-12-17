@@ -169,16 +169,7 @@ class AmplifyAppSyncClient(val configuration: Configuration) {
      * concurrency to work.
      */
     private suspend fun <T> send(request: GraphQLRequest<T>): Result<GraphQLResponse<T>, AppSyncException> {
-        if (closed.get()) {
-            // A lifecycle misuse, not a bad request: AppSyncRequestException would tell the caller to
-            // correct a request that was fine.
-            return Result.Failure(
-                AppSyncInvalidConfigException(
-                    message = "This client has been closed and cannot be reused.",
-                    recoverySuggestion = "Create a new AmplifyAppSyncClient."
-                )
-            )
-        }
+        if (closed.get()) return Result.Failure(closedException())
 
         return try {
             Result.Success(withContext(Dispatchers.IO) { transport.execute(request) })
@@ -202,12 +193,7 @@ class AmplifyAppSyncClient(val configuration: Configuration) {
     fun <T> subscribe(request: GraphQLRequest<T>): Flow<SubscriptionEvent<T>> = flow {
         // Checked at collection rather than call time, so a closed client fails the collector rather
         // than throwing from a function that only builds a cold flow.
-        if (closed.get()) {
-            throw AppSyncValidationException(
-                message = "This client has been closed and cannot be reused.",
-                recoverySuggestion = "Create a new AmplifyAppSyncClient."
-            )
-        }
+        if (closed.get()) throw closedException()
         emitAll(subscriber.subscribe(request))
     }
 
@@ -240,6 +226,13 @@ class AmplifyAppSyncClient(val configuration: Configuration) {
             teardownScope.launch { subscriber.close() }
         }
     }
+
+    // A lifecycle misuse, not a bad request: an AppSyncRequestException would tell the caller to correct
+    // a request that was fine. Shared by every operation so a closed client is one condition to handle.
+    private fun closedException() = AppSyncInvalidConfigException(
+        message = "This client has been closed and cannot be reused.",
+        recoverySuggestion = "Create a new AmplifyAppSyncClient."
+    )
 
     // ── Configuration ───────────────────────────────────────────────────
 
