@@ -35,6 +35,7 @@ import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3Bucket
 import com.amplifyframework.storage.s3.client.S3BucketInfo
+import com.amplifyframework.storage.s3.client.S3CopyOptions
 import com.amplifyframework.storage.s3.client.S3GetUrlOptions
 import com.amplifyframework.storage.s3.client.S3ListOptions
 import com.amplifyframework.storage.s3.client.S3Path
@@ -270,6 +271,27 @@ class ErrorPrivacyTest {
 
     // A key with U+0001, which removeMany refuses; its text names the code point, never the key.
     private val notXmlKey = "private/$identityId/photo\u0001.jpg"
+
+    // copy's failure from the private key, built from the identity ID, to [destination], with [options], on a client
+    // whose SDK calls never retry and whose engine answers with [answer].
+    private suspend fun copyFailure(
+        options: S3CopyOptions = S3CopyOptions.defaults(),
+        destination: S3Path = S3Path.fromIdentityId { "private/$it/copy.jpg" },
+        answer: suspend (HttpRequest) -> HttpResponse = { s3Response(200) }
+    ): AmplifyS3Exception {
+        val client = testClient(
+            engine = CapturingHttpEngine(answer),
+            options = AmplifyS3ClientOptions {
+                identityIdProvider = IdentityIdProvider { identityId }
+                configureClient { retryStrategy { maxAttempts = 1 } }
+            }
+        )
+        return client.copy(S3Path.fromIdentityId { "private/$it/photo.jpg" }, destination, options)
+            .shouldBeFailure().error
+    }
+
+    // An access point ARN as copy's source bucket, which names the account.
+    private val accessPointArn = "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap"
 
     // A list of a prefix that [build] makes from the identity ID; the error must show neither the ID nor the prefix.
     private fun identityPrefix(name: String, build: (identityId: String) -> String): Source {
@@ -552,6 +574,51 @@ class ErrorPrivacyTest {
             removeManyFailure {
                 s3DeleteResult("<Deleted><Key>$key</Key></Deleted><Deleted><DeleteMarker>true</DeleteMarker></Deleted>")
             }
+        },
+        // copy: S3's errors for the CopyObject, its size limit's own text among them, and the copy's two checks.
+        Source("copy's NoSuchKey, whose Key element names the source key", "The specified key does not exist") {
+            copyFailure {
+                s3Response(404, s3ErrorXml("NoSuchKey", "The specified key does not exist.", extra = "<Key>$key</Key>"))
+            }
+        },
+        Source("copy's AccessDenied, whose message names the principal and the source object's ARN", "not authorized") {
+            copyFailure { s3Response(403, s3ErrorXml("AccessDenied", accessDeniedMessage)) }
+        },
+        Source("copy's source over 5 GiB, whose message gives the limit", "maximum allowable", holdsSecret = false) {
+            copyFailure {
+                s3Response(
+                    400,
+                    s3ErrorXml(
+                        "InvalidRequest",
+                        "The specified copy source is larger than the maximum allowable size for a copy source: " +
+                            "5368709120"
+                    )
+                )
+            }
+        },
+        Source("copy's 200 whose body is S3's InternalError, whose message names the key", "We could not copy") {
+            copyFailure { s3Response(200, s3ErrorXml("InternalError", "We could not copy $key.")) }
+        },
+        Source("a copy onto the source itself", null, cause = Cause.NONE, given = { listOf(key) }) {
+            copyFailure(destination = S3Path.fromIdentityId { "private/$it/photo.jpg" })
+        },
+        Source(
+            "copy from an access point ARN, which names the account",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(accessPointArn) }
+        ) {
+            copyFailure(S3CopyOptions { sourceBucket = bucketInfo(accessPointArn, "us-east-1") })
+        },
+        // Its text names the option instead of the name.
+        Source(
+            "copy to a fromOutputs name with an escape sequence",
+            null,
+            holdsSecret = false,
+            cause = Cause.NONE,
+            given = { listOf("vid$esc[2Jeos", "$esc") }
+        ) {
+            copyFailure(S3CopyOptions { destinationBucket = S3Bucket.fromOutputs("vid$esc[2Jeos") })
         },
         // Bucket resolution: the client's own errors, with nothing underneath.
         bucketReference("a fromOutputs name that buckets doesn't have", S3Bucket.fromOutputs("videos")),

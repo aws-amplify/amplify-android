@@ -32,17 +32,19 @@ internal class BucketResolver(private val settings: ClientSettings, private val 
      * `buckets` entry with exactly that name, and `fromBucketInfo` its own name and region, checked as the constructor
      * checks a `buckets` entry. [accelerate] is true only for a data request or a presigned URL that uses S3 Transfer
      * Acceleration; then a bucket name with a dot or an ASCII upper-case letter is refused, after those checks.
+     * [passedAs], the option a copy's bucket came from, goes into a `fromBucketInfo` bucket's texts and into the
+     * `fromOutputs` text that leaves out the name, so they tell the copy's two buckets apart.
      *
      * @throws AmplifyS3ValidationException for a `fromOutputs` name that `buckets` doesn't have, or an invalid
      *   `fromBucketInfo` bucket.
      * @throws AmplifyS3ConfigurationException with [accelerate], for a bucket name with a dot or an ASCII upper-case
      *   letter.
      */
-    fun scope(bucket: S3Bucket?, accelerate: Boolean): ScopeKey {
+    fun scope(bucket: S3Bucket?, accelerate: Boolean, passedAs: String? = null): ScopeKey {
         val scope = when (val reference = bucket?.reference) {
             null -> settings.configuration.let { ScopeKey.of(it.bucket, it.region) }
-            is S3Bucket.Reference.Outputs -> outputsScope(reference.name)
-            is S3Bucket.Reference.Info -> infoScope(reference.bucketInfo)
+            is S3Bucket.Reference.Outputs -> outputsScope(reference.name, passedAs)
+            is S3Bucket.Reference.Info -> infoScope(reference.bucketInfo, passedAs)
         }
         if (accelerate) checkAcceleration(scope.bucket)
         return scope
@@ -52,12 +54,13 @@ internal class BucketResolver(private val settings: ClientSettings, private val 
     fun client(scope: ScopeKey, accelerate: Boolean): S3Client = clients.client(scope.region, accelerate)
 
     // The constructor checked every entry, so a found one needs no check.
-    private fun outputsScope(name: String): ScopeKey {
+    private fun outputsScope(name: String, passedAs: String?): ScopeKey {
         val info = settings.configuration.buckets[name] ?: throw AmplifyS3ValidationException(
             if (name.hasControlCharacter()) {
-                // Without the name, as the constructor leaves out a buckets name with a control character.
-                "No bucket in AmplifyS3ClientConfiguration.buckets has the name passed to S3Bucket.fromOutputs, " +
-                    "which contains a control character."
+                // Without the name, as the constructor leaves it out; copy's option, if any, says which bucket failed.
+                val option = passedAs?.let { " in $it" }.orEmpty()
+                "No bucket in AmplifyS3ClientConfiguration.buckets has the name passed to S3Bucket.fromOutputs" +
+                    "$option, which contains a control character."
             } else {
                 "No bucket named \"$name\" is in AmplifyS3ClientConfiguration.buckets."
             },
@@ -66,11 +69,12 @@ internal class BucketResolver(private val settings: ClientSettings, private val 
         return ScopeKey.of(info.bucketName, info.region)
     }
 
-    // Bucket names aren't private, so a region's text names the bucket, telling a copy's source from its destination.
-    private fun infoScope(info: S3BucketInfo): ScopeKey {
+    // Bucket names aren't private, so a region's text names the bucket; an invalid name can't, so the option does.
+    private fun infoScope(info: S3BucketInfo, passedAs: String?): ScopeKey {
+        val option = passedAs?.let { ", passed as $it," }.orEmpty()
         info.validate(
-            nameSubject = "The bucket in S3Bucket.fromBucketInfo",
-            regionSubject = "The bucket \"${info.bucketName}\" in S3Bucket.fromBucketInfo"
+            nameSubject = "The bucket in S3Bucket.fromBucketInfo$option",
+            regionSubject = "The bucket \"${info.bucketName}\" in S3Bucket.fromBucketInfo$option"
         )
         return ScopeKey.of(info.bucketName, info.region)
     }

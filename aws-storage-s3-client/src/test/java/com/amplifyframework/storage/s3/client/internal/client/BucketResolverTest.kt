@@ -93,9 +93,10 @@ class BucketResolverTest {
     private fun BucketResolver.shouldRefuse(
         bucket: S3Bucket?,
         expected: AmplifyS3Exception,
-        accelerate: Boolean = false
+        accelerate: Boolean = false,
+        passedAs: String? = null
     ) {
-        val error = shouldThrow<AmplifyS3Exception> { scope(bucket, accelerate) }
+        val error = shouldThrow<AmplifyS3Exception> { scope(bucket, accelerate, passedAs) }
         withClue(bucket) {
             error.toString() shouldBe expected.toString()
             error.cause.shouldBeNull()
@@ -233,6 +234,39 @@ class BucketResolverTest {
         // no region's text shows a name's control character
         val resolver = resolver()
         cases.forEach { (bucket, expected) -> resolver.shouldRefuse(bucket, expected) }
+    }
+
+    @Test
+    fun `the option a copy passes goes into a fromBucketInfo bucket's texts and a fromOutputs text without the name`() {
+        // Given: the option copy passes for its source's bucket, and buckets that fail each kind of check, among them
+        // a fromOutputs name with a control character, which no text quotes
+        val resolver = resolver()
+        val option = "S3CopyOptions.sourceBucket"
+        val passed = "$INFO, passed as $option,"
+        val photos = "$PHOTOS, passed as $option,"
+        val cases = listOf(
+            info("") to invalid("$passed has an empty or blank bucket name.", NAME),
+            info("my photos") to invalid("$passed has the bucket name \"my photos\", which contains whitespace.", NAME),
+            info("my${Char(0)}photos") to invalid("$passed has a bucket name that contains a control character.", NAME),
+            info("my-photos", "") to invalid("$photos has an empty or blank region.", REGION),
+            info("my-photos", "EU-WEST-1") to
+                invalid("$photos has the region \"EU-WEST-1\", which contains $CHARSET.", REGION),
+            S3Bucket.fromOutputs("vid${Char(7)}eos") to invalid(
+                "No bucket in AmplifyS3ClientConfiguration.buckets has the name passed to S3Bucket.fromOutputs in " +
+                    "$option, which contains a control character.",
+                MISSING
+            ),
+            S3Bucket.fromOutputs("videos") to missingName("videos")
+        )
+
+        // When / Then: each fromBucketInfo text names the option after its subject, and the fromOutputs text that
+        // leaves out the name names it too, so a copy's two buckets can be told apart even by a name that can't be
+        // quoted; the fromOutputs text that quotes the name is the one every operation gets; and valid buckets
+        // resolve as they do without the option
+        cases.forEach { (bucket, expected) -> resolver.shouldRefuse(bucket, expected, passedAs = option) }
+        listOf(info("my-photos"), S3Bucket.fromOutputs("photos")).forEach {
+            resolver.scope(it, accelerate = false, passedAs = option) shouldBe resolver.scope(it, accelerate = false)
+        }
     }
 
     @Test

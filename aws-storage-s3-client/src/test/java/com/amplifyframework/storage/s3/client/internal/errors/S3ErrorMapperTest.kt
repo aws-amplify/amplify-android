@@ -338,8 +338,9 @@ class S3ErrorMapperTest {
     fun `S3's other responses are service errors that say whether to retry, set the region or restore`() =
         runTest(timeout = 60.seconds) {
             // Given: S3 answering with the transient codes and statuses, a redirect, the region mismatches, the
-            // presigned-parameter error, archived objects, a 412 with and without a body, acceleration that is off,
-            // other codes, and a CopyObject 200 whose body is S3's error, which the SDK reports as 500
+            // presigned-parameter error, archived objects, a 412 with and without a body, acceleration that is off, a
+            // copy source over 5 GiB, other codes, and a CopyObject 200 whose body is S3's error, which the SDK
+            // reports as 500
             val fixture = Fixture()
             val region = mapOf("x-amz-bucket-region" to "eu-west-1")
             val archived = "Restore the archived object, then try again."
@@ -593,6 +594,25 @@ class S3ErrorMapperTest {
                     service(
                         "S3 Transfer Acceleration is not on for this bucket. S3 returned HTTP 400 InvalidRequest.",
                         "Turn on Transfer Acceleration for the bucket, or turn off useAccelerateEndpoint.",
+                        400,
+                        "InvalidRequest"
+                    )
+                ),
+                Triple(
+                    S3Call.COPY,
+                    s3Response(
+                        400,
+                        s3ErrorXml(
+                            "InvalidRequest",
+                            "The specified copy source is larger than the maximum allowable size for a copy source: " +
+                                "5368709120"
+                        )
+                    ),
+                    service(
+                        "The source object is larger than 5 GiB, the most one CopyObject copies. S3 returned " +
+                            "HTTP 400 InvalidRequest.",
+                        "Copy an object over 5 GiB in parts, with UploadPartCopy through s3Client: copy sends one " +
+                            "CopyObject and doesn't copy in parts.",
                         400,
                         "InvalidRequest"
                     )
