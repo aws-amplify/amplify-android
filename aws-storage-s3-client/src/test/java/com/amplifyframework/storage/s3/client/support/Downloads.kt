@@ -16,6 +16,7 @@ package com.amplifyframework.storage.s3.client.support
 
 import com.amplifyframework.storage.s3.client.S3ByteRange
 import com.amplifyframework.storage.s3.client.S3DownloadDataResult
+import com.amplifyframework.storage.s3.client.S3DownloadResult
 import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.TransferHandle
@@ -25,13 +26,17 @@ import com.amplifyframework.storage.s3.client.internal.coordinator.HandleRef
 import com.amplifyframework.storage.s3.client.internal.coordinator.TransferCoordinator
 import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.DownloadDestination
 import com.amplifyframework.storage.s3.client.internal.machines.DownloadMachine
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.transport.COPY_CHUNK
 import com.amplifyframework.storage.s3.client.internal.transport.ContentRange
 import com.amplifyframework.storage.s3.client.internal.transport.DataSink
 import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
@@ -145,6 +150,79 @@ internal fun EngineHarness.submitDownload(
     val operation = S3Operation(handle)
     coordinator.submit(TransferRequest(id, null, machine, HandleRef.data(handle), operation, context))
     return DownloadSubmitted(id, handle, operation, sink)
+}
+
+/** A downloadFile transfer submitted as the API submits one: its handle and operation, held by the test, and files. */
+internal class FileDownloadSubmitted(
+    val id: TransferId,
+    val handle: TransferHandle<S3DownloadResult>,
+    val operation: S3Operation<S3DownloadResult>,
+    /** The local file it writes. */
+    val local: File,
+    /** Its partial file, beside [local]. */
+    val partial: File
+) {
+    /** The tag of its [attempt]-th attempt. */
+    fun tag(attempt: Int = 1) = AttemptTag(id, 0, attempt)
+}
+
+/**
+ * Submits a downloadFile transfer of [path], or of [range] of it, into [local] to [coordinator] as the API does:
+ * persisted, its partial file beside [local], with a handle and an operation of its own.
+ */
+internal fun EngineHarness.submitDownloadFile(
+    local: File,
+    range: S3ByteRange? = null,
+    path: S3Path = S3Path.fromString("public/video.mp4"),
+    accelerate: Boolean = false,
+    context: ServiceContext = this.context,
+    coordinator: TransferCoordinator = this.coordinator
+): FileDownloadSubmitted {
+    val id = TransferId.random()
+    val machine = DownloadMachine.toFile(id, path, coordinator.scope, accelerate, range, local)
+    val partial = File(local.parentFile, DownloadDestination.partialName(local, id))
+    return submitFile(id, machine, local, partial, context, coordinator)
+}
+
+/**
+ * Submits the file download [record] saved, rebuilt from it: a machine from the record, given [context] at once, in the
+ * coordinator that goes on from the record's revision; the process-death tests' next process calls it. A test seam:
+ * reattach builds its entries from the store's load instead.
+ */
+internal fun EngineHarness.resubmitDownload(
+    record: TransferRecord,
+    context: ServiceContext = this.context,
+    coordinator: TransferCoordinator = this.coordinator
+): FileDownloadSubmitted {
+    val machine = checkNotNull(DownloadMachine.rebuilt(record, coordinator.scope)) { "The record can't be rebuilt." }
+    val local = checkNotNull(record.localPath)
+    val partial = File(local.parentFile, checkNotNull(record.partialName))
+    return submitFile(record.id, machine, local, partial, context, coordinator, record)
+}
+
+private fun EngineHarness.submitFile(
+    id: TransferId,
+    machine: DownloadMachine,
+    local: File,
+    partial: File,
+    context: ServiceContext,
+    coordinator: TransferCoordinator,
+    rebuilt: TransferRecord? = null
+): FileDownloadSubmitted {
+    val handle = TransferHandle<S3DownloadResult>(id, machine.progress, coordinator.control, delivery)
+    val operation = S3Operation(handle)
+    coordinator.submit(
+        TransferRequest(
+            id,
+            TransferKind.DOWNLOAD_FILE,
+            machine,
+            HandleRef.download(handle),
+            operation,
+            context,
+            rebuilt
+        )
+    )
+    return FileDownloadSubmitted(id, handle, operation, local, partial)
 }
 
 /** The GetObject requests the transport was sent, oldest first. */

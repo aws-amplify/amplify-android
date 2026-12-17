@@ -30,10 +30,13 @@ import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.internal.machines.PartialFileShortened
 import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ContentRange
 import com.amplifyframework.storage.s3.client.internal.transport.DataSink
+import com.amplifyframework.storage.s3.client.internal.transport.DownloadFileErrors
+import com.amplifyframework.storage.s3.client.internal.transport.DownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
@@ -42,6 +45,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.ListPartsReques
 import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.internal.transport.PartsPage
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
@@ -469,16 +473,11 @@ class EffectsTest {
     }
 
     @Test
-    fun `the effects later PRs fill fail as not implemented yet`() = runTest(timeout = 10.seconds) {
-        // Given: the effects whose bodies the downloadFile and uploadData PRs write
-        val unfilled = mapOf(
-            EffectRequest.CheckDestination(File("/data/a.txt")) to "Checking a download's destination",
-            EffectRequest.FreeSpace(File("/data")) to "Checking free space",
-            EffectRequest.Stage(ByteArray(4)) { File("/data") } to "Staging uploadData's bytes",
-            EffectRequest.Move(File("/data/.a.part"), File("/data/a")) to "Moving a downloaded file"
-        )
+    fun `the effect a later PR fills fails as not implemented yet`() = runTest(timeout = 10.seconds) {
+        // Given: the effect whose body the uploadData PR writes
+        val unfilled = mapOf(EffectRequest.Stage(ByteArray(4)) { File("/data") } to "Staging uploadData's bytes")
 
-        // When / Then: each fails with its not-implemented error, which never names its path
+        // When / Then: it fails with its not-implemented error, which never names its path
         unfilled.forEach { (request, what) ->
             withClue(what) {
                 val error = perform(request).shouldBeInstanceOf<EffectOutcome.Failed>().error
@@ -486,6 +485,104 @@ class EffectsTest {
                 listOf(error.message, error.recoverySuggestion).forEach { it.orEmpty() shouldNotContain "/data" }
             }
         }
+    }
+
+    @Test
+    fun `a file download's check, free space and rename go through its files, their refusals as they are`() =
+        runTest(timeout = 10.seconds) {
+            // Given: files that pass one local file and refuse another, answer a free-space question and rename
+            val refusal = DownloadFileErrors.missingDirectory()
+            val calls = mutableListOf<String>()
+            val files = object : DownloadFiles {
+                override fun checkDestination(local: File) {
+                    calls += "check ${local.name}"
+                    if (local.name == "b.txt") throw refusal
+                }
+
+                override fun availableBytes(directory: File): Long? = 4_096L.also { calls += "space ${directory.name}" }
+
+                override fun move(partial: File, local: File): Long = 7L.also { calls += "move ${partial.name}" }
+            }
+
+            // When
+            val checked = perform(EffectRequest.CheckDestination(File("/data/a.txt"), files))
+            val refused = perform(EffectRequest.CheckDestination(File("/data/b.txt"), files))
+            val space = perform(EffectRequest.FreeSpace(File("/data"), files))
+            val moved = perform(EffectRequest.Move(File("/data/.a.part"), File("/data/a.txt"), files))
+
+            // Then: each answers with its files' answer, a refusal as the files' own local-file error
+            checked shouldBe EffectOutcome.DestinationChecked
+            refused.shouldBeInstanceOf<EffectOutcome.Failed>().error shouldBeSameInstanceAs refusal
+            space shouldBe EffectOutcome.SpaceChecked(4_096)
+            moved shouldBe EffectOutcome.Moved(7)
+            calls shouldBe listOf("check a.txt", "check b.txt", "space data", "move .a.part")
+        }
+
+    @Test
+    fun `a checkpoint gives the bytes its sink holds once durable, fewer for a partial file something cut`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a partial file of 300 bytes, which a checkpoint of 500 asks about, and one of 300 asks about
+            val file = Files.createTempFile("partial", ".part").toFile().apply { writeBytes(ByteArray(300)) }
+            val sink = PartialFileSink(file)
+
+            // When
+            val short = perform(EffectRequest.Checkpoint(tag, sink, 500))
+            val whole = perform(EffectRequest.Checkpoint(tag, sink, 300))
+
+            // Then: the bytes it holds of those asked, durable
+            short shouldBe EffectOutcome.Checkpointed(300)
+            whole shouldBe EffectOutcome.Checkpointed(300)
+            file.delete()
+        }
+
+    @Test
+    fun `an attempt whose partial file holds fewer bytes than it kept sends nothing, and says what it holds`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a partial file of 250 bytes, an attempt that kept 600, and a transport with nothing scripted
+            val file = Files.createTempFile("partial", ".part").toFile().apply { writeBytes(ByteArray(250)) }
+            val transport = FakeTransport()
+
+            // When
+            val outcome = perform(attempt(testGet(sink = PartialFileSink(file), from = 600), transport))
+
+            // Then: the attempt failed with the bytes the partial holds, which the machine goes on from, before any
+            // request; the file is as it was
+            val failed = outcome.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome
+                .shouldBeInstanceOf<AttemptOutcome.Failed>()
+            failed.error.shouldBeInstanceOf<PartialFileShortened>().held shouldBe 250
+            transport.calls.shouldBeEmpty()
+            file.length() shouldBe 250
+            file.delete()
+        }
+
+    @Test
+    fun `an attempt releases its sink at its end, whatever it came to`() = runTest(timeout = 10.seconds) {
+        // Given: a sink that counts its releases, and a transport whose first GetObject serves a body and whose second
+        // fails
+        var releases = 0
+        val sink = object : DownloadSink {
+            override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) = Unit
+
+            override fun truncate(size: Long) = Unit
+
+            override fun force() = Unit
+
+            override fun release() {
+                releases += 1
+            }
+        }
+        val transport = FakeTransport().apply {
+            script(GET, serves(wholeObject(10), objectBytes(10)), throwing(IOException("Connection reset")))
+        }
+
+        // When
+        val served = perform(attempt(testGet(sink = sink), transport))
+        val failed = perform(attempt(testGet(sink = sink), transport))
+
+        // Then: one release each, after its body or its failure, so a paused download holds no file open
+        served.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome.shouldBeInstanceOf<AttemptOutcome.Get>()
+        failed.shouldBeInstanceOf<EffectOutcome.Attempted>().outcome.shouldBeInstanceOf<AttemptOutcome.Failed>()
+        releases shouldBe 2
     }
 
     private fun part(number: Int) = ListedPart(number, 5_242_880, "\"etag-$number\"")

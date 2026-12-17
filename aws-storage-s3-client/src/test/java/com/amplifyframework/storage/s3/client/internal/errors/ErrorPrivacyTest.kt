@@ -74,12 +74,14 @@ import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
 import com.amplifyframework.storage.s3.client.internal.transport.DataSink
+import com.amplifyframework.storage.s3.client.internal.transport.DownloadFileErrors
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
+import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
@@ -93,6 +95,8 @@ import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
+import com.amplifyframework.storage.s3.client.support.FileDownloadSubmitted
+import com.amplifyframework.storage.s3.client.support.JvmDownloadFiles
 import com.amplifyframework.storage.s3.client.support.JvmFileInspector
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
 import com.amplifyframework.storage.s3.client.support.S3Call
@@ -109,7 +113,9 @@ import com.amplifyframework.storage.s3.client.support.s3DeleteResult
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.serves
+import com.amplifyframework.storage.s3.client.support.servesHeld
 import com.amplifyframework.storage.s3.client.support.submitDownload
+import com.amplifyframework.storage.s3.client.support.submitDownloadFile
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testConfiguration
 import com.amplifyframework.storage.s3.client.support.testContext
@@ -1227,6 +1233,76 @@ class ErrorPrivacyTest {
             downloadFailure { engine ->
                 engine.submitDownload(path = S3Path.fromString(key)).also { it.operation.cancel() }
             }
+        },
+        // downloadFile (PR 22): the local file's checks and rename, the free space, the partial file and a cancel.
+        Source(
+            "a downloadFile local file in a directory that doesn't exist",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(key, localPath) }
+        ) {
+            fileDownloadFailure { engine ->
+                engine.submitDownloadFile(File("$localPath/missing/photo.jpg"), path = S3Path.fromString(key))
+            }
+        },
+        Source("a downloadFile local file under a file", null, cause = Cause.NONE, given = { listOf(localPath) }) {
+            DownloadFileErrors.notADirectory()
+        },
+        Source("a directory at a downloadFile's local file", null, cause = Cause.NONE, given = { listOf(localPath) }) {
+            DownloadFileErrors.directory()
+        },
+        Source(
+            "a downloadFile local file whose name is too long",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(localPath, "a".repeat(256)) }
+        ) {
+            DownloadFileErrors.nameTooLong()
+        },
+        Source("a downloadFile directory the app can't write to, its errno naming it", "Permission denied") {
+            DownloadFileErrors.unwritable(IOException("access $localPath/$key failed: EACCES (Permission denied)"))
+        },
+        Source("a downloadFile rename that fails, its errno naming the partial file", "Read-only file system") {
+            DownloadFileErrors.moveFailed(
+                IOException("rename $localPath/.photo.amplify-s3-id.jpg failed: EROFS (Read-only file system)")
+            )
+        },
+        Source(
+            "a downloadFile local file with a relative path",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(key, "files/$identityId") }
+        ) {
+            fileDownloadFailure { engine ->
+                engine.submitDownloadFile(File("files/$identityId/photo.jpg"), path = S3Path.fromString(key))
+            }
+        },
+        Source(
+            "a downloadFile the free space can't take",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(key, sourceDirectory.path) }
+        ) {
+            fileDownloadFailure(available = 10) { engine ->
+                // Held after its first bytes, so the free space's answer comes while the body does.
+                engine.transport.script(GET, servesHeld(wholeObject(100), ByteArray(100), before = 10))
+                engine.submitDownloadFile(File(sourceDirectory, "photo.jpg"), path = S3Path.fromString(key))
+            }
+        },
+        Source("a partial file whose directory is gone at its first write, named by its path", "No such file") {
+            val partial = PartialFileSink(File("$localPath/gone/.photo.amplify-s3-id.jpg"))
+            shouldThrow<AmplifyS3Exception> { copyBody(ByteStream.fromBytes(ByteArray(10)), partial, counter()) }
+        },
+        Source(
+            "a cancelled downloadFile",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(key, sourceDirectory.path) }
+        ) {
+            fileDownloadFailure { engine ->
+                engine.submitDownloadFile(File(sourceDirectory, "photo.jpg"), path = S3Path.fromString(key))
+                    .also { it.operation.cancel() }
+            }
         }
     )
 
@@ -1246,6 +1322,23 @@ class ErrorPrivacyTest {
         scheduler.advanceUntilIdle()
         engine.checkEnd()
         return failure
+    }
+
+    // What a downloadFile transfer that [submit] submits on an engine of its own, whose volume has [available] bytes
+    // free, fails with, on a scheduler this drives. The engine stops afterwards, and its end is checked.
+    private suspend fun fileDownloadFailure(
+        available: Long? = Long.MAX_VALUE,
+        submit: (EngineHarness) -> FileDownloadSubmitted
+    ): AmplifyS3Exception {
+        val scheduler = TestCoroutineScheduler()
+        val engine = EngineHarness(scheduler, files = JvmDownloadFiles(available))
+        val download = submit(engine)
+        scheduler.advanceUntilIdle()
+        val error = download.operation.result().shouldBeFailure().error
+        CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
+        scheduler.advanceUntilIdle()
+        engine.checkEnd()
+        return error
     }
 
     // What a downloadData transfer that [submit] submits on an engine of its own fails with, on a scheduler this

@@ -26,6 +26,7 @@ import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
 import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
 import com.amplifyframework.storage.s3.client.internal.store.StoredTransfer
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.work.HoldRun
 import kotlinx.coroutines.CompletableDeferred
@@ -101,7 +102,13 @@ internal class TransferRequest(
     /** Held strongly until the coordinator takes the transfer in, and only weakly from then on. */
     val operation: S3Operation<*>,
     /** The client that submitted it, whose credentials it runs with, even after that client is closed. */
-    val context: ServiceContext
+    val context: ServiceContext,
+    /**
+     * The record an earlier process saved, for a transfer rebuilt from it: the coordinator goes on from its revision,
+     * creation and order, and gives the machine `Bound` with [context] instead of `Start`. Only tests submit these:
+     * reattach builds its entries from the store's load, as Swift's does.
+     */
+    val rebuilt: TransferRecord? = null
 )
 
 /** Identifies one effect in its coordinator. */

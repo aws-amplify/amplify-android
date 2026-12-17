@@ -92,7 +92,10 @@ internal sealed interface TransferEvent {
      */
     data class AttemptEnded(val tag: AttemptTag, val outcome: AttemptOutcome, val countable: Boolean) : TransferEvent
 
-    /** The partial file is durable up to [bytes] for attempt [tag]; the record write follows. */
+    /**
+     * The sink is durable for attempt [tag] up to [bytes], those asked, or fewer that a partial file something cut
+     * still holds; the record write follows.
+     */
     data class Checkpointed(val tag: AttemptTag, val bytes: Long) : TransferEvent
 
     /** The partial file could not be made durable for attempt [tag]. */
@@ -145,8 +148,9 @@ internal sealed interface AttemptOutcome {
 
     /**
      * The request failed: [error] is the transport's, as thrown, for the retry policy to classify, except that a
-     * `CancellationException` the coordinator didn't cause comes as a [ForeignCancellation], and a download sink that
-     * couldn't be cut before the request as an `AmplifyS3LocalFileException`, a local file's failure (§5.7 step 7).
+     * `CancellationException` the coordinator didn't cause comes as a [ForeignCancellation], a download sink that
+     * couldn't be cut before the request as an `AmplifyS3LocalFileException`, a local file's failure (§5.7 step 7), and
+     * a partial file holding fewer than the bytes kept, found before the request, as a [PartialFileShortened].
      * [providerFailure] is what the client's credentials provider threw in the attempt's last call of it, if that
      * failed, which the policy blames first (D6).
      */

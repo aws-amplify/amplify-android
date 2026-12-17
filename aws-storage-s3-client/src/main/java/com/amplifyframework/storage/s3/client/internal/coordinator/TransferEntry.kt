@@ -61,6 +61,9 @@ internal class TransferEntry(
     /** Its operation, weakly: the same instance until the app lets go of it. */
     var operation: OperationRef? = null
 
+    /** The submission order its records carry: its [sequence], or, rebuilt, the order of the process that made it. */
+    var recordSequence: Long = sequence
+
     /** The revision of its latest write, which the next write goes past. */
     var revision = 0L
 

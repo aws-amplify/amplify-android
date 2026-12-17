@@ -14,6 +14,9 @@
  */
 package com.amplifyframework.storage.s3.client.support
 
+import com.amplifyframework.storage.s3.client.internal.coordinator.EffectOutcome
+import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
+import com.amplifyframework.storage.s3.client.internal.coordinator.perform
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import java.io.File
@@ -35,9 +38,18 @@ internal class ProcessDeathHarness(private val directory: File, private val sche
     /** WorkManager's database, which outlives every process. */
     val work = FakeWorkDatabase { EPOCH_MS + scheduler.currentTime }
 
-    /** Starts the next process: an engine whose stores are the scope's SQLite files in the directory. */
-    fun start(): EngineHarness {
-        val engine = EngineHarness(scheduler, stores = { scope, lane -> store(scope, lane) }, holds = true, work = work)
+    /**
+     * Starts the next process: an engine whose stores are the scope's SQLite files in the directory, its effects run as
+     * [runEffect] does.
+     */
+    fun start(runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform): EngineHarness {
+        val engine = EngineHarness(
+            scheduler,
+            stores = { scope, lane -> store(scope, lane) },
+            runEffect = runEffect,
+            holds = true,
+            work = work
+        )
         running += engine
         return engine
     }

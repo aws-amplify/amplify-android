@@ -119,9 +119,18 @@ class AmplifyS3Client internal constructor(
     ): S3Operation<S3UploadResult> = uploadDataShell(path, data, options)
 
     /**
-     * Downloads [path] into [local], an absolute path: staged beside it, then [local] replaced in one step once every
-     * byte has arrived; returns at once, never fails at the call, persisted; a resume continues from the bytes
-     * received, pinned to one ETag.
+     * Downloads [path], or a range of it, into [local], an absolute path, the bytes as S3 stores them, not decoded for
+     * a Content-Encoding such as gzip; returns at once, never fails at the call. The bytes go to a hidden file beside
+     * [local], which one rename puts in place once every byte has arrived, replacing a file or a symbolic link there,
+     * not what it points to, but never a directory, so a failed download leaves [local] as it was. [local]'s directory
+     * must exist and the app must be able to write to it, which is checked before anything is sent, and after the first
+     * response its volume must have room for the rest, else the download fails with [AmplifyS3LocalFileException]. The
+     * hidden file is backed up with its directory, as filesDir is by default: for large or re-downloadable files, use
+     * cacheDir or noBackupFilesDir. Persisted: a pause keeps the bytes received and a resume continues from them,
+     * pinned to one ETag: if the object changed, the download starts over once for the new version, whose ETag the
+     * result's item has, and fails with [AmplifyS3ServiceException] if it changes again. Once every byte has arrived, a
+     * pause does nothing, and a cancel waits for the file to be put in place: the download completes if the rename
+     * succeeds, and ends cancelled if it fails.
      */
     @JvmOverloads
     fun downloadFile(

@@ -73,8 +73,13 @@ internal fun testClient(
     )
 )
 
-/** A runtime of a test's own, whose stores keep their records in memory; a client test builds no coordinator. */
-internal fun isolatedRuntime() = TransferRuntime(EngineEnvironment(stores = { _, _ -> InMemoryTransferStore() }))
+/**
+ * A runtime of a test's own, whose stores keep their records in memory and whose file downloads' local files are the
+ * JVM's; a client test builds no coordinator.
+ */
+internal fun isolatedRuntime() = TransferRuntime(
+    EngineEnvironment(stores = { _, _ -> InMemoryTransferStore() }, downloadFiles = JvmDownloadFiles())
+)
 
 /** One HeadObject of `a.txt` in the test bucket, which a [CapturingHttpEngine] answers with an empty 200. */
 internal suspend fun S3Client.headTestObject(): HeadObjectResponse = headObject {

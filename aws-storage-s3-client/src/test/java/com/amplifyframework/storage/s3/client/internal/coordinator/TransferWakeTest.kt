@@ -70,9 +70,9 @@ import org.junit.rules.Timeout
 
 /**
  * The coordinator's one wake (§5.19): Swift's TransferCoordinatorWakeTests, the window tests, ported by name, on
- * virtual time, plus Android's 10 s release poll and the tick's guard, and, in real time, where the production wake
- * reads a tick's time. Each upload's watchdog times its stall; its retries back off by the engine's policy, with a
- * jitter of one half where a test says so.
+ * virtual time, plus Android's 10 s release poll, the tick's guard and a hold run's stop, and, in real time, where the
+ * production wake reads a tick's time. Each upload's watchdog times its stall; its retries back off by the engine's
+ * policy, with a jitter of one half where a test says so.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class TransferWakeTest {
@@ -312,6 +312,35 @@ class TransferWakeTest {
         engine.coordinator.snapshot().ticks shouldBe 2
         engine.log.lines(upload.id) shouldBe listOf("start", "ended 1 failed", "due", "resume", "due")
         engine.logger.messages.map { it.second }.filter { "kept a deadline" in it }.size shouldBe 2
+    }
+
+    @Test
+    fun `a hold run's stop is no event, so a deadline a machine kept past its due still waits`() = engineTest(
+        random = fixedRandom(0.5),
+        holds = true
+    ) { engine ->
+        // Given: a persisted upload backing off until 0.25 s, whose machine ignores Due, with a hold run attached for
+        // it; at 0.25 s it is given Due and keeps its deadline
+        val fake = checkNotNull(engine.holds)
+        engine.transport.script(PUT, throwing(socketTimeout()))
+        val upload = engine.submit(engine.machine(persists = true, retries = true, ignoresDue = true), persisted = true)
+        runCurrent()
+        val run = fake.start()
+        runCurrent()
+        advanceTo(0.25)
+
+        // When: WorkManager stops the run, so the coordinator asks each unfinished machine what to save
+        fake.stop(run)
+        runCurrent()
+
+        // Then: the stop served no deadline (§5.19): still one tick and one Due, the deadline kept logged once, and the
+        // wake not armed
+        engine.coordinator.snapshot().run {
+            ticks shouldBe 1
+            wakeDeadline.shouldBeNull()
+        }
+        engine.log.lines(upload.id) shouldBe listOf("start", "ended 1 failed", "due")
+        engine.logger.messages.map { it.second }.filter { "kept a deadline" in it }.size shouldBe 1
     }
 
     @Test
