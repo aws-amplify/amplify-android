@@ -1,0 +1,220 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client.internal.coordinator
+
+import com.amplifyframework.storage.s3.client.AmplifyS3Exception
+import com.amplifyframework.storage.s3.client.S3Path
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.client.pathResolver
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
+import com.amplifyframework.storage.s3.client.internal.notYetImplemented
+import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
+import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
+import com.amplifyframework.storage.s3.client.internal.transport.ListPartsRequest
+import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
+import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
+import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
+import java.io.File
+import java.io.IOException
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+
+/**
+ * Work that suspends, of a transfer or of the coordinator: [perform] runs it off the pump from these immutable inputs
+ * alone, so no effect reads or writes coordinator state, and its one result comes back as an input.
+ */
+internal sealed interface EffectRequest {
+    /** Whether a transfer's finish cancels it: file changes and aborts run to their end instead. */
+    val endsWithTransfer: Boolean
+        get() = true
+
+    /** Resolves [path] with [context]'s identity ID provider, which is app code (T10). */
+    data class ResolveKey(val path: S3Path, val context: ServiceContext) : EffectRequest
+
+    /** Inspects an upload's source. */
+    data class Inspect(val file: File) : EffectRequest
+
+    /** Checks a download's destination before its first request. */
+    data class CheckDestination(val destination: File) : EffectRequest
+
+    /** Reads how many bytes [directory]'s volume can take. */
+    data class FreeSpace(val directory: File) : EffectRequest
+
+    /** Stages uploadData's bytes in the scope's staging directory, which [directory] reads off the pump. */
+    class Stage(val data: ByteArray, val directory: () -> File) : EffectRequest {
+        override fun toString(): String = "Stage(${data.size} bytes)"
+    }
+
+    /** One attempt [tag] of [request] through [transport], counting into [counter]. */
+    data class Attempt(
+        val tag: AttemptTag,
+        val request: AttemptRequest,
+        val transport: TransferTransport,
+        val counter: ProgressCounter
+    ) : EffectRequest
+
+    /** Makes [sink] durable up to [bytes]. */
+    data class Checkpoint(val tag: AttemptTag, val sink: DownloadSink, val bytes: Long) : EffectRequest {
+        override val endsWithTransfer: Boolean
+            get() = false
+    }
+
+    /** Renames [partial] onto [destination]. */
+    data class Move(val partial: File, val destination: File) : EffectRequest {
+        override val endsWithTransfer: Boolean
+            get() = false
+    }
+
+    /** Deletes [file], a partial or staged file the transfer owns. */
+    data class DeleteFile(val file: File) : EffectRequest {
+        override val endsWithTransfer: Boolean
+            get() = false
+    }
+
+    /** Aborts a multipart upload through [transport]; it outlives the transfer that asked for it (T4). */
+    data class Abort(val request: AbortRequest, val transport: TransferTransport) : EffectRequest {
+        override val endsWithTransfer: Boolean
+            get() = false
+    }
+}
+
+/** What an effect came back with: [Cancelled] when its job was cancelled before it had a result, started or not. */
+internal sealed interface EffectOutcome {
+    data object Cancelled : EffectOutcome
+
+    /** It failed; [error] is the app's own error, or a redacted surrogate of a throwable that wasn't one. */
+    data class Failed(val error: AmplifyS3Exception) : EffectOutcome
+
+    data class Resolved(val key: String) : EffectOutcome
+
+    data class Inspected(val source: SourceIdentity) : EffectOutcome
+
+    data object DestinationChecked : EffectOutcome
+
+    data class SpaceChecked(val availableBytes: Long?) : EffectOutcome
+
+    data class Staged(val file: File) : EffectOutcome
+
+    data class Attempted(val outcome: AttemptOutcome) : EffectOutcome
+
+    data class Checkpointed(val bytes: Long) : EffectOutcome
+
+    data class Moved(val size: Long) : EffectOutcome
+
+    data object Deleted : EffectOutcome
+
+    data object Aborted : EffectOutcome
+
+    /** The abort failed; [error] is the transport's, as thrown. */
+    data class AbortFailed(val error: Throwable) : EffectOutcome
+}
+
+/**
+ * Runs [request] and returns its outcome. Every throwable becomes a failure, so a defect spends a budget instead of
+ * ending the coordinator; a `CancellationException` propagates only while the effect's own job is cancelled.
+ */
+internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
+    when (request) {
+        is EffectRequest.ResolveKey -> EffectOutcome.Resolved(request.context.pathResolver().key(request.path))
+        is EffectRequest.Attempt -> EffectOutcome.Attempted(attempt(request))
+        is EffectRequest.Checkpoint -> {
+            sinkIo { request.sink.force() }
+            EffectOutcome.Checkpointed(request.bytes)
+        }
+        is EffectRequest.DeleteFile -> {
+            request.file.delete()
+            EffectOutcome.Deleted
+        }
+        is EffectRequest.Abort -> abort(request)
+        // Filled by the PRs that first ask for them: the SDK transport's inspector, downloadFile and uploadData.
+        is EffectRequest.Inspect -> EffectOutcome.Failed(notYetImplemented("Inspecting an upload's file"))
+        is EffectRequest.CheckDestination ->
+            EffectOutcome.Failed(notYetImplemented("Checking a download's destination"))
+        is EffectRequest.FreeSpace -> EffectOutcome.Failed(notYetImplemented("Checking free space"))
+        is EffectRequest.Stage -> EffectOutcome.Failed(notYetImplemented("Staging uploadData's bytes"))
+        is EffectRequest.Move -> EffectOutcome.Failed(notYetImplemented("Moving a downloaded file"))
+    }
+} catch (e: Throwable) {
+    rethrowIfOwnCancellation(e)
+    EffectOutcome.Failed(e as? AmplifyS3Exception ?: CoordinatorErrors.unexpected(e))
+}
+
+// The transport's failure as it threw it, for the retry policy, and the sink's own as a local file's; only the effect's
+// own cancellation propagates, and another CancellationException is marked as foreign, so the policy counts it rather
+// than taking it for a stop (§5.5).
+private suspend fun attempt(effect: EffectRequest.Attempt): AttemptOutcome = try {
+    val transport = effect.transport
+    when (val request = effect.request) {
+        is AttemptRequest.Put -> AttemptOutcome.Put(transport.putObject(request.request, request.body, effect.counter))
+        is AttemptRequest.UploadPart ->
+            AttemptOutcome.UploadPart(transport.uploadPart(request.request, request.body, effect.counter))
+        is AttemptRequest.Get -> {
+            // An attempt keeps only the bytes counted before it, so a stray chunk of an earlier one goes (§5.13, G10).
+            sinkIo { request.sink.truncate(request.from) }
+            AttemptOutcome.Get(transport.getObject(request.request, request.sink, effect.counter))
+        }
+        is AttemptRequest.Create -> AttemptOutcome.Created(transport.createMultipartUpload(request.request))
+        is AttemptRequest.Complete -> AttemptOutcome.Completed(transport.completeMultipartUpload(request.request))
+        is AttemptRequest.ListParts -> AttemptOutcome.PartsListed(everyPart(transport, request.request))
+        is AttemptRequest.Head -> AttemptOutcome.Headed(transport.headObject(request.request))
+    }
+} catch (e: Throwable) {
+    rethrowIfOwnCancellation(e)
+    AttemptOutcome.Failed(if (e is CancellationException) ForeignCancellation(e) else e)
+}
+
+// A sink's own I/O, which no transport runs: its IOException is the local file's, never the network's (§5.7 step 7).
+private inline fun sinkIo(block: () -> Unit) = try {
+    block()
+} catch (e: IOException) {
+    throw CoordinatorErrors.sinkFailed(e)
+}
+
+private suspend fun abort(effect: EffectRequest.Abort): EffectOutcome = try {
+    effect.transport.abortMultipartUpload(effect.request)
+    EffectOutcome.Aborted
+} catch (e: Throwable) {
+    rethrowIfOwnCancellation(e)
+    EffectOutcome.AbortFailed(e)
+}
+
+/** The most ListParts pages one listing asks for: one per part at worst. */
+internal const val MAXIMUM_PART_PAGES = 10_000
+
+// Every page, until one is the last, repeats a marker an earlier page gave, or MAXIMUM_PART_PAGES have come.
+private suspend fun everyPart(transport: TransferTransport, request: ListPartsRequest): List<ListedPart> {
+    val parts = mutableListOf<ListedPart>()
+    val markers = HashSet<Int>()
+    var marker: Int? = null
+    repeat(MAXIMUM_PART_PAGES) {
+        currentCoroutineContext().ensureActive()
+        val page = transport.listParts(request, marker)
+        parts += page.parts
+        val next = page.nextMarker ?: return parts
+        if (!markers.add(next)) return parts
+        marker = next
+    }
+    return parts
+}
+
+private suspend fun rethrowIfOwnCancellation(error: Throwable) {
+    if (error is CancellationException && !currentCoroutineContext().isActive) throw error
+}

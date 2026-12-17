@@ -32,6 +32,7 @@ import aws.smithy.kotlin.runtime.net.url.Url
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.foundation.credentials.AwsCredentials
 import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
+import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
@@ -39,27 +40,51 @@ import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3Bucket
 import com.amplifyframework.storage.s3.client.S3BucketInfo
 import com.amplifyframework.storage.s3.client.S3CopyOptions
+import com.amplifyframework.storage.s3.client.S3DownloadDataResult
 import com.amplifyframework.storage.s3.client.S3GetUrlOptions
+import com.amplifyframework.storage.s3.client.S3Item
 import com.amplifyframework.storage.s3.client.S3ListOptions
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.S3SubpathStrategy
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
+import com.amplifyframework.storage.s3.client.internal.coordinator.CoordinatorErrors
+import com.amplifyframework.storage.s3.client.internal.coordinator.EffectOutcome
+import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
+import com.amplifyframework.storage.s3.client.internal.coordinator.perform
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
+import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
+import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
+import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
+import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
+import com.amplifyframework.storage.s3.client.support.EngineHarness
+import com.amplifyframework.storage.s3.client.support.FakeTransport
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
 import com.amplifyframework.storage.s3.client.support.S3Call
+import com.amplifyframework.storage.s3.client.support.ScriptedMachine
+import com.amplifyframework.storage.s3.client.support.Submitted
 import com.amplifyframework.storage.s3.client.support.TestDriver
+import com.amplifyframework.storage.s3.client.support.TestTransferMachine
 import com.amplifyframework.storage.s3.client.support.javaNull
+import com.amplifyframework.storage.s3.client.support.moves
+import com.amplifyframework.storage.s3.client.support.putSucceeds
 import com.amplifyframework.storage.s3.client.support.s3DeleteResult
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testConfiguration
+import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.storage.s3.client.support.testCredentials
+import com.amplifyframework.storage.s3.client.support.testGet
 import com.amplifyframework.storage.s3.client.support.testRecord
+import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.testutils.assertions.shouldBeFailure
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
@@ -79,8 +104,12 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.runTest
 import org.junit.Rule
 import org.junit.Test
@@ -89,11 +118,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 /**
- * The privacy suite (D25): for every error source in [sources], SDK calls, path resolution, bucket resolution and
- * getUrl, no key, identity ID, presigned-URL parameter, local path or foreign message reaches an error's message,
- * recovery suggestion, `toString()` or stack trace, except that the app's own provider's throwable stays the cause, so
- * the stack trace, and only the stack trace, prints its message as the provider wrote it (D25 (2)). A PR that adds an
- * error source adds its rows to [sources].
+ * The privacy suite (D25): for every error source in [sources], SDK calls, path resolution, bucket resolution,
+ * getUrl, the transfer store and the coordinator, no key, identity ID, presigned-URL parameter, local path or foreign
+ * message reaches an error's message, recovery suggestion, `toString()` or stack trace, except that the app's own
+ * provider's throwable stays the cause, so the stack trace, and only the stack trace, prints its message as the
+ * provider wrote it (D25 (2)). A PR that adds an error source adds its rows to [sources].
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -345,6 +374,55 @@ class ErrorPrivacyTest {
             storeFailure(userUnlocked = userUnlocked) { store, location ->
                 seen += location.directory.path
                 fail(store, location)
+            }
+        }
+    }
+
+    // What a transfer the coordinator fails ends with: [submit] submits it on an engine of its own, on a scheduler this
+    // drives, after the coordinator stops when [stopped]. The engine stops afterwards.
+    private suspend fun transferFailure(
+        stopped: Boolean = false,
+        submit: (EngineHarness) -> Submitted
+    ): AmplifyS3Exception {
+        val scheduler = TestCoroutineScheduler()
+        val engine = EngineHarness(scheduler)
+        val stop = { CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() } }
+        if (stopped) {
+            engine.coordinator
+            stop()
+            scheduler.advanceUntilIdle()
+        }
+        val submitted = submit(engine)
+        scheduler.advanceUntilIdle()
+        val error = submitted.operation.result().shouldBeFailure().error
+        stop()
+        scheduler.advanceUntilIdle()
+        return error
+    }
+
+    // What a download's effect fails with when its sink throws an I/O error naming the partial file: an attempt that
+    // cuts the sink first, or a checkpoint that forces it.
+    private suspend fun sinkFailure(checkpoint: Boolean): AmplifyS3Exception {
+        val readOnly = IOException("$localPath/.photo.jpg.part: Read-only file system")
+        val sink = object : DownloadSink {
+            override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) = Unit
+
+            override fun truncate(size: Long): Unit = throw readOnly
+
+            override fun force(): Unit = throw readOnly
+        }
+        val tag = AttemptTag(TransferId.random(), 0, 1)
+        return when (checkpoint) {
+            true -> perform(EffectRequest.Checkpoint(tag, sink, 40)).shouldBeInstanceOf<EffectOutcome.Failed>().error
+            false -> {
+                val attempt = EffectRequest.Attempt(
+                    tag,
+                    testGet(key, sink, from = 40),
+                    FakeTransport(),
+                    ProgressCounter(tag, null) {}
+                )
+                perform(attempt).shouldBeInstanceOf<EffectOutcome.Attempted>().outcome
+                    .shouldBeInstanceOf<AttemptOutcome.Failed>().error.shouldBeInstanceOf<AmplifyS3Exception>()
             }
         }
     }
@@ -776,6 +854,60 @@ class ErrorPrivacyTest {
         storeOwnFailure("a closed store") { store, _ ->
             store.close()
             store.load()
+        },
+        // The coordinator: a duplicate ID, a transfer submitted once it stopped, a machine that throws, an Error from
+        // the app's path function in an effect, and an effect cancelled without the coordinator.
+        Source("a transfer submitted with another transfer's ID", null, cause = Cause.NONE, given = { listOf(key) }) {
+            transferFailure { engine ->
+                engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()))
+                val first = engine.submit(TestTransferMachine(engine.log, key = key))
+                engine.submit(TestTransferMachine(engine.log, id = first.id, key = key))
+            }
+        },
+        Source("a transfer submitted once its coordinator stopped", null, cause = Cause.NONE, given = { listOf(key) }) {
+            transferFailure(stopped = true) { engine -> engine.submit(TestTransferMachine(engine.log, key = key)) }
+        },
+        Source("a machine whose step throws an exception that names the key", "No progress for") {
+            transferFailure { engine ->
+                engine.transport.script(PUT, moves(10, then = waitsFor(CompletableDeferred(), putSucceeds())))
+                engine.submit(
+                    TestTransferMachine(engine.log, key = key) {
+                        if (it is TransferEvent.Progress) error("No progress for $key")
+                    }
+                )
+            }
+        },
+        Source("a machine that finishes with a result of another kind", null, cause = Cause.NONE, given = {
+            listOf(key)
+        }) {
+            transferFailure { engine ->
+                val id = TransferId.random()
+                val data = S3DownloadDataResult(S3Item(key), ByteArray(1))
+                val machine = ScriptedMachine(id) {
+                    listOf(TransferAction.Finish(Result.Success(TransferValue.Data(data))))
+                }
+                engine.submit(machine, id)
+            }
+        },
+        Source("a path function that throws an Error naming the identity ID, in a transfer's effect", "Too deep for") {
+            transferFailure { engine ->
+                val path = S3Path.fromIdentityId { throw StackOverflowError("Too deep for $it") }
+                engine.submit(
+                    TestTransferMachine(engine.log, resolves = path),
+                    context = testContext(IdentityIdProvider { identityId })
+                )
+            }
+        },
+        // Built directly: no effect of this PR's is cancelled from outside while its transfer runs.
+        Source("an effect cancelled without its coordinator", null, cause = Cause.NONE, given = { listOf(key) }) {
+            CoordinatorErrors.interrupted()
+        },
+        // A download's partial file on storage gone read-only, whose I/O error names its path.
+        Source("a download sink that can't be cut before an attempt", "Read-only file system") {
+            sinkFailure(checkpoint = false)
+        },
+        Source("a download sink that can't be forced at a checkpoint", "Read-only file system") {
+            sinkFailure(checkpoint = true)
         }
     )
 

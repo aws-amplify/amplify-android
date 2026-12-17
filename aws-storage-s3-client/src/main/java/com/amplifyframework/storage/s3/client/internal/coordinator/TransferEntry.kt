@@ -1,0 +1,160 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client.internal.coordinator
+
+import com.amplifyframework.foundation.result.Result
+import com.amplifyframework.storage.s3.client.AmplifyS3CancelledException
+import com.amplifyframework.storage.s3.client.AmplifyS3Exception
+import com.amplifyframework.storage.s3.client.S3DownloadDataResult
+import com.amplifyframework.storage.s3.client.S3DownloadResult
+import com.amplifyframework.storage.s3.client.S3TransferProgress
+import com.amplifyframework.storage.s3.client.S3TransferState
+import com.amplifyframework.storage.s3.client.S3UploadResult
+import com.amplifyframework.storage.s3.client.internal.OperationRef
+import com.amplifyframework.storage.s3.client.internal.TransferHandle
+import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
+import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
+import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
+import java.io.File
+
+/**
+ * A transfer its coordinator drives: confined to the pump. It holds the handle strongly until the transfer is
+ * delivered and forgotten, the operation weakly, and the submitting client's context strongly, so the transfer keeps
+ * its credentials after that client is closed.
+ */
+internal class TransferEntry(
+    val id: TransferId,
+    /** The kind its records are written as; null for one that is never persisted. */
+    val kind: TransferKind?,
+    val machine: TransferMachine,
+    val handle: HandleRef<*>,
+    val context: ServiceContext,
+    /** Its place in the order the coordinator took its transfers in, from 1. */
+    val sequence: Long,
+    /** When it was submitted, in wall-clock milliseconds: every record it writes carries it. */
+    val createdAtMs: Long,
+    /** The progress its handle was last given. */
+    var reported: S3TransferProgress
+) {
+    val persisted: Boolean
+        get() = kind != null
+
+    /** Its operation, weakly: the same instance until the app lets go of it. */
+    var operation: OperationRef? = null
+
+    /** The revision of its latest write, which the next write goes past. */
+    var revision = 0L
+
+    /** The record it last wrote; null until its first write. */
+    var record: TransferRecord? = null
+
+    /** The number of its latest write, until the writer acknowledges it. */
+    var unacknowledgedWrite: Long? = null
+
+    /** The writes its machine asked to confirm, by number, with their reasons, until each is acknowledged. */
+    val confirmations = HashMap<Long, WriteReason>()
+
+    /** Its result, from its machine's Finish on: the handle gets it once its last write is acknowledged (T3). */
+    var outcome: TransferOutcome? = null
+
+    /**
+     * Whether its handle has its result. D35's delivery is apart: its own handle's `result()` call returning it, or,
+     * from the listTransfers PR on, a listing's hand-out; either settles its record in `settleDelivered`.
+     */
+    var deliveredToHandle = false
+
+    /** Whether its machine threw: it is failed, and given nothing again. */
+    var broken = false
+
+    /** The file its machine last said it owns, read after each step while the machine was sound; null for none. */
+    var ownedFile: File? = null
+
+    /** Its attempts the coordinator still routes results of, by tag; any other attempt's are stale (T5). */
+    val attempts = HashMap<AttemptTag, AttemptState>()
+
+    /** The attempts waiting for a data-request slot, in the order asked; the slot allocator grants them. */
+    val slotWants = ArrayDeque<AttemptTag>()
+
+    /** Whether its last write was its terminal record, after which it writes nothing but its delivery. */
+    val wroteTerminal: Boolean
+        get() = record?.isTerminal == true
+
+    /** A file download's partial file, beside its destination, as its last record names it; null for none. */
+    val partialFile: File?
+        get() {
+            val written = record?.takeIf { it.kind == TransferKind.DOWNLOAD_FILE } ?: return null
+            val name = written.partialName ?: return null
+            return written.localPath?.parentFile?.let { File(it, name) }
+        }
+}
+
+/** One attempt in flight: its effect, and whether the machine stopped it, so its result still follows (T6). */
+internal class AttemptState(val effect: EffectId) {
+    var stopping = false
+}
+
+/** A transfer's handle, whatever its result type: the coordinator publishes to it and finishes it with an outcome. */
+internal class HandleRef<T : Any> private constructor(
+    val handle: TransferHandle<T>,
+    private val unwrap: (TransferValue) -> T?
+) {
+    /** Publishes a non-terminal snapshot. */
+    fun publish(progress: S3TransferProgress) = handle.publish(progress)
+
+    /** Whether this handle's result() has told the control, so a taken notice of its ID is its own. */
+    val taken: Boolean
+        get() = handle.isTaken
+
+    /** Fails a handle whose transfer was never taken in, at the bytes and total it shows, without its machine. */
+    fun refuse(error: AmplifyS3Exception) {
+        finish(Result.Failure(error), handle.snapshot)
+    }
+
+    /**
+     * Finishes the handle with [outcome], its final snapshot at [last]'s bytes and total in the state the result has:
+     * completed, cancelled for [AmplifyS3CancelledException], else failed. Returns whether this call finished it.
+     */
+    fun finish(outcome: TransferOutcome, last: S3TransferProgress): Boolean {
+        val result: Result<T, AmplifyS3Exception> = when (outcome) {
+            is Result.Success -> unwrap(outcome.data)?.let { Result.Success(it) }
+                ?: Result.Failure(CoordinatorErrors.mismatchedResult())
+            is Result.Failure -> outcome
+        }
+        val state = when (result) {
+            is Result.Success -> S3TransferState.COMPLETED
+            is Result.Failure ->
+                if (result.error is AmplifyS3CancelledException) S3TransferState.CANCELLED else S3TransferState.FAILED
+        }
+        return handle.finish(result, S3TransferProgress(last.transferredBytes, last.totalBytes, state))
+    }
+
+    companion object {
+        /** An uploadFile or uploadData handle. */
+        fun upload(handle: TransferHandle<S3UploadResult>) = HandleRef(handle) { (it as? TransferValue.Upload)?.result }
+
+        /** A downloadFile handle. */
+        fun download(handle: TransferHandle<S3DownloadResult>) =
+            HandleRef(handle) { (it as? TransferValue.Download)?.result }
+
+        /** A downloadData handle. */
+        fun data(handle: TransferHandle<S3DownloadDataResult>) =
+            HandleRef(handle) { (it as? TransferValue.Data)?.result }
+    }
+}

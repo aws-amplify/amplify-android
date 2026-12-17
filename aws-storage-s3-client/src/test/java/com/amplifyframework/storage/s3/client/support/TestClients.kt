@@ -30,8 +30,9 @@ import com.amplifyframework.storage.s3.client.AmplifyS3ClientConfiguration
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.internal.client.ClientDependencies
 import com.amplifyframework.storage.s3.client.internal.client.EngineClock
-import com.amplifyframework.storage.s3.client.internal.registry.CoordinatorRegistry
-import java.io.File
+import com.amplifyframework.storage.s3.client.internal.coordinator.EngineEnvironment
+import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRuntime
+import com.amplifyframework.storage.s3.client.internal.store.InMemoryTransferStore
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -44,8 +45,8 @@ internal val testConfiguration = AmplifyS3ClientConfiguration(region = "us-east-
 internal val testCredentials = AwsCredentialsProvider<AwsCredentials> { AwsCredentials.Static("AKIDEXAMPLE", "secret") }
 
 /**
- * A client made through the internal constructor, whose requests all reach [engine], with a registry of its own, a
- * recording logger and the system's clocks unless a test passes its own. A `configureClient` that sets an engine
+ * A client made through the internal constructor, whose requests all reach [engine], with a transfer runtime of its
+ * own, a recording logger and the system's clocks unless a test passes its own. A `configureClient` that sets an engine
  * replaces [engine], and even its block form `httpClient { }` builds the SDK's default engine, which sends to AWS;
  * `httpClient(engine.managed()) { }` keeps a capturing engine. Building the SDK client reads `android.os.Build`, so its
  * tests run on Robolectric.
@@ -54,9 +55,8 @@ internal fun testClient(
     configuration: AmplifyS3ClientConfiguration = testConfiguration,
     options: AmplifyS3ClientOptions = AmplifyS3ClientOptions.defaults(),
     engine: HttpClientEngine = CapturingHttpEngine(),
-    registry: CoordinatorRegistry = CoordinatorRegistry(),
+    runtime: TransferRuntime = isolatedRuntime(),
     logger: Logger = RecordingLogger(),
-    baseDirectory: File? = null,
     credentials: AwsCredentialsProvider<AwsCredentials> = testCredentials,
     context: Context = ApplicationProvider.getApplicationContext(),
     clock: EngineClock = EngineClock.Default
@@ -67,12 +67,14 @@ internal fun testClient(
     options,
     ClientDependencies(
         httpEngine = engine,
-        registry = registry,
-        baseDirectory = baseDirectory,
+        runtime = runtime,
         clock = clock,
         logger = logger
     )
 )
+
+/** A runtime of a test's own, whose stores keep their records in memory; a client test builds no coordinator. */
+internal fun isolatedRuntime() = TransferRuntime(EngineEnvironment(stores = { _, _ -> InMemoryTransferStore() }))
 
 /** One HeadObject of `a.txt` in the test bucket, which a [CapturingHttpEngine] answers with an empty 200. */
 internal suspend fun S3Client.headTestObject(): HeadObjectResponse = headObject {
@@ -119,10 +121,16 @@ internal class TestClock(wall: Instant) : EngineClock {
     }
 }
 
-/** A logger that keeps each message it is asked to log, with its level and the throwable passed with it. */
+/**
+ * A logger that keeps each message it is asked to log, with its level and the throwable passed with it, and then
+ * throws what [throwing] makes, if anything, as an app's log sink that throws would.
+ */
 internal class RecordingLogger : Logger {
     private val lock = ReentrantLock()
     private val logged = mutableListOf<Triple<LogLevel, String, Throwable?>>()
+
+    @Volatile
+    var throwing: (() -> Throwable)? = null
 
     /** What was logged, oldest first. */
     val messages: List<Pair<LogLevel, String>>
@@ -136,5 +144,6 @@ internal class RecordingLogger : Logger {
 
     override fun log(level: LogLevel, message: String, cause: Throwable?) {
         lock.withLock { logged += Triple(level, message, cause) }
+        throwing?.let { throw it() }
     }
 }

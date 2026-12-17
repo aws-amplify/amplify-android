@@ -1,0 +1,342 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client.support
+
+import com.amplifyframework.foundation.result.Result
+import com.amplifyframework.storage.s3.client.AmplifyS3CancelledException
+import com.amplifyframework.storage.s3.client.AmplifyS3Exception
+import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
+import com.amplifyframework.storage.s3.client.S3Item
+import com.amplifyframework.storage.s3.client.S3Path
+import com.amplifyframework.storage.s3.client.S3TransferProgress
+import com.amplifyframework.storage.s3.client.S3TransferState
+import com.amplifyframework.storage.s3.client.S3UploadResult
+import com.amplifyframework.storage.s3.client.internal.TransferCommand
+import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
+import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.MachineContext
+import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
+import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
+import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
+import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
+import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
+import com.amplifyframework.storage.s3.client.internal.store.StoredError
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
+import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
+import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
+import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
+import java.io.File
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/**
+ * A machine for coordinator tests, shaped like a single-part upload of [total] bytes to [key]: one PutObject attempt
+ * at a time, each with a new tag, and no retry, since the retry policy is the engine policy's. A pause stops its
+ * attempt, whose 2xx still completes it (T7); a resume starts the next. With [persists] it writes its record once
+ * started, at a pause, a resume and its end; with [resolves] it resolves that path first; it owns [owned] from its
+ * start on, as uploadData owns its staged copy once staged. It logs every event in [log], and every call checks that
+ * it runs on its coordinator's pump, which [log] counts when it doesn't.
+ *
+ * For the coordinator's safety nets it can break its own habits: start no attempt ([startsAttempt]), leave its attempt
+ * to the coordinator when it finishes ([cancelsItsAttempts]), write for another reason ([rewrites]), or throw from
+ * [onEvent], which sees every event first.
+ */
+internal class TestTransferMachine private constructor(
+    val id: TransferId,
+    private val config: Config,
+    private var phase: Phase,
+    private var started: Boolean,
+    private var attempt: Int,
+    private var bytes: Long,
+    private var final: S3TransferState?
+) : TransferMachine {
+    /** What a machine does, which its copies share. */
+    class Config(
+        val total: Long,
+        val key: String,
+        val persists: Boolean,
+        val resolves: S3Path?,
+        val startsAttempt: Boolean,
+        val cancelsItsAttempts: Boolean,
+        val rewrites: Map<WriteReason, WriteReason>,
+        val owned: File?,
+        val onEvent: (TransferEvent) -> Unit,
+        val log: MachineLog
+    )
+
+    enum class Phase { WAITING, RESOLVING, RUNNING, PAUSED, FINISHED }
+
+    constructor(
+        log: MachineLog,
+        id: TransferId = TransferId.random(),
+        total: Long = 100,
+        key: String = "public/test.txt",
+        persists: Boolean = false,
+        resolves: S3Path? = null,
+        startsAttempt: Boolean = true,
+        cancelsItsAttempts: Boolean = true,
+        rewrites: Map<WriteReason, WriteReason> = emptyMap(),
+        owned: File? = null,
+        onEvent: (TransferEvent) -> Unit = {}
+    ) : this(
+        id,
+        Config(total, key, persists, resolves, startsAttempt, cancelsItsAttempts, rewrites, owned, onEvent, log),
+        Phase.WAITING,
+        started = false,
+        attempt = 0,
+        bytes = 0,
+        final = null
+    )
+
+    /** The tag of the latest attempt. */
+    val currentTag: AttemptTag
+        get() = AttemptTag(id, 0, attempt)
+
+    override val progress: S3TransferProgress
+        get() {
+            onPump()
+            val state = when (phase) {
+                Phase.WAITING, Phase.RESOLVING -> S3TransferState.WAITING
+                Phase.RUNNING -> S3TransferState.IN_PROGRESS
+                Phase.PAUSED -> S3TransferState.PAUSED
+                Phase.FINISHED -> checkNotNull(final)
+            }
+            return S3TransferProgress(bytes, config.total, state)
+        }
+
+    override val deadline: Long?
+        get() {
+            onPump()
+            return null
+        }
+
+    override val ownedFile: File?
+        get() {
+            onPump()
+            return config.owned.takeIf { started }
+        }
+
+    override fun deepCopy(): TransferMachine {
+        onPump()
+        return TestTransferMachine(id, config, phase, started, attempt, bytes, final)
+    }
+
+    override fun transition(event: TransferEvent, context: MachineContext): List<TransferAction> {
+        onPump()
+        config.log.append(id, describe(event))
+        config.onEvent(event)
+        if (phase == Phase.FINISHED) return emptyList()
+        if (event == TransferEvent.Start) started = true
+        return when (event) {
+            TransferEvent.Start -> if (config.resolves != null) {
+                phase = Phase.RESOLVING
+                listOf(TransferAction.ResolveKey(config.resolves))
+            } else {
+                started()
+            }
+            is TransferEvent.Resolved -> if (phase == Phase.RESOLVING) started() else emptyList()
+            is TransferEvent.ResolveFailed -> if (phase ==
+                Phase.RESOLVING
+            ) {
+                finish(Result.Failure(event.error))
+            } else {
+                emptyList()
+            }
+            is TransferEvent.Command -> command(event.command)
+            is TransferEvent.Progress -> {
+                if (phase == Phase.RUNNING && event.tag == currentTag) bytes = maxOf(bytes, event.bytes)
+                emptyList()
+            }
+            is TransferEvent.AttemptEnded -> if (event.tag == currentTag) ended(event.outcome) else emptyList()
+            // It has a fixed key and size, one part, no file of its own to check, stage or move, and no store to
+            // be rebuilt from.
+            else -> emptyList()
+        }
+    }
+
+    private fun started(): List<TransferAction> {
+        val write = if (config.persists) {
+            listOf(
+                persist(TransferStatus.IN_PROGRESS, WriteReason.KEY_RESOLVED)
+            )
+        } else {
+            listOf()
+        }
+        if (!config.startsAttempt) {
+            phase = Phase.WAITING
+            return write
+        }
+        return write + beginAttempt()
+    }
+
+    private fun beginAttempt(): List<TransferAction> {
+        attempt += 1
+        phase = Phase.RUNNING
+        return listOf(TransferAction.StartAttempt(currentTag, put))
+    }
+
+    private val put: AttemptRequest
+        get() = AttemptRequest.Put(
+            PutRequest(
+                ObjectTarget(photos, config.key, accelerate = false),
+                "text/plain",
+                emptyMap(),
+                null,
+                config.total
+            ),
+            UploadBody.FileRegion(File("/dev/null"), 0, config.total - 1)
+        )
+
+    private fun command(command: TransferCommand): List<TransferAction> = when (command) {
+        TransferCommand.PAUSE -> if (phase == Phase.RUNNING) {
+            phase = Phase.PAUSED
+            listOf(TransferAction.StopAttempt(currentTag)) + persisted(TransferStatus.PAUSED, WriteReason.PAUSED)
+        } else {
+            emptyList()
+        }
+        TransferCommand.RESUME -> if (phase == Phase.PAUSED) {
+            persisted(TransferStatus.IN_PROGRESS, WriteReason.RESUMED) + beginAttempt()
+        } else {
+            emptyList()
+        }
+        TransferCommand.CANCEL -> {
+            val stop = if (phase == Phase.RUNNING && config.cancelsItsAttempts) {
+                listOf(TransferAction.CancelAttempt(currentTag))
+            } else {
+                emptyList()
+            }
+            stop + finish(Result.Failure(cancelled))
+        }
+    }
+
+    private fun ended(outcome: AttemptOutcome): List<TransferAction> = when (outcome) {
+        // A 2xx that returned completes the upload, paused or not (T7).
+        is AttemptOutcome.Put -> {
+            bytes = config.total
+            val item = S3Item(path = config.key, size = config.total, eTag = outcome.result.eTag)
+            finish(Result.Success(TransferValue.Upload(S3UploadResult(item))))
+        }
+        is AttemptOutcome.Failed -> if (phase == Phase.RUNNING) {
+            val error = outcome.error as? AmplifyS3Exception
+                ?: AmplifyS3TransferException("The test upload failed.", "Retry the upload.")
+            finish(Result.Failure(error))
+        } else {
+            emptyList()
+        }
+        else -> emptyList()
+    }
+
+    private fun finish(outcome: TransferOutcome): List<TransferAction> {
+        final = when (outcome) {
+            is Result.Success -> S3TransferState.COMPLETED
+            is Result.Failure ->
+                if (outcome.error is AmplifyS3CancelledException) S3TransferState.CANCELLED else S3TransferState.FAILED
+        }
+        phase = Phase.FINISHED
+        val status = when (final) {
+            S3TransferState.COMPLETED -> TransferStatus.COMPLETED
+            S3TransferState.CANCELLED -> TransferStatus.CANCELLED
+            else -> TransferStatus.FAILED
+        }
+        val error = (outcome as? Result.Failure)?.error
+        return persisted(status, WriteReason.TERMINAL, error) + TransferAction.Finish(outcome)
+    }
+
+    private fun persisted(status: TransferStatus, reason: WriteReason, error: AmplifyS3Exception? = null) =
+        if (config.persists) listOf(persist(status, reason, error)) else emptyList()
+
+    private fun persist(status: TransferStatus, reason: WriteReason, error: AmplifyS3Exception? = null) =
+        TransferAction.Persist(
+            TransferRecord(
+                id = id,
+                revision = 0,
+                sequence = 0,
+                kind = TransferKind.UPLOAD_FILE,
+                status = status,
+                key = config.key,
+                createdAtMs = 0,
+                updatedAtMs = 0,
+                totalBytes = config.total,
+                lastError = error?.let(StoredError::of)
+            ),
+            config.rewrites[reason] ?: reason
+        )
+
+    private fun onPump() {
+        if (!PumpDispatcher.isCurrent) {
+            config.log.offPump()
+            error("A test machine was called off its coordinator's pump.")
+        }
+    }
+
+    companion object {
+        /** The error a cancel finishes the transfer with. */
+        val cancelled = AmplifyS3CancelledException("The upload was cancelled.", "Start the upload again.")
+
+        /** "start", "pause", "resume", "cancel", "resolved", "progress 1 40", "ended 1 put", "ended 1 failed" … */
+        fun describe(event: TransferEvent): String = when (event) {
+            TransferEvent.Start -> "start"
+            is TransferEvent.Command -> event.command.name.lowercase()
+            is TransferEvent.Resolved -> "resolved"
+            is TransferEvent.ResolveFailed -> "resolve failed"
+            is TransferEvent.Progress -> "progress ${event.tag.attempt} ${event.bytes}"
+            is TransferEvent.AttemptStarted -> "started ${event.tag.attempt} ${event.response.status}"
+            is TransferEvent.AttemptEnded -> "ended ${event.tag.attempt} " + when (event.outcome) {
+                is AttemptOutcome.Put -> "put"
+                is AttemptOutcome.Failed -> "failed"
+                AttemptOutcome.Interrupted -> "interrupted"
+                else -> "other"
+            }
+            else -> "other ${event.javaClass.simpleName}"
+        }
+    }
+}
+
+/** What test machines were told, by transfer and across them, in order, and how often one was called off its pump. */
+internal class MachineLog {
+    private val lock = ReentrantLock()
+    private val lines = HashMap<TransferId, MutableList<String>>()
+    private val ordered = mutableListOf<Pair<TransferId, String>>()
+    private var offPumpCalls = 0
+
+    fun append(id: TransferId, line: String) {
+        lock.withLock {
+            lines.getOrPut(id) { mutableListOf() } += line
+            ordered += id to line
+        }
+    }
+
+    /** What the machines of [names]' transfers were told, in the one order the pump told them, as "name: line". */
+    fun interleaved(names: Map<TransferId, String>): List<String> = lock.withLock {
+        ordered.filter { it.first in names }.map { (id, line) -> "${names.getValue(id)}: $line" }
+    }
+
+    fun offPump() {
+        lock.withLock { offPumpCalls += 1 }
+    }
+
+    /** What transfer [id]'s machine was told, oldest first. */
+    fun lines(id: TransferId): List<String> = lock.withLock { lines[id].orEmpty().toList() }
+
+    /** How many machine calls ran off their pump: 0 in every test. */
+    val offPumpCount: Int
+        get() = lock.withLock { offPumpCalls }
+}

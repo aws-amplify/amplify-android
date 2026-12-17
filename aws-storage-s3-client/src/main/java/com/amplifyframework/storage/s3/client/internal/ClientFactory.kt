@@ -35,6 +35,7 @@ import com.amplifyframework.storage.s3.client.internal.client.ClientSettings
 import com.amplifyframework.storage.s3.client.internal.client.RecordingCredentialsProvider
 import com.amplifyframework.storage.s3.client.internal.client.SdkClientCache
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRuntime
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 
 /** The component name of the client's user-agent token, `md/amplify-s3#<version>`. */
@@ -77,8 +78,10 @@ internal fun createClient(
         identityIdProvider = options.identityIdProvider,
         clients = SdkClientCache(root, settings.configuration.region)
     )
-    // Last, and lock-only: configureClient has already run, so no app code runs under the registry's lock.
-    dependencies.registry.register(serviceContext, settings.configuredScopes)
+    // Last, and lock-only: configureClient has already run, so no app code runs under the registry's lock. Getting the
+    // process's runtime reads nothing from the context.
+    val runtime = dependencies.runtime ?: TransferRuntime.get(appContext)
+    runtime.registry.register(serviceContext, settings.configuredScopes)
     if (settings.defaultUrlExpirationExceedsS3Maximum) {
         dependencies.logger.warn {
             "defaultUrlExpiration is ${settings.defaultUrlExpiration.inWholeSeconds} seconds, but S3 refuses a " +
@@ -86,7 +89,7 @@ internal fun createClient(
                 "(7 days)."
         }
     }
-    return ClientParts(s3Client, ClientCore(appContext, serviceContext, ClientLifecycle(), dependencies))
+    return ClientParts(s3Client, ClientCore(appContext, serviceContext, ClientLifecycle(), dependencies, runtime))
 }
 
 /**

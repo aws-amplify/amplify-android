@@ -82,17 +82,24 @@ internal class RecordingControl : TransferControl {
         get() = takenIds.toList()
 }
 
-/** A [ReleaseQueue] whose releases tests make: [release] does at once what a collection does, deterministically. */
+/**
+ * A [ReleaseQueue] whose releases tests make: [release] does at once what a collection does, deterministically. Its
+ * next [failingPolls] polls throw, as a bug in a poll would.
+ */
 internal class ManualReleaseQueue : ReleaseQueue {
     private val tracked = ConcurrentHashMap<TransferId, Ref>()
     private val released = ConcurrentLinkedQueue<TransferId>()
+
+    /** How many of the next polls throw. */
+    val failingPolls = AtomicInteger()
 
     override fun track(id: TransferId, operation: S3Operation<*>): OperationRef = Ref(id, operation).also {
         tracked[id] = it
     }
 
-    override fun poll(): List<TransferId> = buildList {
-        while (true) add(released.poll() ?: break)
+    override fun poll(): List<TransferId> {
+        if (failingPolls.getAndUpdate { maxOf(it - 1, 0) } > 0) error("The test release queue failed on purpose.")
+        return buildList { while (true) add(released.poll() ?: break) }
     }
 
     /** Releases transfer [id]'s operation as a collection would: its reference reads null, and one poll reports it. */

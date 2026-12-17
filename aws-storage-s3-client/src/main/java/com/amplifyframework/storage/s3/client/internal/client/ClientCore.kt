@@ -19,6 +19,7 @@ import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.S3Operation
+import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRuntime
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
 import com.amplifyframework.storage.s3.client.internal.failedOperation
@@ -32,7 +33,9 @@ internal class ClientCore(
     val appContext: Context,
     val context: ServiceContext,
     val lifecycle: ClientLifecycle,
-    val dependencies: ClientDependencies
+    val dependencies: ClientDependencies,
+    /** The transfer engine the client registered its context in, whose coordinators run its transfers. */
+    val runtime: TransferRuntime
 ) {
     /**
      * Runs a request API: the closed check first, then [body]. An [AmplifyS3Exception] it throws is the failure, and
