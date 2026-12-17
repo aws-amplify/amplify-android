@@ -65,7 +65,9 @@ import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
  *   without the pin, and the next time fails.
  * - A size above [DataSink.MAXIMUM_SIZE] that a response gives fails it with [AmplifyS3ValidationException] before
  *   anything is allocated, as an `OutOfMemoryError` where the sink allocates does (D48).
- * - A failure is retried as the retry policy says, from what the attempt kept; a resume starts a new budget.
+ * - A failure is retried as the retry policy says, from what the attempt kept; a resume starts a new budget. A block's
+ *   cut asks again at once, uncounted, behind the closed gate; a gate change is ignored, as no stall watchdog runs for
+ *   a download (§5.19).
  * - A pause stops the attempt, whose report decides: a 2xx that already came wins if it holds the range, a whole
  *   object's too (T7), else the download stays paused, or goes on, from the range's first byte; without a 2xx, its
  *   bytes stay for the resume. Once the body is in, the sink cuts its array to it: a pause then is a no-op, and a
@@ -163,6 +165,8 @@ internal class DownloadMachine private constructor(
                 if ((phase as? Phase.Finishing)?.tag == event.tag) fail(event.error) else NONE
             TransferEvent.Due -> due(context)
             is TransferEvent.Fail -> fail(event.error)
+            // Only an upload's watchdog follows the gate (§5.19).
+            is TransferEvent.GateChanged -> NONE
             // A transfer that isn't persisted is never rebuilt, and only uploads and file downloads have the rest.
             is TransferEvent.Bound, is TransferEvent.Inspected, is TransferEvent.InspectFailed,
             TransferEvent.DestinationChecked, is TransferEvent.DestinationFailed, is TransferEvent.SpaceChecked,
