@@ -239,7 +239,7 @@ class AmplifyAppSyncClient(val configuration: Configuration) {
     /**
      * Configuration for [AmplifyAppSyncClient].
      *
-     * Use the builder DSL:
+     * Kotlin:
      * ```kotlin
      * AmplifyAppSyncClient.Configuration {
      *     endpoint = "https://xxx.appsync-api.us-east-1.amazonaws.com/graphql"
@@ -247,6 +247,14 @@ class AmplifyAppSyncClient(val configuration: Configuration) {
      *         AppSyncClientAuthorizer.ApiKey("da2-xxx")
      *     )
      * }
+     * ```
+     *
+     * Java:
+     * ```java
+     * AmplifyAppSyncClient.Configuration.builder()
+     *     .endpoint("https://xxx.appsync-api.us-east-1.amazonaws.com/graphql")
+     *     .authorization(new AppSyncAuthorization.Single(new AppSyncClientAuthorizer.ApiKey("da2-xxx")))
+     *     .build();
      * ```
      */
     data class Configuration internal constructor(
@@ -266,28 +274,61 @@ class AmplifyAppSyncClient(val configuration: Configuration) {
          */
         class Builder internal constructor() {
             /** The AppSync GraphQL endpoint URL. Required. */
-            lateinit var endpoint: String
+            var endpoint: String? = null
+                @JvmSynthetic set
 
             /** Auth configuration. Required. */
-            lateinit var authorization: AppSyncAuthorization
+            var authorization: AppSyncAuthorization? = null
+                @JvmSynthetic set
 
-            /** AWS region. Defaults to inferred from the endpoint URL. */
+            /**
+             * AWS region. Defaults to the region inferred from the endpoint URL; required for an
+             * endpoint the region cannot be read from, such as a custom domain.
+             */
             var region: String? = null
+                @JvmSynthetic set
 
             /** Optional configurator for the HTTP OkHttp client. */
             var httpClientConfigurator: ((OkHttpClient.Builder) -> Unit)? = null
+                @JvmSynthetic set
 
             /** Optional configurator for the WebSocket OkHttp client. */
             var webSocketClientConfigurator: ((OkHttpClient.Builder) -> Unit)? = null
+                @JvmSynthetic set
 
-            internal fun build(): Configuration {
-                require(::endpoint.isInitialized) { "endpoint is required" }
-                require(::authorization.isInitialized) { "authorization is required" }
-                val resolvedRegion = region ?: inferRegion(endpoint)
+            /** Sets the AppSync GraphQL endpoint URL. Required. */
+            fun endpoint(value: String) = apply { endpoint = value }
+
+            /** Sets the auth configuration. Required. */
+            fun authorization(value: AppSyncAuthorization) = apply { authorization = value }
+
+            /** Sets the AWS region, overriding the one inferred from the endpoint URL. */
+            fun region(value: String?) = apply { region = value }
+
+            /** Sets a configurator for the OkHttp client used for HTTP requests. */
+            fun httpClientConfigurator(value: OkHttpClientConfigurator?) = apply {
+                httpClientConfigurator = value?.let { configurator -> configurator::configure }
+            }
+
+            /** Sets a configurator for the OkHttp client used for WebSocket connections. */
+            fun webSocketClientConfigurator(value: OkHttpClientConfigurator?) = apply {
+                webSocketClientConfigurator = value?.let { configurator -> configurator::configure }
+            }
+
+            /**
+             * Builds the [Configuration].
+             *
+             * @throws IllegalArgumentException if [endpoint] or [authorization] is not set.
+             * @throws AppSyncEndpointResolutionException if [region] is not set and cannot be inferred
+             *   from [endpoint].
+             */
+            fun build(): Configuration {
+                val endpoint = requireNotNull(endpoint) { "endpoint is required" }
+                val authorization = requireNotNull(authorization) { "authorization is required" }
                 return Configuration(
                     endpoint = endpoint,
                     authorization = authorization,
-                    region = resolvedRegion,
+                    region = region ?: inferRegion(endpoint),
                     httpClientConfigurator = httpClientConfigurator,
                     webSocketClientConfigurator = webSocketClientConfigurator
                 )
@@ -295,9 +336,14 @@ class AmplifyAppSyncClient(val configuration: Configuration) {
         }
 
         companion object {
+            /** Creates a [Builder], for Java callers. */
+            @JvmStatic
+            fun builder() = Builder()
+
             /**
              * Create a [Configuration] using the builder DSL.
              */
+            @JvmSynthetic
             operator fun invoke(block: Builder.() -> Unit): Configuration = Builder().apply(block).build()
 
             /**
@@ -309,4 +355,15 @@ class AmplifyAppSyncClient(val configuration: Configuration) {
                 AppSyncEndpointParser.parse(endpoint).getOrThrow().region
         }
     }
+}
+
+/**
+ * Customizes an OkHttp client before [AmplifyAppSyncClient] builds it — to add interceptors, set
+ * timeouts, or pin certificates. A functional interface, so Java callers can pass a lambda without
+ * returning `Unit.INSTANCE`.
+ */
+@ExperimentalAmplifyApi
+fun interface OkHttpClientConfigurator {
+    /** Applies customizations to [builder]. */
+    fun configure(builder: OkHttpClient.Builder)
 }

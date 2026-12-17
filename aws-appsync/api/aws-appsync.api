@@ -10,6 +10,7 @@ public final class com/amplifyframework/appsync/AmplifyAppSyncClient {
 
 public final class com/amplifyframework/appsync/AmplifyAppSyncClient$Configuration {
 	public static final field Companion Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Companion;
+	public static final fun builder ()Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Builder;
 	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()Lcom/amplifyframework/appsync/AppSyncAuthorization;
 	public final fun component3 ()Ljava/lang/String;
@@ -26,22 +27,27 @@ public final class com/amplifyframework/appsync/AmplifyAppSyncClient$Configurati
 }
 
 public final class com/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Builder {
-	public field authorization Lcom/amplifyframework/appsync/AppSyncAuthorization;
-	public field endpoint Ljava/lang/String;
+	public final fun authorization (Lcom/amplifyframework/appsync/AppSyncAuthorization;)Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Builder;
+	public final fun build ()Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration;
+	public final fun endpoint (Ljava/lang/String;)Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Builder;
 	public final fun getAuthorization ()Lcom/amplifyframework/appsync/AppSyncAuthorization;
 	public final fun getEndpoint ()Ljava/lang/String;
 	public final fun getHttpClientConfigurator ()Lkotlin/jvm/functions/Function1;
 	public final fun getRegion ()Ljava/lang/String;
 	public final fun getWebSocketClientConfigurator ()Lkotlin/jvm/functions/Function1;
-	public final fun setAuthorization (Lcom/amplifyframework/appsync/AppSyncAuthorization;)V
-	public final fun setEndpoint (Ljava/lang/String;)V
-	public final fun setHttpClientConfigurator (Lkotlin/jvm/functions/Function1;)V
-	public final fun setRegion (Ljava/lang/String;)V
-	public final fun setWebSocketClientConfigurator (Lkotlin/jvm/functions/Function1;)V
+	public final fun httpClientConfigurator (Lcom/amplifyframework/appsync/OkHttpClientConfigurator;)Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Builder;
+	public final fun region (Ljava/lang/String;)Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Builder;
+	public final synthetic fun setAuthorization (Lcom/amplifyframework/appsync/AppSyncAuthorization;)V
+	public final synthetic fun setEndpoint (Ljava/lang/String;)V
+	public final synthetic fun setHttpClientConfigurator (Lkotlin/jvm/functions/Function1;)V
+	public final synthetic fun setRegion (Ljava/lang/String;)V
+	public final synthetic fun setWebSocketClientConfigurator (Lkotlin/jvm/functions/Function1;)V
+	public final fun webSocketClientConfigurator (Lcom/amplifyframework/appsync/OkHttpClientConfigurator;)Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Builder;
 }
 
 public final class com/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Companion {
-	public final fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration;
+	public final fun builder ()Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration$Builder;
+	public final synthetic fun invoke (Lkotlin/jvm/functions/Function1;)Lcom/amplifyframework/appsync/AmplifyAppSyncClient$Configuration;
 }
 
 public abstract class com/amplifyframework/appsync/AppSyncAuthException : com/amplifyframework/appsync/AppSyncException {
@@ -263,6 +269,10 @@ public final class com/amplifyframework/appsync/ConnectionState$Disconnected : c
 	public final fun getCause ()Lcom/amplifyframework/appsync/AppSyncException;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class com/amplifyframework/appsync/OkHttpClientConfigurator {
+	public abstract fun configure (Lokhttp3/OkHttpClient$Builder;)V
 }
 
 public abstract class com/amplifyframework/appsync/SubscriptionEvent {
