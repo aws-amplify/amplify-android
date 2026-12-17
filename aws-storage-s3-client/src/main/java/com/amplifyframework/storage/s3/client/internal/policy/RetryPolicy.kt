@@ -48,13 +48,17 @@ import kotlinx.coroutines.TimeoutCancellationException
  *   below the bound;
  * - throttled: 1 + 7 attempts, full jitter, whose bounds reach the cap: 51.5 s at most in all;
  * - an expired session token: the first retried without a backoff and not counted, then transient;
- * - clock skew: the first retried without a backoff and not counted, then permanent: S3's 403 is access denied;
+ * - clock skew: the first two retried without a backoff and not counted, then permanent: S3's 403 is access denied.
+ *   Two, since a request signed and then held, as in a frozen process, teaches the SDK the hold as skew, so its first
+ *   retry is signed that far off and fails too (spike J4.3b);
  * - with no response, or a request timeout, from an attempt that wasn't countable (G2), and a stall the engine cut
  *   short: not counted and never failing, equal jitter, half to all of the bound, as Swift's connectivity tier draws
  *   it;
  * - an attempt a block of the network cut short: started again at once, not counted, the budget untouched, as the
  *   closed gate holds the next attempt until it reopens;
- * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error.
+ * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error. A
+ *   certificate a TLS check refused is permanent, as in Swift for the default checks' refusals, and also for a check
+ *   set in `configureClient`, such as a certificate pinner, which Swift's data requests never apply.
  * The download and multipart specials are classes their machines decide before asking; [decide] fails them.
  */
 internal class RetryPolicy(private val random: Random) {
@@ -69,10 +73,10 @@ internal class RetryPolicy(private val random: Random) {
         countable: Boolean,
         budget: RetryBudget
     ): RetryDecision = when (classify(failure)) {
-        RetryClass.CLOCK_SKEW -> if (budget.clockSkewRetried) {
+        RetryClass.CLOCK_SKEW -> if (budget.clockSkewRetries >= CLOCK_SKEW_RETRIES) {
             fail(failure, action)
         } else {
-            budget.clockSkewRetried = true
+            budget.clockSkewRetries += 1
             RetryDecision.RetryNow
         }
         RetryClass.EXPIRED_CREDENTIALS -> if (budget.expiredCredentialsRetried) {
@@ -135,6 +139,9 @@ internal class RetryPolicy(private val random: Random) {
         /** Retries after throttling: 1 + 7 attempts, enough doublings to reach [MAXIMUM_DELAY]. */
         const val THROTTLED_RETRIES = 7
 
+        /** Immediate retries after clock skew, not counted: a held request's hold is learned as skew (J4.3b). */
+        const val CLOCK_SKEW_RETRIES = 2
+
         /** The largest bound of a backoff: 20 s. */
         const val MAXIMUM_DELAY = 20_000_000_000L
 
@@ -158,8 +165,9 @@ internal class RetryPolicy(private val random: Random) {
          * The engine's own interruption first, whatever the attempt's provider threw (§5.8). Then §5.7's order, but for
          * three: the app's credentials provider (step 2) comes first, as it wins in the mapper (D6); the engine's own
          * errors (step 7's) and a foreign cancellation come next; and a `configureClient` provider, by type, before
-         * configuration (3). Then S3's response, by code then status (4), a missing file (5), a timeout or an I/O
-         * failure with no response (6), a closed engine (8), and the rest (9).
+         * configuration (3). Then S3's response, by code then status (4), a missing file (5), a timeout, a certificate
+         * a TLS check refused, which is permanent, or another I/O failure with no response (6), a response the SDK
+         * couldn't parse, a closed engine (8), and the rest (9).
          */
         fun classify(failure: AttemptOutcome.Failed): RetryClass {
             val error = failure.error
@@ -227,18 +235,30 @@ internal class RetryPolicy(private val random: Random) {
             }
         }
 
-        // Steps 5, 6, 8 and 9: a file that vanished, a timeout or an I/O failure, the closed engine, and the rest.
+        // Steps 5, 6, 8 and 9: a file that vanished, a timeout, a refused certificate or another I/O failure, a
+        // response that couldn't be read, the closed engine, and the rest.
         private fun withoutResponse(error: Throwable): RetryClass {
             val chain = error.causeChain()
             return when {
                 chain.any { it is FileNotFoundException || it.javaClass.name == NO_SUCH_FILE } -> RetryClass.LOCAL_FILE
                 // An attempt or call timeout set in configureClient: the request got no whole response.
                 error is ClientTimeoutException -> RetryClass.NO_RESPONSE
+                // Fails again on every attempt, so permanent whatever the attempt's countability, as Swift's -1201 to
+                // -1204 are for the default checks; before the I/O test, since each is an IOException's cause or one
+                // itself.
+                S3ErrorMapper.isCertificateFailure(error) -> RetryClass.UNKNOWN
                 chain.any { it is IOException } || error.isNetworkHttpError() -> RetryClass.NO_RESPONSE
+                // One the SDK couldn't parse (spike J4): counted, since a malformed body repeats, as Swift's SDK calls
+                // count one, and after the I/O test, so a parser's I/O failure stays one with no response.
+                error.isDeserializationFailure() -> RetryClass.TRANSIENT
                 error is HttpClientEngineClosedException -> RetryClass.CONFIGURATION
                 else -> RetryClass.UNKNOWN
             }
         }
+
+        // The SDK's deserialization failure, by class name as in the error mapper: it isn't on the compile classpath.
+        private fun Throwable.isDeserializationFailure() = generateSequence<Class<*>>(javaClass) { it.superclass }
+            .any { it.name == S3ErrorMapper.DESERIALIZATION_EXCEPTION }
 
         // At most RedactedCause.MAX_DEPTH throwables of the cause chain, so a cycle ends.
         private fun Throwable.causeChain() = generateSequence(this) { it.cause }.take(RedactedCause.MAX_DEPTH).toList()
@@ -289,7 +309,7 @@ internal enum class RetryClass {
     /** The SDK's configuration, an endpoint rule or a closed HTTP engine: permanent `configuration`. */
     CONFIGURATION,
 
-    /** `RequestTimeTooSkewed`, `RequestExpired`, `RequestInTheFuture`: retried once at once, uncounted, then permanent. */
+    /** `RequestTimeTooSkewed`, `RequestExpired`, `RequestInTheFuture`: two free retries at once, then permanent. */
     CLOCK_SKEW,
 
     /** A 400 `ExpiredToken` or `TokenRefreshRequired`: retried once at once, uncounted, then transient. */
@@ -299,8 +319,8 @@ internal enum class RetryClass {
     THROTTLED,
 
     /**
-     * 500, 502, 503 and 504, `InternalError`, `ServiceUnavailable`, `OperationAborted`, and a 200 carrying an error:
-     * 1 + 3 attempts.
+     * 500, 502, 503 and 504, `InternalError`, `ServiceUnavailable`, `OperationAborted`, a 200 carrying an error, and a
+     * 2xx that couldn't be parsed: 1 + 3 attempts.
      */
     TRANSIENT,
 
@@ -329,7 +349,10 @@ internal enum class RetryClass {
     /** A file the upload reads vanished, or the engine's own local file failed: permanent `localFile`. */
     LOCAL_FILE,
 
-    /** No response: a network or TLS failure, a truncated body, a timeout; counted only when countable (G2). */
+    /**
+     * No response: a network failure, a TLS one but a refused certificate, a truncated body, a timeout; counted only
+     * when countable (G2).
+     */
     NO_RESPONSE,
 
     /** A `CancellationException` the coordinator didn't cause: counted transient, then `unknown` (§5.5). */
@@ -342,7 +365,10 @@ internal enum class RetryClass {
      */
     INTERRUPTION,
 
-    /** Anything else: permanent `unknown`. */
+    /**
+     * Anything else, a certificate a TLS check refused and a Create or a part answered without its upload ID or ETag
+     * among them: permanent `unknown`.
+     */
     UNKNOWN
 }
 
@@ -361,8 +387,8 @@ internal data class RetryBudget(
     var uncounted: Int = 0,
     /** Whether the one free retry after an expired session token is spent. */
     var expiredCredentialsRetried: Boolean = false,
-    /** Whether the one free retry after clock skew is spent. */
-    var clockSkewRetried: Boolean = false
+    /** How many of the two free retries after clock skew are spent. */
+    var clockSkewRetries: Int = 0
 )
 
 /** What to do after a request's attempt failed. */

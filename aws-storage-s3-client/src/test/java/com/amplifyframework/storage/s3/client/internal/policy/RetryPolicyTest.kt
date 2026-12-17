@@ -31,6 +31,7 @@ import com.amplifyframework.storage.s3.client.internal.errors.S3Action
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.failed
 import com.amplifyframework.storage.s3.client.support.fixedRandom
 import com.amplifyframework.storage.s3.client.support.requestTimeout
@@ -73,19 +74,21 @@ class RetryPolicyTest {
             failed(socketTimeout()),
             failed(s3Failure(503)),
             failed(s3Failure(408)),
-            failed(s3Failure(500))
+            failed(DeviceFailures.unknownHost)
         )
 
-        // When: four attempts fail, with a timeout, a 503 and a 408 with no code, and a 500, all counted
+        // When: four attempts fail, with a timeout, a 503 and a 408 with no code, and a host lookup on the device,
+        // all counted
         val decisions = failures.map { policy.decide(it, budget) }
 
-        // Then: the first three are retried after 0.25 s, 0.5 s and 1 s, and the fourth fails with the 500's error; a
-        // bare 503 is transient and a counted 408 spends the same tier, as Swift's do, neither throttling nor
-        // permanent
+        // Then: the first three are retried after 0.25 s, 0.5 s and 1 s, and the fourth fails with the host lookup's
+        // error; a bare 503 is transient and a counted 408 spends the same tier, as Swift's do, neither throttling nor
+        // permanent, and a host lookup spends it too, as Swift's cannotFindHost does, so a wrong region fails fast
+        // (RetryPolicy.swift:13-21)
         decisions.take(3).map { it.delay() } shouldContainExactly listOf(second / 4, second / 2, second)
         decisions.take(3).forEach { (it as RetryDecision.RetryAfter).counted shouldBe true }
         val error = decisions[3].shouldBeInstanceOf<RetryDecision.Fail>().error
-        error.shouldBeInstanceOf<AmplifyS3ServiceException>().statusCode shouldBe 500
+        error.shouldBeInstanceOf<AmplifyS3UnknownException>().message shouldBe "S3's host could not be found."
         budget.transient shouldBe 4
         budget.throttled shouldBe 0
     }
@@ -141,24 +144,25 @@ class RetryPolicyTest {
     }
 
     @Test
-    fun `clock skew is retried once at once, then fails as access denied`() {
-        // Given: a fresh budget, and S3's 403 RequestTimeTooSkewed, whose skew the SDK learns from the first
+    fun `clock skew is retried twice at once, then fails as access denied`() {
+        // Given: a fresh budget, and S3's 403 RequestTimeTooSkewed, whose skew the SDK learns from each
         val budget = RetryBudget()
         val skewed = failed(s3Failure(403, "RequestTimeTooSkewed"))
 
-        // When: two attempts fail with it
-        val firstDecision = policy.decide(skewed, budget)
-        val secondDecision = policy.decide(skewed, budget)
+        // When: three attempts fail with it
+        val decisions = List(3) { policy.decide(skewed, budget) }
 
-        // Then: the first is retried at once, uncounted; the second fails the request as access denied (D42)
-        firstDecision shouldBe RetryDecision.RetryNow
-        secondDecision.shouldBeInstanceOf<RetryDecision.Fail>().error
+        // Then: the first two are retried at once, uncounted, since a held request's first retry is signed with the
+        // hold the SDK learned (spike J4.3b); the third fails the request as access denied (D42)
+        decisions.take(2) shouldContainExactly listOf(RetryDecision.RetryNow, RetryDecision.RetryNow)
+        decisions[2].shouldBeInstanceOf<RetryDecision.Fail>().error
             .shouldBeInstanceOf<AmplifyS3AccessDeniedException>()
+        budget.clockSkewRetries shouldBe RetryPolicy.CLOCK_SKEW_RETRIES
         budget.transient shouldBe 0
     }
 
     @Test
-    fun `the other skew codes fail after their free retry with the error the mapper gives their status`() {
+    fun `the other skew codes fail after their free retries with the error the mapper gives their status`() {
         // Given: S3's 400 RequestExpired and 403 RequestInTheFuture, which no credentials code covers, so the error
         // mapper maps them by status, as Swift's does (S3ErrorMapper.swift:200-212, :236-243); a fresh budget for each
         val expired = failed(s3Failure(400, "RequestExpired"))
@@ -166,19 +170,19 @@ class RetryPolicyTest {
         val expiredBudget = RetryBudget()
         val futureBudget = RetryBudget()
 
-        // When: two attempts fail with each
-        val expiredDecisions = List(2) { policy.decide(expired, expiredBudget) }
-        val futureDecisions = List(2) { policy.decide(future, futureBudget) }
+        // When: three attempts fail with each
+        val expiredDecisions = List(3) { policy.decide(expired, expiredBudget) }
+        val futureDecisions = List(3) { policy.decide(future, futureBudget) }
 
-        // Then: each is retried once at once, uncounted, and then fails: the 400 with the mapper's service error, the
-        // 403 as access denied
-        expiredDecisions[0] shouldBe RetryDecision.RetryNow
-        futureDecisions[0] shouldBe RetryDecision.RetryNow
-        val refused = expiredDecisions[1].shouldBeInstanceOf<RetryDecision.Fail>().error
+        // Then: each is retried twice at once, uncounted (J4.3b), and then fails: the 400 with the mapper's service
+        // error, the 403 as access denied
+        expiredDecisions.take(2) shouldContainExactly listOf(RetryDecision.RetryNow, RetryDecision.RetryNow)
+        futureDecisions.take(2) shouldContainExactly listOf(RetryDecision.RetryNow, RetryDecision.RetryNow)
+        val refused = expiredDecisions[2].shouldBeInstanceOf<RetryDecision.Fail>().error
             .shouldBeInstanceOf<AmplifyS3ServiceException>()
         refused.message shouldBe "S3 refused the request. S3 returned HTTP 400 RequestExpired."
         refused.statusCode shouldBe 400
-        val denied = futureDecisions[1].shouldBeInstanceOf<RetryDecision.Fail>().error
+        val denied = futureDecisions[2].shouldBeInstanceOf<RetryDecision.Fail>().error
             .shouldBeInstanceOf<AmplifyS3AccessDeniedException>()
         denied.message shouldBe "S3 denied access. S3 returned HTTP 403 RequestInTheFuture."
         expiredBudget.transient shouldBe 0
@@ -461,8 +465,9 @@ class RetryPolicyTest {
     @Test
     fun `a permanent failure fails at once with its error, whatever is left of the budget`() {
         // Given: S3's 403 AccessDenied, a 404, the engine's own local file error, an Error, an
-        // IllegalArgumentException; the SDK's configuration, an endpoint rule and a closed engine; and the download and
-        // multipart specials, which their machines decide before asking
+        // IllegalArgumentException; the SDK's configuration, an endpoint rule and a closed engine; the download and
+        // multipart specials, which their machines decide before asking; and, on the device, an untrusted certificate
+        // and a certificate for another host (spike S10)
         val sinkFailed = CoordinatorErrors.sinkFailed(IOException("Read-only file system"))
         val failures = listOf(
             failed(s3Failure(403, "AccessDenied")) to RetryClass.REFUSED,
@@ -476,19 +481,32 @@ class RetryPolicyTest {
             failed(s3Failure(412, "PreconditionFailed")) to RetryClass.PRECONDITION_FAILED,
             failed(s3Failure(416, "InvalidRange")) to RetryClass.RANGE_NOT_SATISFIABLE,
             failed(s3Failure(404, "NoSuchUpload")) to RetryClass.NO_SUCH_UPLOAD,
-            failed(s3Failure(400, "InvalidPart")) to RetryClass.INVALID_PART
+            failed(s3Failure(400, "InvalidPart")) to RetryClass.INVALID_PART,
+            failed(DeviceFailures.untrusted) to RetryClass.UNKNOWN,
+            failed(DeviceFailures.hostnameMismatch) to RetryClass.UNKNOWN
         )
 
-        // When / Then: each fails the request with its own mapped error and counts nothing; the engine's own error as
-        // it is
+        // When / Then: each fails the request with its own mapped error and counts nothing, whether or not its attempt
+        // was countable; the engine's own error as it is
         failures.forEachIndexed { index, (failure, retryClass) ->
             withClue("$index $retryClass") {
                 RetryPolicy.classify(failure) shouldBe retryClass
-                val budget = RetryBudget()
-                policy.decide(failure, budget).shouldBeInstanceOf<RetryDecision.Fail>()
-                budget shouldBe RetryBudget()
+                listOf(true, false).forEach { countable ->
+                    val budget = RetryBudget()
+                    policy.decide(failure, budget, countable).shouldBeInstanceOf<RetryDecision.Fail>()
+                    budget shouldBe RetryBudget()
+                }
             }
         }
+        // The certificate failures with their own texts, as Swift's -1201 to -1204 fail (Swift's
+        // testAPermanentFailureFailsAtOnce, RetryPolicyTests.swift:357-375)
+        val certificates = failures.takeLast(2).map { (failure, _) ->
+            (policy.decide(failure, RetryBudget(), countable = false) as RetryDecision.Fail).error.message
+        }
+        certificates shouldContainExactly listOf(
+            "The server's TLS certificate could not be trusted.",
+            "The server's TLS certificate was not accepted for S3's host."
+        )
         (policy.decide(failures[2].first, RetryBudget()) as RetryDecision.Fail).error shouldBeSameInstanceAs sinkFailed
         (policy.decide(failures[2].first, RetryBudget()) as RetryDecision.Fail).error
             .shouldBeInstanceOf<AmplifyS3LocalFileException>()
@@ -499,7 +517,7 @@ class RetryPolicyTest {
     @Test
     fun `a budget started over by a resume spends from the start`() {
         // Given: a budget whose transient tier and free retries are spent
-        val spent = RetryBudget(transient = 3, throttled = 7, expiredCredentialsRetried = true, clockSkewRetried = true)
+        val spent = RetryBudget(transient = 3, throttled = 7, expiredCredentialsRetried = true, clockSkewRetries = 2)
 
         // When: a resume starts the request's next budget, and a copy is taken, as a machine's deepCopy does, and spent
         val fresh = RetryBudget()

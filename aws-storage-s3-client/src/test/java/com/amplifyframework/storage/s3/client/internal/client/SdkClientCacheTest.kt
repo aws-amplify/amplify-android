@@ -18,6 +18,7 @@ import aws.sdk.kotlin.services.s3.S3Client
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeSameInstanceAs
+import io.kotest.matchers.types.shouldNotBeSameInstanceAs
 import io.mockk.mockk
 import io.mockk.verify
 import java.util.Collections
@@ -61,6 +62,54 @@ class SdkClientCacheTest {
             Triple(root, "eu-west-1", false),
             Triple(root, "eu-west-1", true)
         )
+    }
+
+    @Test
+    fun `data and control clients are copies of the root, one per pair or region, the default's included`() {
+        // Given: a cache whose data, control and request copies are recorded apart
+        val dataCopies = Collections.synchronizedList(mutableListOf<Triple<S3Client, String, Boolean>>())
+        val controlCopies = Collections.synchronizedList(mutableListOf<Pair<S3Client, String>>())
+        val requestCopies = Collections.synchronizedList(mutableListOf<Triple<S3Client, String, Boolean>>())
+        val cache = SdkClientCache(
+            root,
+            "us-east-1",
+            dataCopy = { from, region, accelerate ->
+                dataCopies += Triple(from, region, accelerate)
+                mockk(relaxed = true)
+            },
+            controlCopy = { from, region ->
+                controlCopies += from to region
+                mockk(relaxed = true)
+            }
+        ) { from, region, accelerate ->
+            requestCopies += Triple(from, region, accelerate)
+            mockk(relaxed = true)
+        }
+
+        // When: the data clients of two pairs and the control clients of two regions, each looked up twice, and the
+        // default pair's request client
+        fun lookUp() = listOf(
+            cache.dataClient("us-east-1", false),
+            cache.dataClient("eu-west-1", true),
+            cache.controlClient("us-east-1"),
+            cache.controlClient("eu-west-1")
+        )
+        val first = lookUp()
+        val second = lookUp()
+        val request = cache.client("us-east-1", accelerate = false)
+
+        // Then: each was copied from the root once, by its own kind's copy, even the default region's, which isn't
+        // the root; the four are distinct; the request client is still the root, and no request copy was made (D41)
+        first.zip(second).forEach { (made, found) -> found shouldBeSameInstanceAs made }
+        first.forEachIndexed { index, client -> first.drop(index + 1).forEach { it shouldNotBeSameInstanceAs client } }
+        first.forEach { it shouldNotBeSameInstanceAs root }
+        request shouldBeSameInstanceAs root
+        dataCopies shouldContainExactlyInAnyOrder listOf(
+            Triple(root, "us-east-1", false),
+            Triple(root, "eu-west-1", true)
+        )
+        controlCopies shouldContainExactlyInAnyOrder listOf(root to "us-east-1", root to "eu-west-1")
+        requestCopies shouldBe emptyList()
     }
 
     @Test

@@ -36,8 +36,11 @@ import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
 import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
+import com.amplifyframework.storage.s3.client.internal.errors.S3ErrorMapper
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
+import com.amplifyframework.storage.s3.client.support.DeviceFailures
+import com.amplifyframework.storage.s3.client.support.PeerFailures
 import com.amplifyframework.storage.s3.client.support.REQUEST_TIMEOUT_MESSAGE
 import com.amplifyframework.storage.s3.client.support.S3Call
 import com.amplifyframework.storage.s3.client.support.asThrown
@@ -47,6 +50,7 @@ import com.amplifyframework.storage.s3.client.support.droppedConnection
 import com.amplifyframework.storage.s3.client.support.failed
 import com.amplifyframework.storage.s3.client.support.fixedRandom
 import com.amplifyframework.storage.s3.client.support.gate
+import com.amplifyframework.storage.s3.client.support.measuredBodyFailures
 import com.amplifyframework.storage.s3.client.support.okHttpFailure
 import com.amplifyframework.storage.s3.client.support.requestTimeout
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
@@ -65,11 +69,14 @@ import io.kotest.matchers.types.shouldBeSameInstanceAs
 import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.ProtocolException
 import java.net.SocketException
 import java.net.UnknownHostException
 import java.nio.file.NoSuchFileException
+import java.security.cert.CertificateException
+import javax.net.ssl.SSLHandshakeException
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
@@ -254,6 +261,96 @@ class RetryClassificationTest {
     }
 
     @Test
+    fun `the measured failures with no response are no response, whatever their leaf`() =
+        runTest(timeout = 100.seconds) {
+            // Given: the chains spikes J2, J3 and S10 measured (gate 4.8), each thrown inside a real call: bodies cut
+            // short as OkHttp and okio report them, a reset, h2's bare length check, a stale chunked upload and a
+            // broken pipe; on ART, a host lookup over a GaiException, refused connections over an ErrnoException and a
+            // ConnectException, a connect timeout, and a handshake closed early, whose EOFException isn't a cut body
+            // and which refused no certificate
+            val fixture = Fixture()
+            val rows = measuredBodyFailures() + DeviceFailures.network + DeviceFailures.unknownHost
+
+            // When / Then: the same instance, and no response, counted only when its attempt was countable (G2)
+            rows.forEach { thrown ->
+                withClue(thrown.toString()) {
+                    fixture.answer = { throw thrown }
+                    val failure = fixture.failure { S3Call.PUT.send(fixture.own) }
+                    failure.error shouldBeSameInstanceAs thrown
+                    RetryPolicy.classify(failure) shouldBe RetryClass.NO_RESPONSE
+                }
+            }
+        }
+
+    @Test
+    fun `certificate failures are permanent, whatever their attempt's countability`() = runTest(timeout = 100.seconds) {
+        // Given: the certificate chains spike S10 measured on ART, each thrown inside a real call: untrusted and
+        // expired chains and a certificate for another host; OkHttp's other peer failures under a pinner: no pin
+        // matched, and an untrusted chain Android's chain cleaner wraps (gate 4.7); and OkHttp's fast fallback, whose
+        // first route was refused and whose other route's untrusted chain is suppressed in that failure, which the
+        // error mapper reads as untrusted
+        val fixture = Fixture()
+        val untrusted = "The server's TLS certificate could not be trusted."
+        val refusedPeer = "The server's TLS certificate was not accepted for S3's host."
+        val fastFallback = HttpException(
+            ConnectException("Failed to connect to /[::1]:443").apply {
+                addSuppressed(
+                    SSLHandshakeException("Trust anchor for certification path not found.").apply {
+                        initCause(CertificateException("Trust anchor for certification path not found."))
+                    }
+                )
+            },
+            retryable = true
+        )
+        val rows = listOf(
+            DeviceFailures.untrusted to untrusted,
+            DeviceFailures.expired to untrusted,
+            DeviceFailures.hostnameMismatch to refusedPeer,
+            PeerFailures.pinMismatch to refusedPeer,
+            PeerFailures.cleanedUntrusted to untrusted,
+            fastFallback to untrusted
+        )
+
+        // When / Then: each is permanent, as Swift's -1201 to -1204 are for the default checks
+        // (RetryPolicy.swift:107-117), and the pinner's too, which Swift's data requests never apply: it fails the
+        // request at once with its certificate text, counting nothing, in the foreground and in the background
+        rows.forEach { (thrown, message) ->
+            withClue(thrown.toString()) {
+                fixture.answer = { throw thrown }
+                val failure = fixture.failure { S3Call.PUT.send(fixture.own) }
+                failure.error shouldBeSameInstanceAs thrown
+                RetryPolicy.classify(failure) shouldBe RetryClass.UNKNOWN
+                listOf(true, false).forEach { countable ->
+                    val budget = RetryBudget()
+                    val decision = RetryPolicy(fixedRandom(0.5)).decide(failure, S3Action.UPLOAD, countable, budget)
+                    decision.shouldBeInstanceOf<RetryDecision.Fail>().error.message shouldBe message
+                    budget shouldBe RetryBudget()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a 2xx the SDK can't parse is transient, and so counted`() = runTest(timeout = 100.seconds) {
+        // Given: the SDK's DeserializationException for a CompleteMultipartUpload 200 holding only the XML
+        // declaration, with no I/O failure behind it (spike J4 1n)
+        val fixture = Fixture()
+        val unparsable = fixture.failure(S3Call.COMPLETE, s3Response(200, "<?xml version=\"1.0\"?>\n\n"))
+
+        // When / Then: transient, as Swift's SDK calls classify a ResponseDecodingError, so 1 + 3 attempts on the
+        // shared tier whatever the attempt's countability (Swift's Complete has 1 + 9 of its own; PR 24), then the
+        // unreadable response's unknown error (gate 4.12)
+        unparsable.error.javaClass.name shouldBe S3ErrorMapper.DESERIALIZATION_EXCEPTION
+        RetryPolicy.classify(unparsable) shouldBe RetryClass.TRANSIENT
+        val policy = RetryPolicy(fixedRandom(0.5))
+        val budget = RetryBudget()
+        val decisions = List(4) { policy.decide(unparsable, S3Action.COMPLETE_MULTIPART, false, budget) }
+        decisions.take(3).all { it is RetryDecision.RetryAfter && it.counted } shouldBe true
+        decisions[3].shouldBeInstanceOf<RetryDecision.Fail>().error.message shouldBe
+            "S3's response could not be read."
+    }
+
+    @Test
     fun `a timeout set in configureClient, endpoint rules and a closed engine are classified by type`() =
         runTest(timeout = 100.seconds) {
             // Given: attempts that time out, acceleration with a dotted bucket, and an engine the app closed
@@ -286,7 +383,9 @@ class RetryClassificationTest {
         runTest(timeout = 100.seconds) {
             // Given: the app's provider failing outright, failing because it couldn't reach its service, throwing the
             // I/O error itself, giving up on an SDK client's attempt timeout, or on another engine's connect timeout,
-            // coded with no I/O cause; and providers set in configureClient, which no recorder sees, failing both ways
+            // coded with no I/O cause, or failing on a certificate a TLS check refused, as behind an HTTPS-intercepting
+            // proxy; and providers set in configureClient, which no recorder sees, failing both ways, a refused
+            // certificate among the unreachable
             fun own(failure: Exception) = testClient(
                 engine = CapturingHttpEngine(),
                 credentials = AwsCredentialsProvider<AwsCredentials> { throw failure }
@@ -302,15 +401,26 @@ class RetryClassificationTest {
             val timedOut = checkNotNull(runCatching { withTimeout(1) { awaitCancellation() } }.exceptionOrNull())
             val attemptTimeout = AttemptTimeoutException("Attempt #1 exceeded configured timeout of 1s", timedOut)
             val coded = HttpException("connect timed out", HttpErrorCode.CONNECT_TIMEOUT)
+            val certificate = IllegalStateException(
+                "Cognito's certificate was refused.",
+                HttpException(
+                    SSLHandshakeException("Trust anchor for certification path not found.").apply {
+                        initCause(CertificateException("Trust anchor for certification path not found."))
+                    },
+                    retryable = true
+                )
+            )
             val cases = listOf(
                 Triple(own(outright), outright, RetryClass.CREDENTIALS),
                 Triple(own(unreachable), unreachable, RetryClass.CREDENTIALS_UNREACHABLE),
                 Triple(own(io), io, RetryClass.CREDENTIALS_UNREACHABLE),
                 Triple(own(attemptTimeout), attemptTimeout, RetryClass.CREDENTIALS_UNREACHABLE),
-                Triple(own(coded), coded, RetryClass.CREDENTIALS_UNREACHABLE)
+                Triple(own(coded), coded, RetryClass.CREDENTIALS_UNREACHABLE),
+                Triple(own(certificate), certificate, RetryClass.CREDENTIALS_UNREACHABLE)
             )
 
-            // When / Then: the app's own provider's failure is recorded, and wins
+            // When / Then: the app's own provider's failure is recorded, and wins; a refused certificate behind it
+            // keeps step 2, where an S3 request's is permanent
             cases.forEach { (client, thrown, expected) ->
                 withClue(thrown.toString()) {
                     val failure = Fixture().failure {
@@ -335,9 +445,14 @@ class RetryClassificationTest {
             RetryPolicy.classify(boundedFailure) shouldBe RetryClass.CREDENTIALS_UNREACHABLE
             val typed = replaced(CredentialsProviderException("No credentials in the profile."))
             val typedIo = replaced(CredentialsProviderException("STS is unreachable.", IOException("reset")))
+            val typedCertificate =
+                replaced(CredentialsProviderException("STS's certificate was refused.", DeviceFailures.untrusted))
             RetryPolicy.classify(typed.failure { S3Call.PUT.send(typed.own) }) shouldBe RetryClass.CREDENTIALS
             RetryPolicy.classify(typedIo.failure { S3Call.PUT.send(typedIo.own) }) shouldBe
                 RetryClass.CREDENTIALS_UNREACHABLE
+            val certificateFailure = typedCertificate.failure { S3Call.PUT.send(typedCertificate.own) }
+            RetryPolicy.classify(certificateFailure) shouldBe RetryClass.CREDENTIALS_UNREACHABLE
+            RetryPolicy.mapped(certificateFailure, S3Action.UPLOAD).shouldBeInstanceOf<AmplifyS3CredentialsException>()
         }
 
     @Test

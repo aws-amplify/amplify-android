@@ -53,6 +53,7 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.store.TransferStore
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
+import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
@@ -95,11 +96,11 @@ internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = Servi
 
 /**
  * One coordinator test's engine (§7): a runtime whose every lane is one StandardTestDispatcher on [scheduler], with a
- * fake transport, [stores] (a recording one for every scope unless a test passes its own, given the writer's lane), a
- * manual release queue per coordinator, timed as the GC's when [timedReleases], a clock on virtual time, the jitter of
- * [random], seeded unless a test passes its own, coordinators that start from [gate], a machine log, [logger], and
- * effects that run as [runEffect] does, the real bodies unless a test answers one itself. Nothing runs until the test
- * advances the scheduler.
+ * fake transport, the JVM's file inspector unless a test passes its own, [stores] (a recording one for every scope
+ * unless a test passes its own, given the writer's lane), a manual release queue per coordinator, timed as the GC's
+ * when [timedReleases], a clock on virtual time, the jitter of [random], seeded unless a test passes its own,
+ * coordinators that start from [gate], a machine log, [logger], and effects that run as [runEffect] does, the real
+ * bodies unless a test answers one itself. Nothing runs until the test advances the scheduler.
  */
 internal class EngineHarness(
     scheduler: TestCoroutineScheduler,
@@ -109,7 +110,8 @@ internal class EngineHarness(
     runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform,
     random: Random = Random(17),
     gate: () -> RunGate = { RunGate.UNMONITORED },
-    timedReleases: Boolean = false
+    timedReleases: Boolean = false,
+    inspector: FileInspector = JvmFileInspector
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
@@ -130,6 +132,7 @@ internal class EngineHarness(
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
         transports = { transport },
+        inspector = inspector,
         releaseQueues = { ManualReleaseQueue(timedReleases).also { releaseQueues += it } },
         runEffect = runEffect
     )
@@ -196,10 +199,10 @@ internal class EngineHarness(
 }
 
 /**
- * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, bounded at [timeout] (D67),
- * then stops the engine's runtime and checks what every engine test must: no machine call ran off its pump (§7 rule
- * 4), and no transport call was unscripted. A body that fails releases the store's holds and kills the runtime
- * instead, so a store call it left held, shielded or not, can't hide the failure.
+ * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, its sources inspected by
+ * [inspector], bounded at [timeout] (D67), then stops the engine's runtime and checks what every engine test must: no
+ * machine call ran off its pump (§7 rule 4), and no transport call was unscripted. A body that fails releases the
+ * store's holds and kills the runtime instead, so a store call it left held, shielded or not, can't hide the failure.
  */
 internal fun engineTest(
     store: RecordingTransferStore = RecordingTransferStore(),
@@ -209,6 +212,7 @@ internal fun engineTest(
     random: Random = Random(17),
     gate: () -> RunGate = { RunGate.UNMONITORED },
     timedReleases: Boolean = false,
+    inspector: FileInspector = JvmFileInspector,
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = timeout) {
     val engine = EngineHarness(
@@ -218,7 +222,8 @@ internal fun engineTest(
         runEffect = runEffect,
         random = random,
         gate = gate,
-        timedReleases = timedReleases
+        timedReleases = timedReleases,
+        inspector = inspector
     )
     try {
         body(engine)

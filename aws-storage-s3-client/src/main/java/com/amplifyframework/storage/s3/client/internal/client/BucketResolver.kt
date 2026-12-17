@@ -79,15 +79,22 @@ internal class BucketResolver(private val settings: ClientSettings, private val 
         return ScopeKey.of(info.bucketName, info.region)
     }
 
-    // The SDK's endpoint rules refuse such a name for an accelerated request only when it is sent; the check reads the
-    // name that is sent, since NFD can make an ASCII upper-case letter (U+212A KELVIN SIGN becomes "K").
-    private fun checkAcceleration(bucketName: String) {
-        if (bucketName.none { it == '.' || it in 'A'..'Z' }) return
-        throw AmplifyS3ConfigurationException(
-            "S3 Transfer Acceleration can't be used with the bucket \"$bucketName\", whose name has a dot or an " +
-                "upper-case letter.",
-            "Set useAccelerateEndpoint to false in this operation's options, or in AmplifyS3ClientOptions: S3 " +
-                "Transfer Acceleration needs a bucket name without dots or upper-case letters."
-        )
+    companion object {
+        /**
+         * D33's check of [bucketName] for an accelerated request, which the transport repeats before each accelerated
+         * data request. The SDK's endpoint rules refuse such a name only when it is sent; the check reads the name that
+         * is sent, since NFD can make an ASCII upper-case letter (U+212A KELVIN SIGN becomes "K").
+         *
+         * @throws AmplifyS3ConfigurationException for a name with a dot or an ASCII upper-case letter.
+         */
+        fun checkAcceleration(bucketName: String) {
+            if (bucketName.none { it == '.' || it in 'A'..'Z' }) return
+            throw AmplifyS3ConfigurationException(
+                "S3 Transfer Acceleration can't be used with the bucket \"$bucketName\", whose name has a dot or an " +
+                    "upper-case letter.",
+                "Set useAccelerateEndpoint to false in this operation's options, or in AmplifyS3ClientOptions: S3 " +
+                    "Transfer Acceleration needs a bucket name without dots or upper-case letters."
+            )
+        }
     }
 }

@@ -35,6 +35,7 @@ import java.io.IOException
 import java.net.UnknownHostException
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -95,6 +96,15 @@ internal object S3ErrorMapper {
         }
         return parts.joinToString(", ")
     }
+
+    /**
+     * Whether a TLS check refused the server's certificate, in [error]'s cause chain or a suppressed one: an untrusted
+     * or expired chain, a certificate for another host, or one no pin of a certificate pinner matches. The retry policy
+     * fails it at once, as Swift fails its certificate codes when the default checks refuse it, and this mapper gives
+     * it one of its two texts.
+     */
+    internal fun isCertificateFailure(error: Throwable): Boolean =
+        error.relatedFailures().any { it.isUntrustedCertificate() || it is SSLPeerUnverifiedException }
 
     // Endpoint rules: the three that say what to change get their own texts; no rule's message is shown.
     private fun endpoint(error: EndpointProviderException): AmplifyS3Exception {
@@ -257,8 +267,7 @@ internal object S3ErrorMapper {
     // Failures with no S3 response, by what the cause chain holds; null for the generic unknown error.
     private fun withoutResponse(error: Throwable): AmplifyS3Exception? {
         val chain = error.causeChain()
-        // OkHttp's fast fallback throws the first route's failure, with the other routes' as suppressed exceptions.
-        val related = chain + chain.flatMap { it.suppressed.take(RedactedCause.MAX_DEPTH) }.flatMap { it.causeChain() }
+        val related = error.relatedFailures()
         val fileMissing = chain.any { it is FileNotFoundException || it.javaClass.name == NO_SUCH_FILE }
         return when {
             fileMissing -> AmplifyS3LocalFileException(
@@ -285,10 +294,18 @@ internal object S3ErrorMapper {
                     "configureClient.",
                 RedactedCause(error)
             )
-            related.any { it is CertificateException || it is CertPathValidatorException } -> AmplifyS3UnknownException(
+            // Before the peer row: Android's chain cleaner wraps an untrusted chain in SSLPeerUnverifiedException.
+            related.any { it.isUntrustedCertificate() } -> AmplifyS3UnknownException(
                 "The server's TLS certificate could not be trusted.",
                 "Check that the device's date and time are correct, and that no proxy or filter intercepts HTTPS, " +
                     "then retry the operation.",
+                RedactedCause(error)
+            )
+            // OkHttp's peer checks: a certificate for another host (spike S10), or no match for a pinner's pins.
+            related.any { it is SSLPeerUnverifiedException } -> AmplifyS3UnknownException(
+                "The server's TLS certificate was not accepted for S3's host.",
+                "Check any endpoint or certificate pinner set in configureClient, and that no proxy or filter " +
+                    "intercepts HTTPS, then retry the operation.",
                 RedactedCause(error)
             )
             chain.any { it is IOException } || error.isNetworkHttpError() -> AmplifyS3UnknownException(
@@ -302,6 +319,16 @@ internal object S3ErrorMapper {
 
     // At most MAX_DEPTH throwables of the cause chain, so a cycle ends.
     private fun Throwable.causeChain() = generateSequence(this) { it.cause }.take(RedactedCause.MAX_DEPTH).toList()
+
+    // The cause chain and its throwables' suppressed chains: OkHttp's fast fallback throws the first route's failure,
+    // with the other routes' as suppressed exceptions.
+    private fun Throwable.relatedFailures(): List<Throwable> {
+        val chain = causeChain()
+        return chain + chain.flatMap { it.suppressed.take(RedactedCause.MAX_DEPTH) }.flatMap { it.causeChain() }
+    }
+
+    // A chain the trust manager refused: untrusted, expired or not yet valid.
+    private fun Throwable.isUntrustedCertificate() = this is CertificateException || this is CertPathValidatorException
 
     // An engine failure with an HTTP error code but no I/O cause, such as a connect timeout.
     private fun Throwable.isNetworkHttpError() = this is HttpException && errorCode != HttpErrorCode.SDK_UNKNOWN
