@@ -865,7 +865,7 @@ class TransferHoldTest {
     }
 
     @Test
-    fun `a cancellation of a run's outcome that isn't a stop retries, its work backing off, never failed`() =
+    fun `a cancellation of a run's outcome that isn't a stop asks at once, and replaces the work's backoff`() =
         engineTest(holds = true) { engine ->
             // Given: a run attached for a persisted transfer
             engine.waiting()
@@ -877,26 +877,184 @@ class TransferHoldTest {
             engine.hold().runs.single().outcome.cancel()
             runCurrent()
 
-            // Then: the run retried, so its work backs off ENQUEUED, not FAILED, which the coordinator leaves to
-            // WorkManager, as §5.10 has a retried run's backoff stand: nothing more was asked or enqueued
+            // Then: the worker returned retry, never failure, so WorkManager backed its work off; its detach asked
+            // about the work at once, rather than leave it to that backoff, and replaced it with a request that isn't
+            // expedited, due now; the cancellation was logged as a warning
             engine.fake.runningIds.shouldBeEmpty()
-            engine.fake.queries shouldHaveSize 1
-            engine.enqueued() shouldBe listOf(REPLACE to true)
+            engine.fake.queries shouldHaveSize 2
+            engine.enqueued() shouldBe listOf(REPLACE to true, REPLACE to false)
             engine.fake.work.infos(photos).single().run {
-                id shouldBe run
+                (id == run) shouldBe false
                 state shouldBe ENQUEUED
-                runAttemptCount shouldBe 1
-                nextRunInMs shouldBe 30_000L
+                runAttemptCount shouldBe 0
+                nextRunInMs shouldBeLessThanOrEqual 0
             }
             engine.hold().mode shouldBe REQUESTED
+            engine.logger.messages.count { (level, text) ->
+                level == LogLevel.Warn && "cancelled without a stop" in text
+            } shouldBe 1
+        }
 
-            // When: a runnable transition comes
-            engine.waiting()
+    @Test
+    fun `a run whose worker's future is collected asks at once, and replaces its work, RUNNING, FAILED or pruned`() =
+        runTest(timeout = 10.seconds) {
+            listOf(READ_FIRST, "read once it has", PRUNED_FIRST).forEach { row ->
+                withClue(row) {
+                    val readFirst = row == READ_FIRST
+
+                    // Given: a run attached for a persisted transfer
+                    val engine = EngineHarness(testScheduler, holds = true)
+                    engine.running {
+                        engine.waiting()
+                        runCurrent()
+                        val run = engine.fake.start()
+                        runCurrent()
+
+                        // When: its worker's future is collected, as spike S14's unpinned worker's was: the
+                        // completer's finalizer cancels the run with no stop, and WorkManager FAILs its work, after the
+                        // query that follows reads it or before
+                        engine.fake.resetsLate = readFirst
+                        if (row == PRUNED_FIRST) engine.fake.beforeRead = { engine.fake.work.prune() }
+                        engine.fake.collect(run)
+                        runCurrent()
+
+                        // Then: the detach asked about the work, and replaced it, RUNNING at the cancelled run's count,
+                        // FAILED, or gone, which after a run that wasn't stopped isn't the app's cancel, with a request
+                        // that isn't expedited, due now; nothing was appended
+                        engine.fake.queries shouldHaveSize 2
+                        engine.enqueued() shouldBe listOf(REPLACE to true, REPLACE to false)
+                        engine.fake.work.infos(photos).single().run {
+                            (id == run) shouldBe false
+                            state shouldBe ENQUEUED
+                            runAttemptCount shouldBe 0
+                        }
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `a query that finds WorkManager can't be had, while the hold is wanted, asks once more 30 s later`() =
+        engineTest(holds = true, gate = { HIDDEN }) { engine ->
+            // Given: a hidden process whose WorkManager isn't initialized yet, as when the app initializes it later
+            // in Application.onCreate than the client's warm start asks (D53)
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+
+            // When: a transfer that isn't persisted starts, which wants the hold while the process is hidden
+            engine.submit(engine.machine(startsAttempt = false))
             runCurrent()
 
-            // Then: its query found the work backing off, and replaced it so it runs now
-            engine.enqueued() shouldBe listOf(REPLACE to true, REPLACE to true)
-            engine.fake.work.infos(photos).single().runAttemptCount shouldBe 0
+            // Then: its query found WorkManager can't be had and enqueued nothing, and it asks again in 30 s
+            engine.fake.queries shouldHaveSize 1
+            engine.hold().run {
+                mode shouldBe IDLE
+                retryAt shouldBe 30_000_000_000L
+            }
+            engine.fake.enqueues.shouldBeEmpty()
+
+            // When: the app initializes WorkManager, and the 30 s pass
+            engine.fake.unavailable = null
+            advanceTimeBy(30_000)
+            runCurrent()
+
+            // Then: asked again, it found no work, and enqueued the hold
+            engine.fake.queries shouldHaveSize 2
+            engine.enqueued() shouldBe listOf(REPLACE to true)
+        }
+
+    @Test
+    fun `a re-query that still finds WorkManager can't be had asks nothing more until the next need`() =
+        engineTest(holds = true, gate = { HIDDEN }) { engine ->
+            // Given: a hidden process whose WorkManager is never initialized, and a transfer that isn't persisted
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            engine.submit(engine.machine(startsAttempt = false))
+            runCurrent()
+
+            // When: its query and the one re-query 30 s later both find WorkManager can't be had, and 5 minutes pass
+            advanceTimeBy(30_000)
+            runCurrent()
+            engine.fake.queries shouldHaveSize 2
+            advanceTimeBy(5.minutes)
+            runCurrent()
+
+            // Then: nothing more was asked
+            engine.fake.queries shouldHaveSize 2
+            engine.hold().retryAt shouldBe null
+
+            // When: the next need comes, a bind
+            engine.coordinator.bind(testContext())
+            runCurrent()
+
+            // Then: it asked again, and will once more in 30 s
+            engine.fake.queries shouldHaveSize 3
+            engine.hold().retryAt shouldBe testScheduler.currentTime * 1_000_000 + 30_000_000_000L
+            engine.fake.enqueues.shouldBeEmpty()
+        }
+
+    @Test
+    fun `a need that asks in the re-query's place after WorkManager couldn't be had keeps a re-query of its own`() =
+        engineTest(holds = true, gate = { HIDDEN }) { engine ->
+            // Given: a hidden process whose WorkManager isn't initialized yet, and a transfer that isn't persisted,
+            // whose query found WorkManager can't be had, so it asks again in 30 s
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            engine.submit(engine.machine(startsAttempt = false))
+            runCurrent()
+            engine.hold().retryAt shouldBe 30_000_000_000L
+
+            // When: 5 s later a bind, the next need, asks in its place, still before the app initializes WorkManager
+            advanceTimeBy(5_000)
+            engine.coordinator.bind(testContext())
+            runCurrent()
+
+            // Then: its own answer, that WorkManager can't be had, asks once more 30 s after it
+            engine.fake.queries shouldHaveSize 2
+            engine.hold().retryAt shouldBe 35_000_000_000L
+
+            // When: the app initializes WorkManager a second later, and the 30 s pass
+            advanceTimeBy(1_000)
+            engine.fake.unavailable = null
+            advanceTimeBy(29_000)
+            runCurrent()
+
+            // Then: asked again, it found no work, and enqueued the hold
+            engine.fake.queries shouldHaveSize 3
+            engine.enqueued() shouldBe listOf(REPLACE to true)
+        }
+
+    @Test
+    fun `a need during the re-query after WorkManager couldn't be had keeps a re-query of its own`() =
+        engineTest(holds = true, gate = { HIDDEN }) { engine ->
+            // Given: a hidden process whose WorkManager isn't initialized yet, a transfer that isn't persisted, and the
+            // re-query 30 s after its first query found WorkManager can't be had, its answer held in flight
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            engine.submit(engine.machine(startsAttempt = false))
+            runCurrent()
+            val answer = CompletableDeferred<Unit>()
+            engine.fake.queryGate = answer
+            advanceTimeBy(30_000)
+            runCurrent()
+            engine.hold().querying shouldBe true
+
+            // When: a bind, the next need, comes meanwhile, and the re-query's answer, that WorkManager can't be had,
+            // then arrives
+            engine.coordinator.bind(testContext())
+            runCurrent()
+            engine.fake.queryGate = null
+            answer.complete(Unit)
+            runCurrent()
+
+            // Then: that answer is the bind's too, so it asks once more 30 s on
+            engine.fake.queries shouldHaveSize 2
+            engine.hold().retryAt shouldBe 60_000_000_000L
+
+            // When: the app initializes WorkManager, and the 30 s pass
+            engine.fake.unavailable = null
+            advanceTimeBy(30_000)
+            runCurrent()
+
+            // Then: asked again, it found no work, and enqueued the hold
+            engine.fake.queries shouldHaveSize 3
+            engine.enqueued() shouldBe listOf(REPLACE to true)
         }
 
     @Test
@@ -944,7 +1102,7 @@ class TransferHoldTest {
                 bucketless to tags,
                 HoldWorkData.encode(videos) to tags
             ).map { (data, runTags) ->
-                runHold(UUID.randomUUID(), 0, data, runTags, { engine.runtime }, { false }) { null }
+                runHold(UUID.randomUUID(), 0, false, data, runTags, { engine.runtime }, { false }) { null }
             }
             runCurrent()
 
@@ -1660,5 +1818,15 @@ class TransferHoldTest {
     private companion object {
         // The PutObjects an uploading() transfer may send: its first, and one per resume.
         const val PUTS = 4
+
+        // The rows of the collected-future test that read before WorkManager fails the work, and after the app's prune.
+        const val READ_FIRST = "read before WorkManager fails the work"
+        const val PRUNED_FIRST = "the app's prune first"
+
+        // A hidden process on a usable network, its grant known, with no hold run attached.
+        val HIDDEN = RunGate(
+            GrantState(visible = false, holdAttached = false, epoch = 0),
+            NetworkState(available = true, validated = true, blocked = false, epoch = 0)
+        )
     }
 }

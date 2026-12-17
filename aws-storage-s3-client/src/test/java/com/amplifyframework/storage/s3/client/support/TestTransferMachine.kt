@@ -29,6 +29,7 @@ import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
@@ -39,7 +40,9 @@ import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
 import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
 import com.amplifyframework.storage.s3.client.internal.policy.RetryBudget
+import com.amplifyframework.storage.s3.client.internal.policy.RetryClass
 import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
+import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.policy.StallWatchdog
 import com.amplifyframework.storage.s3.client.internal.policy.plusSaturating
 import com.amplifyframework.storage.s3.client.internal.store.StoredError
@@ -63,8 +66,11 @@ import kotlin.concurrent.withLock
  * counts when it doesn't.
  *
  * A failed attempt fails it, unless it [retries], as an upload machine does: by the engine's retry policy, backing off
- * until a deadline. With a [stallTimeout] its watchdog is armed while an attempt runs and re-armed by progress, and a
- * stall fails it (§5.19). With [ignoresDue] it keeps any deadline that passes, as a machine's bug would.
+ * until a deadline; an interruption is no failure, so the policy decides it whatever [retries] says: after a block's
+ * cut it wants a slot again at once, and after a stall's it backs off. With a [stallTimeout] its watchdog is armed
+ * while an attempt runs and re-armed by progress, and it hears how the run gate changes under the attempt; a stall
+ * fails it, unless the gate changed under the attempt, when it is cut short as an uncounted interruption (§5.19). With
+ * [ignoresDue] it keeps any deadline that passes, as a machine's bug would.
  *
  * For the coordinator's safety nets it can break its own habits: start no attempt ([startsAttempt]), leave its attempt
  * to the coordinator when it finishes ([cancelsItsAttempts]), write for another reason ([rewrites]), or throw from
@@ -226,6 +232,10 @@ internal class TestTransferMachine private constructor(
                 emptyList()
             }
             is TransferEvent.AttemptEnded -> if (event.tag == currentTag) ended(event, context) else emptyList()
+            is TransferEvent.GateChanged -> {
+                if (phase == Phase.RUNNING) watchdog?.gateChanged(event.change, context.now)
+                emptyList()
+            }
             TransferEvent.Due -> due(context)
             // It has a fixed key and size, one part, no file of its own to check, stage or move, and no store to
             // be rebuilt from.
@@ -331,7 +341,7 @@ internal class TestTransferMachine private constructor(
         context: MachineContext
     ): List<TransferAction> {
         watchdog?.disarm()
-        if (!config.retries) {
+        if (!config.retries && RetryPolicy.classify(outcome) != RetryClass.INTERRUPTION) {
             val error = outcome.error as? AmplifyS3Exception
                 ?: AmplifyS3TransferException("The test upload failed.", "Retry the upload.")
             return finish(Result.Failure(error))
@@ -356,10 +366,12 @@ internal class TestTransferMachine private constructor(
             } else {
                 emptyList()
             }
-            Phase.RUNNING -> if (watchdog?.check(context.now) == true) {
-                listOf(TransferAction.CancelAttempt(currentTag)) + finish(Result.Failure(watchdog.stalled()))
-            } else {
-                emptyList()
+            Phase.RUNNING -> when {
+                watchdog?.check(context.now) != true -> emptyList()
+                // A stall of an attempt the gate changed under: cut short, then backed off uncounted (§5.19).
+                watchdog.isInterrupted -> listOf(TransferAction.CancelAttempt(currentTag)) +
+                    failed(AttemptOutcome.Failed(AttemptInterruption.stalled()), countable = false, context)
+                else -> listOf(TransferAction.CancelAttempt(currentTag)) + finish(Result.Failure(watchdog.stalled()))
             }
             else -> emptyList()
         }
@@ -429,6 +441,7 @@ internal class TestTransferMachine private constructor(
                 else -> "other"
             }
             TransferEvent.Due -> "due"
+            is TransferEvent.GateChanged -> "gate " + event.change.name.lowercase().replace('_', ' ')
             else -> "other ${event.javaClass.simpleName}"
         }
     }

@@ -44,6 +44,7 @@ import io.kotest.matchers.shouldBe
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -52,8 +53,9 @@ import org.junit.runner.RunWith
 
 /**
  * The hold work on a device (§5.9): WorkManager builds [TransferHoldWorker] by its class name, as it does for work an
- * earlier process saved, and the scope's unique work carries both tags. The test's build isn't minified; the shared
- * consumer rules keep the class in apps that are, which a unit test pins.
+ * earlier process saved, the scope's unique work carries both tags, and a garbage collection while the run waits
+ * leaves its work running. The test's build isn't minified; the shared consumer rules keep the class in apps that are,
+ * which a unit test pins.
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(AndroidJUnit4::class)
@@ -149,6 +151,15 @@ class TransferHoldInstrumentationTest : S3DeviceTestBase() {
                 HoldWorkData.scopeTag(scope.hash16)
             )
 
+            // When: the runtime collects garbage while the run is attached
+            Runtime.getRuntime().gc()
+            System.runFinalization()
+            delay(GC_SETTLE)
+
+            // Then: the run's future is reachable from the transfer runtime, so its work still runs, where an
+            // unreferenced one's would have FAILED within 100 ms (spike S14)
+            workManager.getWorkInfoByIdFlow(running.id).first()?.state shouldBe WorkInfo.State.RUNNING
+
             // When: the transfer is cancelled
             operation.cancel()
             operation.result().errorOrFail<AmplifyS3CancelledException>()
@@ -174,5 +185,8 @@ class TransferHoldInstrumentationTest : S3DeviceTestBase() {
     private companion object {
         // JobScheduler starts work within seconds while the app is visible; the bound leaves room for a slow device.
         val HOLD_TIMEOUT = 45.seconds
+
+        // A collected future FAILs its work 42-78 ms after the collection on API 24 and 35 (spike S14).
+        val GC_SETTLE = 1.seconds
     }
 }

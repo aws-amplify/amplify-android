@@ -30,8 +30,8 @@ import java.util.UUID
  * again, while an answer read across a runnable transition alone stands. It completes each run attached here once
  * nothing has been runnable for 5 s. It reads only its own work, never a transfer's state (G5); it enqueues from the
  * pump, in apply order (G6); its own REPLACE never cancels a run attached here (G3); it respects the app's cancel of
- * the work until the next runnable transition (D53); and it leaves a retried run's backoff, and WorkManager's own
- * re-run of a stopped run, to WorkManager.
+ * the work, which a stop's query finding no work is too (cancel, then prune), until the next runnable transition
+ * (D53); and it leaves a retried run's backoff, and WorkManager's own re-run of a stopped run, to WorkManager.
  */
 internal class HoldControl(
     private val host: Host,
@@ -52,8 +52,8 @@ internal class HoldControl(
         /** Completes [run]'s outcome, off the pump. */
         fun complete(run: HoldRun, outcome: HoldOutcome)
 
-        /** The coordinator's attached runs changed by [delta]. */
-        fun runsChanged(delta: Int)
+        /** The coordinator's attached runs changed by [delta], each [withNetwork] if WorkManager gave it one. */
+        fun runsChanged(delta: Int, withNetwork: Boolean)
 
         /** This process doesn't run WorkManager's workers: it holds nothing from now on (D53). */
         fun otherProcess()
@@ -102,6 +102,10 @@ internal class HoldControl(
     /** Whether a run attached here holds the scope: attached, and not let go. */
     val hasLiveRun: Boolean
         get() = runs.any { it !in finishing }
+
+    /** Whether a live run here has no network, so the grant it gives may rest on the importance alone (§5.8). */
+    val hasLiveRunWithoutNetwork: Boolean
+        get() = runs.any { it !in finishing && !it.startedWithNetwork }
 
     /** A submit, a resume, a bind or regained visibility: something may run that couldn't, the next settle sees. */
     fun transition() {
@@ -156,8 +160,12 @@ internal class HoldControl(
         val reasons = later?.plus(query.reasons) ?: query.reasons
         when (answer) {
             null -> failed("query", reasons)
-            // The next need asks again; a persisted submit already failed at the coordinator's probe (D53).
-            is HoldAnswer.Unavailable -> if (runs.isEmpty()) mode = Mode.IDLE
+            // The next need asks again; a persisted submit already failed at the coordinator's probe (D53). An app may
+            // initialize WorkManager later in Application.onCreate than this asked, so it is asked once more in 30 s.
+            is HoldAnswer.Unavailable -> {
+                if (runs.isEmpty()) mode = Mode.IDLE
+                if (wanted && !reasons.afterUnavailable) retryLater(reasons.copy(afterUnavailable = true))
+            }
             HoldAnswer.OtherProcess -> {
                 // No hold can be had here, now or later: nothing is wanted from now on, with no debounce, and a run
                 // that attached during the query is let go at once.
@@ -185,15 +193,18 @@ internal class HoldControl(
     /** [run] attached: WorkManager started it, whether this machine asked for it or not. */
     fun attached(run: HoldRun) {
         if (!runs.add(run)) return
-        host.runsChanged(1)
+        host.runsChanged(1, run.startedWithNetwork)
         // Held until nothing has been runnable for 5 s, so a run WorkManager started itself waits for runnable work.
         wanted = true
     }
 
-    /** [run] detached, [stopped] by WorkManager or [retried]; a run not attached here is ignored. */
-    fun detached(run: HoldRun, stopped: Boolean, retried: Boolean) {
+    /**
+     * [run] detached, [stopped] by WorkManager, [retried], or [cancelled] by a cancellation that isn't a stop; a run
+     * not attached here is ignored.
+     */
+    fun detached(run: HoldRun, stopped: Boolean, retried: Boolean, cancelled: Boolean = false) {
         if (!runs.remove(run)) return
-        host.runsChanged(-1)
+        host.runsChanged(-1, run.startedWithNetwork)
         val finished = finishing.remove(run) && !stopped
         if (hasLiveRun) return
         if (runs.isEmpty()) mode = Mode.IDLE
@@ -204,9 +215,10 @@ internal class HoldControl(
             return
         }
         // After a stop WorkManager keeps the work ENQUEUED, perhaps backing off for hours: a query decides. Until it
-        // resets the work, WorkManager shows it RUNNING with the stopped run's count, one above the worker's own.
-        val stoppedAt = if (stopped) mapOf(run.id to run.attempt + 1) else emptyMap()
-        ask(Reasons(detach = true, stop = !finished, stopped = stoppedAt))
+        // resets the work, WorkManager shows it RUNNING with the stopped run's count, one above the worker's own. A
+        // cancellation that isn't a stop, a collected future among them, may leave it FAILED (spike S14): asked alike.
+        val stoppedAt = if (stopped || cancelled) mapOf(run.id to run.attempt + 1) else emptyMap()
+        ask(Reasons(detach = true, stop = !finished, stopDetach = stopped, stopped = stoppedAt))
     }
 
     /** At shutdown, which only tests do: every attached run is let go to retry, so no worker waits for ever. */
@@ -265,7 +277,8 @@ internal class HoldControl(
     // §5.9's rows for an answer, in order: a backed-off work runs now, as a run stopped here does whose work
     // WorkManager hasn't reset yet, which reads RUNNING at that run's count; a pending one is left to WorkManager, as
     // is WorkManager's own re-run of a stopped run, the same work RUNNING at a higher count, which attaches; a running
-    // one not held here gets one more after it; the app's cancel is respected after a detach; else a new work.
+    // one not held here gets one more after it; the app's cancel is respected after a detach, and so is no work at all
+    // after a stop, which WorkManager keeps ENQUEUED unless the app cancelled and pruned it; else a new work.
     private fun decide(infos: List<HoldWorkInfo>, reasons: Reasons) {
         // A live run here holds the scope: an answer from before it started changes nothing (G3).
         if (hasLiveRun) return
@@ -284,7 +297,9 @@ internal class HoldControl(
                 mode = Mode.REQUESTED
             unfinished.any { it.state == WorkInfo.State.RUNNING } ->
                 enqueue(ExistingWorkPolicy.APPEND_OR_REPLACE, expedited, reasons)
-            reasons.detach && !reasons.runnable && infos.any { it.state == WorkInfo.State.CANCELLED } ->
+            reasons.detach &&
+                !reasons.runnable &&
+                (infos.any { it.state == WorkInfo.State.CANCELLED } || (reasons.stopDetach && infos.isEmpty())) ->
                 mode = Mode.CANCELLED_BY_APP
             else -> enqueue(ExistingWorkPolicy.REPLACE, expedited, reasons)
         }
@@ -302,30 +317,42 @@ internal class HoldControl(
     private fun failed(what: String, reasons: Reasons) {
         if (runs.isEmpty()) mode = Mode.IDLE
         host.failed(what)
+        retryLater(reasons)
+    }
+
+    // A query for [reasons] in 30 s, while the hold is wanted.
+    private fun retryLater(reasons: Reasons) {
         retryReasons = retryReasons?.plus(reasons) ?: reasons
         retryAt = host.now().plusSaturating(RETRY_AFTER).also(host::note)
     }
 
     /**
-     * Why a query is asked: [runnable] after a runnable transition, which ends the app's cancel; [detach] after a run
-     * let go, when a cancelled work is the app's; [stop] after a stop, whose REPLACE isn't expedited; [stopped] the
-     * works whose runs were stopped here, each with the count WorkManager showed while its latest stopped run ran: it
-     * reads RUNNING at that count until WorkManager resets it, and higher once WorkManager runs it again.
+     * Why a query is asked: [runnable] after a runnable transition, which ends the app's cancel; [detach] after any
+     * detach, when a cancelled work is the app's; [stop] after a stop, or after a detach of a run the machine hadn't
+     * let go, whose REPLACE isn't expedited; [stopDetach] after WorkManager stopped one, when no work at all is the
+     * app's cancel; [stopped] the works whose runs were stopped or cancelled here, each with the count WorkManager
+     * showed while its latest such run ran: it reads RUNNING at that count until WorkManager resets or fails it, and
+     * higher once WorkManager runs it again; [afterUnavailable] the one re-query after WorkManager couldn't be had and
+     * nothing else, so a need asked with it keeps a re-query of its own.
      */
     private data class Reasons(
         val runnable: Boolean = false,
         val detach: Boolean = false,
         val stop: Boolean = false,
-        val stopped: Map<UUID, Int> = emptyMap()
+        val stopDetach: Boolean = false,
+        val stopped: Map<UUID, Int> = emptyMap(),
+        val afterUnavailable: Boolean = false
     ) {
         operator fun plus(other: Reasons) = Reasons(
             runnable || other.runnable,
             detach || other.detach,
             stop || other.stop,
-            (stopped.keys + other.stopped.keys).associateWith { listOfNotNull(stopped[it], other.stopped[it]).max() }
+            stopDetach || other.stopDetach,
+            (stopped.keys + other.stopped.keys).associateWith { listOfNotNull(stopped[it], other.stopped[it]).max() },
+            afterUnavailable && other.afterUnavailable
         )
 
-        /** Whether [info] is a run stopped here whose work WorkManager hasn't reset: RUNNING at that run's count. */
+        /** Whether [info] is a run stopped or cancelled here, its work not yet reset: RUNNING at that run's count. */
         fun notReset(info: HoldWorkInfo) =
             info.state == WorkInfo.State.RUNNING && stopped[info.id]?.let { info.runAttemptCount <= it } == true
 
@@ -346,7 +373,10 @@ internal class HoldControl(
         /** How long the predicate stays false before the hold falls: 5 s, which one transfer's end and the next fit in. */
         const val DEBOUNCE = 5_000_000_000L
 
-        /** How long after a failed query or enqueue the machine asks again while the hold is wanted: 30 s. */
+        /**
+         * How long after a failed query or enqueue, or once after WorkManager couldn't be had, the machine asks again
+         * while the hold is wanted: 30 s.
+         */
         const val RETRY_AFTER = 30_000_000_000L
 
         /** An ENQUEUED work due later than this is backing off, and is replaced so it runs now: 1 s. */
