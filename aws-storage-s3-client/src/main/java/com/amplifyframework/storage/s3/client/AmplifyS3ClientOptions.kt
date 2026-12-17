@@ -42,7 +42,7 @@ data class AmplifyS3ClientOptions internal constructor(
     val defaultUrlExpiration: Duration,
     /**
      * Whether data requests (uploads, parts, downloads, `getUrl`) use S3 Transfer Acceleration; default false. An
-     * accelerated operation on a bucket whose name has a dot or an upper-case letter fails with
+     * accelerated operation on a bucket whose name has a dot or an ASCII upper-case letter (A-Z) fails with
      * [AmplifyS3ConfigurationException].
      */
     val useAccelerateEndpoint: Boolean,

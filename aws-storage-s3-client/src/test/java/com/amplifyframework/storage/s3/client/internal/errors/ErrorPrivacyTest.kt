@@ -32,6 +32,8 @@ import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
+import com.amplifyframework.storage.s3.client.S3Bucket
+import com.amplifyframework.storage.s3.client.S3BucketInfo
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
@@ -40,6 +42,7 @@ import com.amplifyframework.storage.s3.client.support.javaNull
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.testClient
+import com.amplifyframework.storage.s3.client.support.testConfiguration
 import com.amplifyframework.storage.s3.client.support.testCredentials
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
@@ -64,11 +67,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 /**
- * The privacy suite (D25): for every error source in [sources], SDK calls and path resolution, no key, identity ID,
- * presigned-URL parameter, local path or foreign message reaches an error's message, recovery suggestion, `toString()`
- * or stack trace, except that the app's own provider's throwable stays the cause, so the stack trace, and only the
- * stack trace, prints its message as the provider wrote it (D25 (2)). A PR that adds an error source adds its rows to
- * [sources].
+ * The privacy suite (D25): for every error source in [sources], SDK calls, path resolution and bucket resolution, no
+ * key, identity ID, presigned-URL parameter, local path or foreign message reaches an error's message, recovery
+ * suggestion, `toString()` or stack trace, except that the app's own provider's throwable stays the cause, so the stack
+ * trace, and only the stack trace, prints its message as the provider wrote it (D25 (2)). A PR that adds an error
+ * source adds its rows to [sources].
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -78,6 +81,7 @@ class ErrorPrivacyTest {
 
     private val identityId = "us-east-1:abcd"
     private val key = "private/$identityId/photo.jpg"
+    private val esc = Char(0x1B)
     private val localPath = "/data/user/0/com.example/files"
     private val accessPointHost = "my-ap-123456789012.s3-accesspoint.us-east-1.amazonaws.com"
     private val presignedUrl =
@@ -160,6 +164,22 @@ class ErrorPrivacyTest {
         val path = S3Path.fromIdentityId(function as (identityId: String) -> String)
         return Source(name, null, cause = Cause.NONE, given = { seen.filter { it.isNotEmpty() } }) { resolution(path) }
     }
+
+    // A refused bucket reference, resolved by a client whose one buckets entry has an upper-case name. Its text may
+    // name a bucket, a region or a buckets name (D25 (1)); [hidden] is what it must leave out.
+    private fun bucketReference(
+        name: String,
+        bucket: S3Bucket,
+        accelerate: Boolean = false,
+        hidden: List<String> = emptyList()
+    ) = Source(name, null, holdsSecret = false, cause = Cause.NONE, given = { hidden }) {
+        val legacy = "legacy" to S3BucketInfo("MyLegacyBucket", "us-east-1")
+        val client = testClient(configuration = testConfiguration.copy(buckets = mapOf(legacy)))
+        shouldThrow<AmplifyS3Exception> { client.core.context.buckets.scope(bucket, accelerate) }
+    }
+
+    private fun bucketInfo(bucketName: String, region: String = "eu-west-1") =
+        S3Bucket.fromBucketInfo(S3BucketInfo(bucketName, region))
 
     private val sources = listOf(
         Source("S3's AccessDenied, whose message names the object's ARN", "not authorized") {
@@ -296,7 +316,39 @@ class ErrorPrivacyTest {
             cause = Cause.NONE
         ) {
             resolution(S3Path.fromIdentityId { "private/$it/photo.jpg" }, provider = IdentityIdProvider { javaNull() })
-        }
+        },
+        // Bucket resolution: the client's own errors, with nothing underneath.
+        bucketReference("a fromOutputs name that buckets doesn't have", S3Bucket.fromOutputs("videos")),
+        bucketReference(
+            "a fromOutputs name with an escape sequence",
+            S3Bucket.fromOutputs("vid$esc[2Jeos"),
+            hidden = listOf("vid$esc[2Jeos", "$esc")
+        ),
+        bucketReference("a fromBucketInfo bucket with a blank name", bucketInfo(" ")),
+        bucketReference("a fromBucketInfo bucket name with whitespace", bucketInfo("my photos")),
+        bucketReference(
+            "a fromBucketInfo bucket name with a control character",
+            bucketInfo("my${Char(0)}photos"),
+            hidden = listOf("my${Char(0)}photos", "${Char(0)}")
+        ),
+        // A region's texts quote the bucket name, so the name's control check has to come first.
+        bucketReference(
+            "a fromBucketInfo bucket name with an escape sequence, and a blank region",
+            bucketInfo("my$esc[2Jphotos", ""),
+            hidden = listOf("my$esc[2Jphotos", "$esc")
+        ),
+        bucketReference(
+            "a fromBucketInfo region with an escape sequence",
+            bucketInfo("my-photos", "eu-west-1$esc[2J"),
+            hidden = listOf("eu-west-1$esc[2J", "$esc")
+        ),
+        bucketReference("a fromBucketInfo region outside [a-z0-9-]", bucketInfo("my-photos", "EU-WEST-1")),
+        bucketReference("acceleration with a dotted bucket name", bucketInfo("my.photos"), accelerate = true),
+        bucketReference(
+            "acceleration with an upper-case buckets entry",
+            S3Bucket.fromOutputs("legacy"),
+            accelerate = true
+        )
     )
 
     @Test
