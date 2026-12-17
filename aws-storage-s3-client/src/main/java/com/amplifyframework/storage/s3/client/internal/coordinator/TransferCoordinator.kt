@@ -14,6 +14,7 @@
  */
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
+import androidx.work.ExistingWorkPolicy
 import com.amplifyframework.foundation.logging.Logger
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
@@ -47,8 +48,12 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
+import com.amplifyframework.storage.s3.client.internal.work.HoldAnswer
+import com.amplifyframework.storage.s3.client.internal.work.HoldOutcome
+import com.amplifyframework.storage.s3.client.internal.work.HoldRun
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.EmptyCoroutineContext
@@ -89,6 +94,12 @@ import kotlinx.coroutines.selects.select
  *   (MC 23); a download only once its effect has ended (G10).
  * - **The wake (§5.19).** One coroutine sleeps until the earliest deadline, re-armed only when a step moves it
  *   earlier; its tick gives `Due` to every transfer whose deadline has passed, then finds the next with one scan.
+ * - **The hold (§5.9).** While a persisted transfer is runnable, or one that isn't while the process is known not to
+ *   be visible, its hold machine keeps the scope's hold work enqueued, and each run attached here holds the process
+ *   until nothing has been runnable for 5 s. A persisted transfer starts once WorkManager is found, or found not needed
+ *   in a process its workers don't run in; in WorkManager's own process, one that can't be had fails it before it
+ *   writes or sends anything (D53). While visibility rests on the importance alone, or work waits with no grant, it
+ *   has the importance read every 30 s, since an FGS has no callback.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
@@ -97,7 +108,8 @@ internal class TransferCoordinator(
     private val environment: EngineEnvironment,
     /** The contexts registered for the scope, read lock-only: a rebuilt transfer's fallback after the bound ones. */
     private val registered: () -> List<ServiceContext>
-) : ScopeCoordinator {
+) : ScopeCoordinator,
+    GateListener {
     val hash16: Hash16 = scope.hash16
 
     // Guarded in the environment: a sink that throws loses its log, never the pump, the writer or the store.
@@ -164,7 +176,7 @@ internal class TransferCoordinator(
 
     // The engine policy's state: the gate, the slots, the wake and the release poll.
     private val retry = environment.retryPolicy
-    private var gate: RunGate = environment.gate()
+    private var gate: RunGate = environment.monitors.gate
 
     // The effects of running data attempts, which hold a slot each, with their transfers.
     private val slotHolds = HashMap<EffectId, TransferEntry>()
@@ -188,6 +200,26 @@ internal class TransferCoordinator(
     // The 10 s release poll's next deadline, while a transfer that isn't persisted runs (D36).
     private var releasePollAt: Long? = null
     private var unpersistedRunning = 0
+
+    // The hold (§5.9): its machine, the runnable transfers it counts, and whether this process may hold at all.
+    private val holds = environment.holds
+    private val hold = HoldControl(HoldHost(), keepsHold = holds != null)
+    private var persistedRunnable = 0
+    private var unpersistedRunnable = 0
+    private var workersHere = true
+    private var loggedHoldFailure = false
+
+    // Runs whose attach is in the inbox, which a shutdown that drops it lets go too: any thread adds, the pump removes.
+    private val attaching: MutableSet<HoldRun> = ConcurrentHashMap.newKeySet()
+
+    // D53: whether WorkManager was found, or this process holds nothing so needs none; the persisted submits waiting
+    // for that answer, in order; and whether a probe for it is out.
+    private var workManagerChecked = false
+    private val awaitingWorkManager = LinkedHashMap<TransferId, AwaitingSubmit>()
+    private var probing = false
+
+    // The 30 s importance poll's next deadline (§5.8).
+    private var importancePollAt: Long? = null
 
     init {
         pumpScope.launch {
@@ -232,13 +264,29 @@ internal class TransferCoordinator(
     }
 
     /** The process's grant changed, as its monitor posts each change (§5.8). Lock-safe. */
-    fun grant(state: GrantState) {
+    override fun grant(state: GrantState) {
         inbox.trySend(CoordinatorInput.Grant(state))
     }
 
     /** The process's default network changed, as its monitor posts each change (§5.8). Lock-safe. */
-    fun network(state: NetworkState) {
+    override fun network(state: NetworkState) {
         inbox.trySend(CoordinatorInput.Network(state))
+    }
+
+    /** A run of the scope's hold work started: false only once the coordinator has stopped. Lock-safe. */
+    fun attachHold(run: HoldRun): Boolean {
+        // Known before it is sent, so a shutdown that drops the attach still lets the run go.
+        attaching += run
+        if (inbox.trySend(CoordinatorInput.HoldAttached(run)).isSuccess) return true
+        attaching -= run
+        return false
+    }
+
+    /**
+     * [run] ended, [stopped] by WorkManager or [retried]; non-suspending, so a stopped worker's `finally` can call it.
+     */
+    fun detachHold(run: HoldRun, stopped: Boolean, retried: Boolean, stopReason: Int?) {
+        inbox.trySend(CoordinatorInput.HoldDetached(run, stopped, retried, stopReason))
     }
 
     /** A tick as the wake sends one: a test seam, so a test can send a late or a stale one. */
@@ -270,10 +318,16 @@ internal class TransferCoordinator(
         }
     }
 
-    /** Stops for good: no more inputs, effects cancelled, queued writes and pending deletes done, the store closed. */
+    /**
+     * Stops for good: no more inputs, effects cancelled, queued writes and pending deletes done, the store closed, and
+     * every hold run let go to retry, attached or with its attach still queued.
+     */
     suspend fun shutdown() {
         inbox.close()
         pumpScope.coroutineContext.job.cancelAndJoin()
+        // The pump has ended, so its state is this coroutine's to read.
+        hold.abandon()
+        attaching.forEach { it.outcome.complete(HoldOutcome.RETRY) }
         writer.close()
     }
 
@@ -303,20 +357,24 @@ internal class TransferCoordinator(
         is CoordinatorInput.Progress -> input.tag.transfer
         is CoordinatorInput.Persisted -> input.token.transfer
         is CoordinatorInput.Released -> input.id
-        // A tick's steps each guard their own transfer.
+        // A tick's steps each guard their own transfer; the hold's inputs fail transfers only through guarded steps.
         is CoordinatorInput.Submit, is CoordinatorInput.Bind, CoordinatorInput.WarmStart, is CoordinatorInput.Loaded,
         is CoordinatorInput.Tick, is CoordinatorInput.Grant, is CoordinatorInput.Network, is CoordinatorInput.Barrier,
-        is CoordinatorInput.Snapshot -> null
+        is CoordinatorInput.Snapshot, is CoordinatorInput.HoldAttached, is CoordinatorInput.HoldDetached,
+        is CoordinatorInput.WorkOp -> null
     }
 
     private fun apply(input: CoordinatorInput) {
         PumpDispatcher.checkCurrent()
         when (input) {
             is CoordinatorInput.Submit -> submitNow(input.request)
-            is CoordinatorInput.Bind -> bindNow(input.context)
-            CoordinatorInput.WarmStart -> needStore()
+            is CoordinatorInput.Bind -> {
+                bindNow(input.context)
+                hold.transition()
+            }
+            CoordinatorInput.WarmStart -> warmStarted()
             is CoordinatorInput.Loaded -> loaded(input.epoch, input.result)
-            is CoordinatorInput.Command -> entries[input.id]?.let { step(it, TransferEvent.Command(input.command)) }
+            is CoordinatorInput.Command -> commanded(input.id, input.command)
             is CoordinatorInput.ResultTaken -> taken(input.id)
             is CoordinatorInput.Effect -> effectEnded(input.id, input.outcome)
             is CoordinatorInput.Progress -> progressed(input.tag, input.counter)
@@ -324,8 +382,24 @@ internal class TransferCoordinator(
             is CoordinatorInput.Released -> released(input.id)
             is CoordinatorInput.Tick -> ticked(input.generation, input.now)
             // settle() starts what the gate held back once it is open.
-            is CoordinatorInput.Grant -> gate = gate.with(input.state)
+            is CoordinatorInput.Grant -> granted(input.state)
             is CoordinatorInput.Network -> gate = gate.with(input.state)
+            is CoordinatorInput.HoldAttached -> {
+                attaching -= input.run
+                hold.attached(input.run)
+                // A run reattaches the store's transfers, once per store epoch, which starts the gate's monitors.
+                needStore()
+            }
+            is CoordinatorInput.HoldDetached -> {
+                if (input.stopped) {
+                    logger.debug {
+                        val reason = input.stopReason?.let { " for reason $it" }.orEmpty()
+                        "Transfer coordinator $hash16: WorkManager stopped a hold run$reason."
+                    }
+                }
+                hold.detached(input.run, input.stopped, input.retried)
+            }
+            is CoordinatorInput.WorkOp -> hold.workOp(input.token, input.failure)
             is CoordinatorInput.Barrier -> barriers.addLast(PendingBarrier(lastWrite, input.done))
             is CoordinatorInput.Snapshot -> {
                 val snapshot = snapshotNow()
@@ -334,8 +408,9 @@ internal class TransferCoordinator(
         }
     }
 
-    // After every input, in §5.5's order: what the open gate held back and the free slots, the wake, the release poll,
-    // then the barriers. The hold work adds its decision after the poll, and listTransfers its hand-outs.
+    // After every input, in §5.5's order: what the open gate held back and the free slots; the polls and the hold's
+    // decision, whose deadlines the wake then arms for; the release queue; then the barriers. listTransfers adds its
+    // hand-outs before the barriers.
     private fun settle() {
         PumpDispatcher.checkCurrent()
         if (gate.isOpen) {
@@ -343,17 +418,93 @@ internal class TransferCoordinator(
             grantSlots()
         }
         keepReleasePoll()
+        keepImportancePoll()
+        hold.settle(holdWanted())
         armWake()
         releases.poll().forEach { inbox.trySend(CoordinatorInput.Released(it)) }
         releaseBarriers()
     }
 
+    // A client was built for the scope: its store loads, and WorkManager is asked for early, which initialises it on
+    // demand, so force-stopped work is rescheduled (D50).
+    private fun warmStarted() {
+        needStore()
+        if (holds != null && !workManagerChecked) probeWorkManager()
+    }
+
+    private fun commanded(id: TransferId, command: TransferCommand) {
+        // A transfer waiting for WorkManager's answer hears its commands, in order, once its machine starts.
+        awaitingWorkManager[id]?.let { awaiting ->
+            awaiting.commands += command
+            return
+        }
+        entries[id]?.let { step(it, TransferEvent.Command(command)) }
+        if (command == TransferCommand.RESUME) hold.transition()
+    }
+
+    // Regained visibility is a runnable transition: it ends an app's cancel of the hold work. The monitor's first read
+    // finding the process visible regains nothing.
+    private fun granted(state: GrantState) {
+        val was = gate.grant
+        gate = gate.with(state)
+        if (was.known && !was.visible && gate.grant.visible) hold.transition()
+    }
+
     private fun submitNow(request: TransferRequest) {
-        if (request.id in entries) {
+        // The gate's monitors start with the first work, so building a coordinator reads nothing from the context.
+        environment.monitors.start()
+        if (request.id in entries || request.id in awaitingWorkManager) {
             logger.debug { "Transfer coordinator $hash16 refused transfer ${request.id.value}: its ID is in use." }
             request.handle.refuse(CoordinatorErrors.duplicateTransfer())
             return
         }
+        // A persisted transfer starts once WorkManager is found, or found not needed in a process its workers don't run
+        // in; in WorkManager's own process, one that can't be had fails it before it writes, loads the store or sends
+        // anything (D53).
+        if (request.kind != null && holds != null && !workManagerChecked) {
+            bindNow(request.context)
+            awaitingWorkManager[request.id] = AwaitingSubmit(request, ++lastSequence, clock.wallNow())
+            probeWorkManager()
+            return
+        }
+        start(request, ++lastSequence, clock.wallNow())
+    }
+
+    // One probe at a time: a persisted submit that comes while one is out waits for its answer.
+    private fun probeWorkManager() {
+        if (probing) return
+        probing = true
+        launch(null, EffectRequest.ProbeWorkManager(checkNotNull(holds)), io)
+    }
+
+    // WorkManager's answer: each waiting transfer starts and hears the commands its handle sent meanwhile, or, having
+    // written and sent nothing, fails with the configuration error. A failure isn't kept, so the next need asks again.
+    private fun probed(outcome: EffectOutcome) {
+        probing = false
+        val failure = when (outcome) {
+            is EffectOutcome.WorkManagerProbed -> outcome.failure
+            is EffectOutcome.Failed -> outcome.error
+            else -> CoordinatorErrors.interrupted()
+        }
+        if (failure == null) workManagerChecked = true
+        val waiting = awaitingWorkManager.values.toList()
+        awaitingWorkManager.clear()
+        waiting.forEach { awaiting ->
+            val request = awaiting.request
+            if (failure != null) {
+                request.handle.refuse(CoordinatorErrors.workManagerUnavailable(failure))
+            } else {
+                guarded(request.id, CoordinatorInput.Submit(request)) {
+                    start(request, awaiting.sequence, awaiting.createdAtMs)
+                    awaiting.commands.forEach { commanded(request.id, it) }
+                }
+            }
+        }
+    }
+
+    // Takes [request]'s transfer in, its place and creation time those of its submit, and starts it: a runnable
+    // transition.
+    private fun start(request: TransferRequest, sequence: Long, createdAtMs: Long) {
         current = request.id
         bindNow(request.context)
         val entry = TransferEntry(
@@ -362,8 +513,8 @@ internal class TransferCoordinator(
             machine = request.machine,
             handle = request.handle,
             context = request.context,
-            sequence = ++lastSequence,
-            createdAtMs = clock.wallNow(),
+            sequence = sequence,
+            createdAtMs = createdAtMs,
             reported = request.machine.progress
         )
         entry.ownedFile = request.machine.ownedFile
@@ -372,6 +523,7 @@ internal class TransferCoordinator(
         // The store loads before the first write of the first persisted transfer, which the writer then follows.
         if (entry.persisted) needStore() else unpersistedRunning += 1
         step(entry, TransferEvent.Start)
+        hold.transition()
     }
 
     private fun bindNow(context: ServiceContext) {
@@ -401,6 +553,7 @@ internal class TransferCoordinator(
         actions.forEach { carryOut(entry, it) }
         if (entry.outcome == null) {
             publish(entry)
+            countRunnable(entry)
             entry.deadline = entry.machine.deadline
             entry.dueAt = now.takeIf { event == TransferEvent.Due }
             note(entry.activeDeadline)
@@ -425,6 +578,17 @@ internal class TransferCoordinator(
         if (progress == entry.reported) return
         entry.reported = progress
         entry.handle.publish(progress)
+    }
+
+    // The hold's counts (§5.9): an unfinished transfer its handle doesn't show paused is runnable, whatever it waits for.
+    private fun countRunnable(entry: TransferEntry) {
+        val shown = entry.reported.state
+        val runnable = entry.outcome == null &&
+            (shown == S3TransferState.WAITING || shown == S3TransferState.IN_PROGRESS)
+        if (runnable == entry.holdRunnable) return
+        entry.holdRunnable = runnable
+        val change = if (runnable) 1 else -1
+        if (entry.persisted) persistedRunnable += change else unpersistedRunnable += change
     }
 
     private fun carryOut(entry: TransferEntry, action: TransferAction) {
@@ -570,11 +734,23 @@ internal class TransferCoordinator(
         // A download's slot, which it holds until its copy loop has stopped, whatever became of its transfer (§5.13).
         releaseSlot(id)
         val effect = effects.remove(id) ?: return
-        val request = effect.request
-        if (request is EffectRequest.Abort) {
-            abortEnded(request.request, outcome)
-            return
+        when (val request = effect.request) {
+            is EffectRequest.Abort -> abortEnded(request.request, outcome)
+            // A query that threw is a failed one, which the hold machine asks again after 30 s. One that read the work,
+            // or found the process holds nothing, needs no probe before a persisted transfer starts.
+            is EffectRequest.HoldQuery -> {
+                val answer = (outcome as? EffectOutcome.HoldQueried)?.answer
+                if (answer is HoldAnswer.Work || answer == HoldAnswer.OtherProcess) workManagerChecked = true
+                hold.answered(request.token, answer)
+            }
+            // The scheduler logs a WorkManager it can't have; the next need asks again.
+            is EffectRequest.ProbeWorkManager -> probed(outcome)
+            else -> transferEffectEnded(effect, outcome)
         }
+    }
+
+    private fun transferEffectEnded(effect: RunningEffect, outcome: EffectOutcome) {
+        val request = effect.request
         val owner = effect.owner ?: return
         val entry = entries[owner]?.takeIf { it.outcome == null }
         if (entry == null) {
@@ -644,7 +820,8 @@ internal class TransferCoordinator(
                 ?: TransferEvent.MoveFailed(failure(outcome))
         // Deleted or not, the file is gone or can't be deleted: either way the record may go.
         is EffectRequest.DeleteFile -> TransferEvent.PartialDeleted(request.file)
-        is EffectRequest.Attempt, is EffectRequest.Abort -> error("Attempts and aborts are routed apart.")
+        is EffectRequest.Attempt, is EffectRequest.Abort, is EffectRequest.HoldQuery,
+        is EffectRequest.ProbeWorkManager -> error("Attempts, aborts and the hold's effects are routed apart.")
     }
 
     private fun failure(outcome: EffectOutcome) = when (outcome) {
@@ -740,6 +917,7 @@ internal class TransferCoordinator(
         entry.parked.clear()
         entry.deadline = null
         if (!entry.persisted) unpersistedRunning -= 1
+        countRunnable(entry)
         effects.filterValues { it.owner == entry.id && it.request.endsWithTransfer }.keys.forEach { cancel(it) }
     }
 
@@ -813,9 +991,11 @@ internal class TransferCoordinator(
         logger.debug { "Transfer coordinator $hash16 $result a multipart upload." }
     }
 
-    // A need for the store: the first persisted submit, or a warm start. One load at a time; one that couldn't reach
-    // the store is asked again at the next need, when the store retries its open if its wait is over.
+    // A need for the store: the first persisted submit, a warm start or a hold run, which start the gate's monitors
+    // too. One load at a time; one that couldn't reach the store is asked again at the next need, when the store
+    // retries its open if its wait is over.
     private fun needStore() {
+        environment.monitors.start()
         if (reattach != Reattach.Idle && reattach != Reattach.OutOfReach) return
         val epoch = storeEpoch + 1
         if (!writer.load(epoch)) return
@@ -859,8 +1039,15 @@ internal class TransferCoordinator(
         }
         // settle() polls after this input, and arms the next poll.
         if (releasePollAt?.let { it <= now } == true) releasePollAt = null
+        // The monitor reads the importance off the pump, and posts a change; settle() arms the next poll if needed.
+        if (importancePollAt?.let { it <= now } == true) {
+            importancePollAt = null
+            environment.monitors.reread()
+        }
+        hold.ticked(now, holdWanted())
         entries.values.forEach { if (it.outcome == null) note(it.activeDeadline) }
         note(releasePollAt)
+        note(importancePollAt)
     }
 
     // What waited for the gate, now that it is open: each transfer's control requests, in submission order, then aborts.
@@ -874,6 +1061,7 @@ internal class TransferCoordinator(
             guarded(entry) {
                 parked.forEach { (tag, request) -> launchAttempt(entry, tag, request) }
                 publish(entry)
+                countRunnable(entry)
             }
         }
         while (true) launch(null, parkedAborts.removeFirstOrNull() ?: break, io)
@@ -922,6 +1110,79 @@ internal class TransferCoordinator(
         }
     }
 
+    // Every 30 s while work waits with no grant, so an FGS that starts opens the gate, or while transfers run visible
+    // on the importance alone, so one that stops ends visibility: neither has a callback (§5.8). An attached hold run
+    // keeps the gate open, not visibility, so it still polls: visibility decides what counts and what wants a hold.
+    private fun keepImportancePoll() {
+        val grant = gate.grant
+        val waiting = !grant.isGranted && hasParkedWork()
+        val onImportance = persistedRunnable + unpersistedRunnable > 0 && grant.visible && !grant.activityStarted
+        if (!environment.monitors.pollsImportance || !(waiting || onImportance)) {
+            importancePollAt = null
+        } else if (importancePollAt == null) {
+            importancePollAt = clock.now().plusSaturating(IMPORTANCE_POLL_INTERVAL).also(::note)
+        }
+    }
+
+    // A slot want, or a request or an abort parked behind the gate.
+    private fun hasParkedWork(): Boolean = slotWanters.isNotEmpty() ||
+        parkedAborts.isNotEmpty() ||
+        (hasParked && entries.values.any { it.parked.isNotEmpty() })
+
+    // §5.9's predicate, policy EAGER: some persisted transfer is runnable, or some other is while the process is known
+    // not to be visible; never where another process holds the scope's lock, or in a process that doesn't run
+    // WorkManager's workers (G9), whose saved transfers run only while it is visible. A persisted transfer counts once
+    // the store's load has said whether another process holds the lock, so it never enqueues where another does; one
+    // that isn't persisted loads no store, so it doesn't wait for that answer. While a run attached here waits for the
+    // load it triggered, the hold stays wanted, so its debounce starts only once the load has answered.
+    private fun holdWanted(): Boolean {
+        if (holds == null || !workersHere) return false
+        if ((reattach as? Reattach.Refused)?.reason == MemoryOnlyReason.LOCK_HELD_ELSEWHERE) return false
+        if (reattach is Reattach.Loading && hold.hasLiveRun) return true
+        val persisted = persistedRunnable > 0 && reattach !is Reattach.Loading
+        val grant = gate.grant
+        return persisted || (unpersistedRunnable > 0 && grant.known && !grant.visible)
+    }
+
+    // What the hold machine asks of the coordinator, on the pump.
+    private inner class HoldHost : HoldControl.Host {
+        override fun now(): Long = clock.now()
+
+        override fun query(token: Long) {
+            launch(null, EffectRequest.HoldQuery(token, scope, checkNotNull(holds)), io)
+        }
+
+        // From apply, in apply order (G6); the operation's result comes back as an input.
+        override fun enqueue(token: Long, policy: ExistingWorkPolicy, expedited: Boolean) {
+            checkNotNull(holds).enqueue(scope, policy, expedited) { failure ->
+                inbox.trySend(CoordinatorInput.WorkOp(token, failure))
+            }
+        }
+
+        override fun complete(run: HoldRun, outcome: HoldOutcome) {
+            later { run.outcome.complete(outcome) }
+        }
+
+        override fun runsChanged(delta: Int) = environment.monitors.holdRuns(delta)
+
+        override fun otherProcess() {
+            if (!workersHere) return
+            workersHere = false
+            logger.info {
+                "Transfer coordinator $hash16: this process doesn't run WorkManager's workers, so its saved " +
+                    "transfers run only while the app is visible."
+            }
+        }
+
+        override fun failed(call: String) {
+            if (loggedHoldFailure) return
+            loggedHoldFailure = true
+            logger.warn { "Transfer coordinator $hash16: a hold work $call failed; it asks again in 30 s." }
+        }
+
+        override fun note(deadline: Long) = this@TransferCoordinator.note(deadline)
+    }
+
     // The dirty flag: a deadline earlier than any seen since the wake was armed.
     private fun note(deadline: Long?) {
         if (deadline == null) return
@@ -937,13 +1198,16 @@ internal class TransferCoordinator(
     }
 
     // Steps one transfer outside its own input's guard, from settle() or a tick: a throw fails only that transfer.
-    private inline fun guarded(entry: TransferEntry, block: () -> Unit) {
+    private inline fun guarded(entry: TransferEntry, block: () -> Unit) = guarded(entry.id, null, block)
+
+    // As the other, for transfer [id], whose [input] refuses its handle if it throws before the transfer is taken in.
+    private inline fun guarded(id: TransferId, input: CoordinatorInput?, block: () -> Unit) {
         val outer = current
-        current = entry.id
+        current = id
         try {
             block()
         } catch (e: Throwable) {
-            defect(null, e)
+            defect(input, e)
         } finally {
             current = outer
         }
@@ -1027,7 +1291,11 @@ internal class TransferCoordinator(
         wakeGeneration = wake.generation,
         ticks = wake.ticks,
         staleTicks = wake.staleTicks,
-        releasePollAt = releasePollAt
+        releasePollAt = releasePollAt,
+        hold = hold.snapshot(),
+        holdRunnable = persistedRunnable + unpersistedRunnable,
+        importancePollAt = importancePollAt,
+        awaitingWorkManager = awaitingWorkManager.keys.toList()
     )
 
     private class RunningEffect(
@@ -1044,6 +1312,12 @@ internal class TransferCoordinator(
     // The slot being granted to [entry]'s attempt [tag], in the step that gives it.
     private class PendingGrant(val entry: TransferEntry, val tag: AttemptTag)
 
+    // A persisted submit waiting for WorkManager's answer, with its place and creation time, and the commands its
+    // handle sent meanwhile, in order.
+    private class AwaitingSubmit(val request: TransferRequest, val sequence: Long, val createdAtMs: Long) {
+        val commands = mutableListOf<TransferCommand>()
+    }
+
     companion object {
         /**
          * The slots a scope's running data requests hold at once, across its transfers (D45): Swift's unmeasured part
@@ -1053,6 +1327,9 @@ internal class TransferCoordinator(
 
         /** How often the release queue is polled while a transfer that isn't persisted runs: 10 s (D36). */
         const val RELEASE_POLL_INTERVAL = 10_000_000_000L
+
+        /** How often the importance is read while §5.8 says it may change with no callback: 30 s. */
+        const val IMPORTANCE_POLL_INTERVAL = 30_000_000_000L
 
         private const val STOPPED = "The coordinator has stopped."
 
@@ -1106,5 +1383,12 @@ internal data class CoordinatorSnapshot(
     val wakeGeneration: Long,
     val ticks: Long,
     val staleTicks: Long,
-    val releasePollAt: Long?
+    val releasePollAt: Long?,
+    val hold: HoldSnapshot,
+    /** The transfers the hold counts runnable. */
+    val holdRunnable: Int,
+    /** When the importance is next read for the 30 s poll; null for no poll. */
+    val importancePollAt: Long?,
+    /** The persisted submits waiting for WorkManager's answer before they start (D53), in order. */
+    val awaitingWorkManager: List<TransferId>
 )

@@ -14,6 +14,9 @@
  */
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
+import androidx.work.WorkInfo.State.ENQUEUED
+import androidx.work.WorkInfo.State.RUNNING
+import androidx.work.WorkInfo.State.SUCCEEDED
 import com.amplifyframework.storage.s3.client.S3TransferState.COMPLETED
 import com.amplifyframework.storage.s3.client.S3TransferState.PAUSED
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
@@ -142,5 +145,40 @@ class ProcessDeathHarnessTest {
                     listOf(Triple(id, 1L, TransferStatus.IN_PROGRESS))
                 store.close()
             }
+        }
+
+    @Test
+    fun `a kill leaves the hold work ENQUEUED, and a run in the next process attaches and loads the store`() =
+        runTest(timeout = 50.seconds) {
+            // Given: a first process with a runnable persisted transfer, whose hold run attached
+            val harness = ProcessDeathHarness(folder.newFolder(), testScheduler)
+            val first = harness.start()
+            val saved = first.submit(first.machine(persists = true, startsAttempt = false), persisted = true)
+            advanceUntilIdle()
+            val run = checkNotNull(first.holds).start()
+            advanceUntilIdle()
+            harness.work.infos(photos).single().state shouldBe RUNNING
+
+            // When: the process dies mid-run
+            harness.kill(first)
+
+            // Then: WorkManager's next start finds the work ENQUEUED, its one attempt counted
+            harness.work.infos(photos).single().run {
+                id shouldBe run
+                state shouldBe ENQUEUED
+                runAttemptCount shouldBe 1
+            }
+
+            // When: 30 s on, WorkManager runs it in a second process, which has no client
+            advanceTimeBy(30_000)
+            val second = harness.start()
+            checkNotNull(second.holds).start()
+            advanceUntilIdle()
+
+            // Then: the run built the scope's coordinator and loaded the saved transfer for reattach; with nothing
+            // rebuilt to run, it ended idle once the debounce passed
+            second.coordinator.snapshot().reattach shouldBe Reattach.Done(epoch = 1, loaded = listOf(saved.id))
+            harness.work.infos(photos).single().state shouldBe SUCCEEDED
+            harness.killAll()
         }
 }
