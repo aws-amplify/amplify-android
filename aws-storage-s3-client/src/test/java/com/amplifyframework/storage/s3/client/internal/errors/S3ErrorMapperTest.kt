@@ -305,7 +305,14 @@ class S3ErrorMapperTest {
                 S3Action.LIST to accessDenied,
                 S3Action.REMOVE to deleteDenied,
                 S3Action.REMOVE_MANY to deleteDenied,
-                S3Action.COPY to accessDenied
+                S3Action.COPY to accessDenied,
+                S3Action.UPLOAD to accessDenied,
+                S3Action.DOWNLOAD to accessDenied,
+                S3Action.CREATE_MULTIPART to accessDenied,
+                S3Action.COMPLETE_MULTIPART to accessDenied,
+                S3Action.ABORT_MULTIPART to accessDenied,
+                S3Action.LIST_PARTS to accessDenied,
+                S3Action.HEAD_UPLOADED to accessDenied
             )
 
             // When / Then: every action is listed, so a new one has to pick its text; each maps both errors to access

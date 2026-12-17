@@ -23,6 +23,8 @@ import com.amplifyframework.storage.s3.client.internal.ReleaseQueue
 import com.amplifyframework.storage.s3.client.internal.TransferDelivery
 import com.amplifyframework.storage.s3.client.internal.client.EngineClock
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
+import com.amplifyframework.storage.s3.client.internal.policy.RunGate
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStore
@@ -43,8 +45,16 @@ internal class EngineEnvironment(
     /** Where handles resume their waiters and collectors, never on the pump (T10). */
     val delivery: TransferDelivery = TransferDelivery.shared,
     val clock: EngineClock = EngineClock.Default,
-    /** The retry policy's jitter. */
+    /**
+     * The retry policy's jitter, which every coordinator's pump draws from: thread-safe, as `Random.Default` is, unless
+     * one thread runs every pump, as a test's dispatcher does.
+     */
     val random: Random = Random.Default,
+    /**
+     * The run gate a coordinator starts from when it is built, read lock-only; the platform's monitors then post each
+     * change to every coordinator. Until they exist, a visible process on a usable network.
+     */
+    val gate: () -> RunGate = { RunGate.UNMONITORED },
     logger: Logger = AmplifyLogging.logger<AmplifyS3Client>(),
     /**
      * A scope's store, given the writer's lane, so the writer's calls don't switch threads; it opens nothing yet, and
@@ -65,6 +75,9 @@ internal class EngineEnvironment(
 ) {
     /** Where the engine logs, behind one guard: a sink of the app's that throws loses its log, and changes nothing. */
     val logger: Logger = GuardedLogger.of(logger)
+
+    /** How every machine's failed requests are retried, with [random]'s jitter. */
+    val retryPolicy = RetryPolicy(random)
 
     companion object {
         /** The process's environment: each scope's store and files in [baseDirectory], else in `noBackupFilesDir`. */
@@ -92,9 +105,11 @@ internal class EngineEnvironment(
 
 /**
  * The dispatchers a coordinator derives its lanes from: [io] for SDK calls and its one-at-a-time writer and file lanes,
- * [default] for its pump.
+ * [default] for its pump, and [wake] for its wake, whose `delay` must run on the environment's clock. The wake's is
+ * unconfined, so a tick reads the time on the timer's own thread, however busy [default] is (§5.19).
  */
 internal class EngineDispatchers(
     val io: CoroutineDispatcher = Dispatchers.IO,
-    val default: CoroutineDispatcher = Dispatchers.Default
+    val default: CoroutineDispatcher = Dispatchers.Default,
+    val wake: CoroutineDispatcher = Dispatchers.Unconfined
 )

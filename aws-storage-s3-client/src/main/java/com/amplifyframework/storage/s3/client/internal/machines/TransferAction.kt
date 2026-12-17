@@ -58,16 +58,28 @@ internal sealed interface TransferAction {
         override fun toString(): String = "Stage(${data.size} bytes)"
     }
 
-    /** Asks for a data-request slot for attempt [tag]; [TransferEvent.SlotGranted] follows when one is free (D45). */
+    /**
+     * Asks for a data-request slot for attempt [tag]; [TransferEvent.SlotGranted] follows once one is free and the run
+     * gate is open (D45, G1). A cancel or a stop of [tag] before then gives the want up, and nothing reports for it;
+     * cancel a want no longer needed, whose grant would only lapse.
+     */
     data class WantSlot(val tag: AttemptTag) : TransferAction
 
-    /** Sends [request] as attempt [tag]; [TransferEvent.AttemptEnded] follows, after any progress. */
+    /**
+     * Sends [request] as attempt [tag]; [TransferEvent.AttemptEnded] follows, after any progress. A data request starts
+     * only in the step its slot's grant is given, else the grant lapses and the start is the machine's bug; a control
+     * request starts at once, or once the run gate opens (G1).
+     */
     data class StartAttempt(val tag: AttemptTag, val request: AttemptRequest) : TransferAction
 
-    /** Cancels attempt [tag]; whatever it then reports is stale, and dropped (T5). */
+    /** Cancels attempt [tag], or its wait for a slot or the gate; whatever it then reports is stale, and dropped (T5). */
     data class CancelAttempt(val tag: AttemptTag) : TransferAction
 
-    /** Cancels attempt [tag], whose result still follows, a 2xx that had already returned included (T6, T7). */
+    /**
+     * Cancels attempt [tag], whose result still follows, a 2xx that had already returned included (T6, T7); a control
+     * request still waiting for the gate ends interrupted, never sent. A [tag] that only wants its slot never started:
+     * its want is given up and nothing reports for it, as with [CancelAttempt].
+     */
     data class StopAttempt(val tag: AttemptTag) : TransferAction
 
     /** Makes [sink] durable up to [bytes] for attempt [tag]; [TransferEvent.Checkpointed] follows. */

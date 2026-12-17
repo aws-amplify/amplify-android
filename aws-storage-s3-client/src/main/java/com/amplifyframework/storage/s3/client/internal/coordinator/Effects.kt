@@ -16,6 +16,7 @@ package com.amplifyframework.storage.s3.client.internal.coordinator
 
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.S3Path
+import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
@@ -159,10 +160,19 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
 
 // The transport's failure as it threw it, for the retry policy, and the sink's own as a local file's; only the effect's
 // own cancellation propagates, and another CancellationException is marked as foreign, so the policy counts it rather
-// than taking it for a stop (§5.5).
+// than taking it for a stop (§5.5). The recorder the coordinator puts in each effect's own context, not a withContext,
+// whose cancelled scope would drop a 2xx that had returned (T7), tells the policy what the credentials provider threw.
 private suspend fun attempt(effect: EffectRequest.Attempt): AttemptOutcome = try {
+    send(effect)
+} catch (e: Throwable) {
+    rethrowIfOwnCancellation(e)
+    val providerFailure = currentCoroutineContext()[CredentialsRecorder]?.lastFailure
+    AttemptOutcome.Failed(if (e is CancellationException) ForeignCancellation(e) else e, providerFailure)
+}
+
+private suspend fun send(effect: EffectRequest.Attempt): AttemptOutcome {
     val transport = effect.transport
-    when (val request = effect.request) {
+    return when (val request = effect.request) {
         is AttemptRequest.Put -> AttemptOutcome.Put(transport.putObject(request.request, request.body, effect.counter))
         is AttemptRequest.UploadPart ->
             AttemptOutcome.UploadPart(transport.uploadPart(request.request, request.body, effect.counter))
@@ -176,9 +186,6 @@ private suspend fun attempt(effect: EffectRequest.Attempt): AttemptOutcome = try
         is AttemptRequest.ListParts -> AttemptOutcome.PartsListed(everyPart(transport, request.request))
         is AttemptRequest.Head -> AttemptOutcome.Headed(transport.headObject(request.request))
     }
-} catch (e: Throwable) {
-    rethrowIfOwnCancellation(e)
-    AttemptOutcome.Failed(if (e is CancellationException) ForeignCancellation(e) else e)
 }
 
 // A sink's own I/O, which no transport runs: its IOException is the local file's, never the network's (§5.7 step 7).

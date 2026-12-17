@@ -26,10 +26,12 @@ import com.amplifyframework.storage.s3.client.internal.OperationRef
 import com.amplifyframework.storage.s3.client.internal.TransferHandle
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
 import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
+import com.amplifyframework.storage.s3.client.internal.policy.RunGate
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import java.io.File
@@ -92,6 +94,28 @@ internal class TransferEntry(
     /** The attempts waiting for a data-request slot, in the order asked; the slot allocator grants them. */
     val slotWants = ArrayDeque<AttemptTag>()
 
+    /** The data-request slots it holds: its running data attempts', and a grant being given (D45). */
+    var slotsHeld = 0
+
+    /** How many slots its machine has asked for, so a grant's step that asks for one again is seen (D45). */
+    var slotsAsked = 0L
+
+    /** Its control requests waiting for the run gate to open, in the order started (G1). */
+    val parked = LinkedHashMap<AttemptTag, AttemptRequest>()
+
+    /** Its machine's deadline as read after its last step, while sound; null for none. */
+    var deadline: Long? = null
+
+    /** The time of the `Due` it was last given, until its next event; a deadline at or before it waits (§5.19). */
+    var dueAt: Long? = null
+
+    /** The deadline the wake may serve: none while its machine kept one past the `Due` it was given. */
+    val activeDeadline: Long?
+        get() = deadline?.takeUnless { due -> dueAt?.let { due <= it } == true }
+
+    /** Whether an uncounted failure of it has been logged, which happens once per transfer (D43). */
+    var loggedUncounted = false
+
     /** Whether its last write was its terminal record, after which it writes nothing but its delivery. */
     val wroteTerminal: Boolean
         get() = record?.isTerminal == true
@@ -105,9 +129,19 @@ internal class TransferEntry(
         }
 }
 
-/** One attempt in flight: its effect, and whether the machine stopped it, so its result still follows (T6). */
-internal class AttemptState(val effect: EffectId) {
+/**
+ * One attempt in flight: its effect, its request, the run gate it started under, for its countability (G2), and
+ * whether the machine stopped it, so its result still follows (T6).
+ */
+internal class AttemptState(val effect: EffectId, val request: AttemptRequest, val start: RunGate) {
     var stopping = false
+
+    /**
+     * Whether a stop or a cancel frees its slot at once: an upload's, so a pause frees it (D45). A download's is freed
+     * once its effect has ended, since its copy loop may still write until then (G10).
+     */
+    val freesSlotAtStop: Boolean
+        get() = request is AttemptRequest.Put || request is AttemptRequest.UploadPart
 }
 
 /** A transfer's handle, whatever its result type: the coordinator publishes to it and finishes it with an outcome. */

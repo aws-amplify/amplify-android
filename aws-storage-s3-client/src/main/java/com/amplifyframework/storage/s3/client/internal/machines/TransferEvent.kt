@@ -71,7 +71,10 @@ internal sealed interface TransferEvent {
     /** The coordinator keeps its records in memory, so uploadData's bytes stay in memory, unstaged (G9). */
     data object StageSkipped : TransferEvent
 
-    /** A data-request slot is free for attempt [tag] (D45). */
+    /**
+     * A data-request slot is attempt [tag]'s for this step: start it now, or the grant lapses (D45). A step that lets
+     * it lapse and wants a slot again holds the transfer's other wants back until the coordinator's next input.
+     */
     data class SlotGranted(val tag: AttemptTag) : TransferEvent
 
     /** A download attempt's response arrived, before its body: the first 2xx pins the ETag (§5.14). */
@@ -81,8 +84,9 @@ internal sealed interface TransferEvent {
     data class Progress(val tag: AttemptTag, val bytes: Long) : TransferEvent
 
     /**
-     * An attempt ended. [countable] says whether a failure may spend the request's budget: never for an attempt the
-     * machine stopped, and, from the run gate on, only for one that ran wholly visible on a usable network (G2).
+     * An attempt ended. [countable] says whether a failure with no response may spend the request's budget: never for
+     * an attempt the machine stopped, and otherwise only for one that ran wholly visible on a usable network, with
+     * neither epoch changed (G2). A failure with an S3 response counts by its class whatever it says.
      */
     data class AttemptEnded(val tag: AttemptTag, val outcome: AttemptOutcome, val countable: Boolean) : TransferEvent
 
@@ -141,8 +145,10 @@ internal sealed interface AttemptOutcome {
      * The request failed: [error] is the transport's, as thrown, for the retry policy to classify, except that a
      * `CancellationException` the coordinator didn't cause comes as a [ForeignCancellation], and a download sink that
      * couldn't be cut before the request as an `AmplifyS3LocalFileException`, a local file's failure (§5.7 step 7).
+     * [providerFailure] is what the client's credentials provider threw in the attempt's last call of it, if that
+     * failed, which the policy blames first (D6).
      */
-    data class Failed(val error: Throwable) : AttemptOutcome
+    data class Failed(val error: Throwable, val providerFailure: Throwable? = null) : AttemptOutcome
 
     /** The machine stopped the attempt before it ended: not a failure, and never counted. */
     data object Interrupted : AttemptOutcome

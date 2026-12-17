@@ -24,6 +24,12 @@ import java.lang.ref.WeakReference
  * scope's releases to another. A pending `result()` or a progress flow, held or collected, keeps an operation (G8).
  */
 internal interface ReleaseQueue {
+    /**
+     * Whether a release can come with no input to its coordinator, as a collection does: the coordinator then also
+     * polls every 10 s while a transfer that isn't persisted runs (D36).
+     */
+    val needsTimedPoll: Boolean
+
     /** Tracks [operation], transfer [id]'s; keep the returned reference, since a dropped one is never reported. */
     fun track(id: TransferId, operation: S3Operation<*>): OperationRef
 
@@ -41,6 +47,10 @@ internal interface OperationRef {
 /** The JVM's release queue: an operation is reported once the GC has collected it, which is GC-timed. */
 internal class GcReleaseQueue : ReleaseQueue {
     private val queue = ReferenceQueue<S3Operation<*>>()
+
+    // The GC collects with no input to the coordinator.
+    override val needsTimedPoll: Boolean
+        get() = true
 
     override fun track(id: TransferId, operation: S3Operation<*>): OperationRef = Tracked(id, operation, queue)
 

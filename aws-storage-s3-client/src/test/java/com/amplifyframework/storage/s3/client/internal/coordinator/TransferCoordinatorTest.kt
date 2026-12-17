@@ -208,14 +208,15 @@ class TransferCoordinatorTest {
 
     @Test
     fun `an effect cancelled before it starts still reports once`() = engineTest { engine ->
-        // Given: a machine that starts an attempt and stops it in one step, before its effect can start
+        // Given: a machine that, given its slot, starts an attempt and stops it in one step, before its effect can start
         val id = TransferId.random()
         val tag = AttemptTag(id, 0, 1)
         val machine = ScriptedMachine(id) { event ->
-            if (event == TransferEvent.Start) {
-                listOf(TransferAction.StartAttempt(tag, testPut()), TransferAction.StopAttempt(tag))
-            } else {
-                emptyList()
+            when (event) {
+                TransferEvent.Start -> listOf(TransferAction.WantSlot(tag))
+                TransferEvent.SlotGranted(tag) ->
+                    listOf(TransferAction.StartAttempt(tag, testPut()), TransferAction.StopAttempt(tag))
+                else -> emptyList()
             }
         }
 
@@ -251,9 +252,11 @@ class TransferCoordinatorTest {
         )
         val machine = ScriptedMachine(id) { event ->
             when {
-                event == TransferEvent.Start -> listOf(TransferAction.StartAttempt(stale, testPut()))
+                event == TransferEvent.Start -> listOf(TransferAction.WantSlot(stale))
+                event == TransferEvent.SlotGranted(stale) -> listOf(TransferAction.StartAttempt(stale, testPut()))
                 event is TransferEvent.Progress && event.tag == stale ->
-                    listOf(TransferAction.CancelAttempt(stale), TransferAction.StartAttempt(current, testPut()))
+                    listOf(TransferAction.CancelAttempt(stale), TransferAction.WantSlot(current))
+                event == TransferEvent.SlotGranted(current) -> listOf(TransferAction.StartAttempt(current, testPut()))
                 else -> emptyList()
             }
         }
@@ -267,7 +270,9 @@ class TransferCoordinatorTest {
         // Then: the machine heard the first attempt's first progress, then only the second attempt's events (T5)
         machine.events.toList() shouldBe listOf(
             TransferEvent.Start,
+            TransferEvent.SlotGranted(stale),
             TransferEvent.Progress(stale, 10),
+            TransferEvent.SlotGranted(current),
             TransferEvent.Progress(current, 25),
             TransferEvent.AttemptEnded(current, AttemptOutcome.Put(PutOutcome("\"current\"", null)), countable = true)
         )
@@ -294,9 +299,11 @@ class TransferCoordinatorTest {
         )
         val machine = ScriptedMachine(id) { event ->
             when {
-                event == TransferEvent.Start -> listOf(TransferAction.StartAttempt(stale, testGet()))
+                event == TransferEvent.Start -> listOf(TransferAction.WantSlot(stale))
+                event == TransferEvent.SlotGranted(stale) -> listOf(TransferAction.StartAttempt(stale, testGet()))
                 event is TransferEvent.Progress && event.tag == stale ->
-                    listOf(TransferAction.CancelAttempt(stale), TransferAction.StartAttempt(current, testGet()))
+                    listOf(TransferAction.CancelAttempt(stale), TransferAction.WantSlot(current))
+                event == TransferEvent.SlotGranted(current) -> listOf(TransferAction.StartAttempt(current, testGet()))
                 else -> emptyList()
             }
         }
@@ -307,7 +314,8 @@ class TransferCoordinatorTest {
         late.complete(Unit)
         advanceUntilIdle()
 
-        // Then: no response reached the machine, the stale one included (T5)
+        // Then: both attempts were sent, and no response reached the machine, the stale one included (T5)
+        engine.transport.calls.size shouldBe 2
         machine.events.filterIsInstance<TransferEvent.AttemptStarted>().shouldBeEmpty()
     }
 
@@ -514,11 +522,12 @@ class TransferCoordinatorTest {
             }
         }
         val twice = TransferId.random().let { id ->
+            val tag = AttemptTag(id, 0, 1)
             ScriptedMachine(id) { event ->
-                if (event == TransferEvent.Start) {
-                    List(2) { TransferAction.StartAttempt(AttemptTag(id, 0, 1), testPut()) }
-                } else {
-                    emptyList()
+                when (event) {
+                    TransferEvent.Start -> listOf(TransferAction.WantSlot(tag))
+                    TransferEvent.SlotGranted(tag) -> List(2) { TransferAction.StartAttempt(tag, testPut()) }
+                    else -> emptyList()
                 }
             }
         }
@@ -632,7 +641,11 @@ class TransferCoordinatorTest {
                 GetOutcome(response, 100)
             })
             val machine = ScriptedMachine(id) { event ->
-                if (event == TransferEvent.Start) listOf(TransferAction.StartAttempt(tag, testGet())) else emptyList()
+                when (event) {
+                    TransferEvent.Start -> listOf(TransferAction.WantSlot(tag))
+                    TransferEvent.SlotGranted(tag) -> listOf(TransferAction.StartAttempt(tag, testGet()))
+                    else -> emptyList()
+                }
             }
 
             // When
@@ -642,6 +655,7 @@ class TransferCoordinatorTest {
             // Then: the response first, then one progress for both chunks (G4), then the attempt's end
             machine.events.toList() shouldBe listOf(
                 TransferEvent.Start,
+                TransferEvent.SlotGranted(tag),
                 TransferEvent.AttemptStarted(tag, response),
                 TransferEvent.Progress(tag, 100),
                 TransferEvent.AttemptEnded(tag, AttemptOutcome.Get(GetOutcome(response, 100)), countable = true)
@@ -744,9 +758,10 @@ class TransferCoordinatorTest {
         // When
         advanceUntilIdle()
 
-        // Then: the machine never ran with the caller's thread-local: the pump inherited nothing of its context
+        // Then: the machine never ran with the caller's thread-local, at its start, its slot or its end: the pump
+        // inherited nothing of its context
         upload.handle.state shouldBe COMPLETED
-        seen.toList() shouldBe listOf("none", "none")
+        seen.toList() shouldBe listOf("none", "none", "none")
     }
 
     @Test

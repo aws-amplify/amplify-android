@@ -50,6 +50,15 @@ class ReleaseQueueTest {
     private val stalled = AmplifyS3TransferException("The upload stalled.", "Start the upload again.")
 
     @Test
+    fun `the GC's queue asks for a timed poll, since a collection comes with no input`() {
+        // Given / When / Then: the coordinator polls such a queue every 10 s while a transfer that isn't persisted runs
+        // (D36); a test's manual queue, whose releases come with an input, asks for one only when timed as the GC's is
+        GcReleaseQueue().needsTimedPoll shouldBe true
+        ManualReleaseQueue().needsTimedPoll shouldBe false
+        ManualReleaseQueue(timed = true).needsTimedPoll shouldBe true
+    }
+
+    @Test
     fun `a manual release does what a collection does, once`() {
         // Given: two tracked operations
         val queue = ManualReleaseQueue()

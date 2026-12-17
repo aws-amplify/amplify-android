@@ -19,6 +19,7 @@ import com.amplifyframework.storage.s3.client.AmplifyS3CancelledException
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3Operation
+import com.amplifyframework.storage.s3.client.S3StallTimeout
 import com.amplifyframework.storage.s3.client.S3TransferProgress
 import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.S3UploadResult
@@ -45,6 +46,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.MachineContext
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
+import com.amplifyframework.storage.s3.client.internal.policy.RunGate
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
@@ -94,16 +96,20 @@ internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = Servi
 /**
  * One coordinator test's engine (§7): a runtime whose every lane is one StandardTestDispatcher on [scheduler], with a
  * fake transport, [stores] (a recording one for every scope unless a test passes its own, given the writer's lane), a
- * manual release queue per coordinator, a clock on virtual time, a machine log, [logger], and effects that run as
- * [runEffect] does, the real bodies unless a test answers one itself. Nothing runs until the test advances the
- * scheduler.
+ * manual release queue per coordinator, timed as the GC's when [timedReleases], a clock on virtual time, the jitter of
+ * [random], seeded unless a test passes its own, coordinators that start from [gate], a machine log, [logger], and
+ * effects that run as [runEffect] does, the real bodies unless a test answers one itself. Nothing runs until the test
+ * advances the scheduler.
  */
 internal class EngineHarness(
     scheduler: TestCoroutineScheduler,
     val store: RecordingTransferStore = RecordingTransferStore(),
     val logger: RecordingLogger = RecordingLogger(),
     private val stores: EngineHarness.(ScopeKey, CoroutineDispatcher) -> TransferStore = { _, _ -> store },
-    runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform
+    runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform,
+    random: Random = Random(17),
+    gate: () -> RunGate = { RunGate.UNMONITORED },
+    timedReleases: Boolean = false
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
@@ -116,14 +122,15 @@ internal class EngineHarness(
     val releaseQueues = CopyOnWriteArrayList<ManualReleaseQueue>()
 
     val environment = EngineEnvironment(
-        dispatchers = EngineDispatchers(io = dispatcher, default = dispatcher),
+        dispatchers = EngineDispatchers(io = dispatcher, default = dispatcher, wake = dispatcher),
         delivery = delivery,
         clock = clock,
-        random = Random(17),
+        random = random,
+        gate = gate,
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
         transports = { transport },
-        releaseQueues = { ManualReleaseQueue().also { releaseQueues += it } },
+        releaseQueues = { ManualReleaseQueue(timedReleases).also { releaseQueues += it } },
         runEffect = runEffect
     )
 
@@ -133,18 +140,24 @@ internal class EngineHarness(
     val coordinator: TransferCoordinator
         get() = runtime.registry.coordinator(photos)
 
-    /** A test machine that logs into [log]. */
+    /** A test machine that logs into [log]; with [retries] it retries by the policy, and stalls by [stallTimeout]. */
     fun machine(
         persists: Boolean = false,
         startsAttempt: Boolean = true,
         cancelsItsAttempts: Boolean = true,
-        id: TransferId = TransferId.random()
+        id: TransferId = TransferId.random(),
+        retries: Boolean = false,
+        stallTimeout: S3StallTimeout = S3StallTimeout.Disabled,
+        ignoresDue: Boolean = false
     ) = TestTransferMachine(
         log = log,
         id = id,
         persists = persists,
         startsAttempt = startsAttempt,
-        cancelsItsAttempts = cancelsItsAttempts
+        cancelsItsAttempts = cancelsItsAttempts,
+        retries = retries,
+        stallTimeout = stallTimeout,
+        ignoresDue = ignoresDue
     )
 
     /**
@@ -193,9 +206,20 @@ internal fun engineTest(
     logger: RecordingLogger = RecordingLogger(),
     timeout: Duration = 10.seconds,
     runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform,
+    random: Random = Random(17),
+    gate: () -> RunGate = { RunGate.UNMONITORED },
+    timedReleases: Boolean = false,
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = timeout) {
-    val engine = EngineHarness(testScheduler, store, logger, runEffect = runEffect)
+    val engine = EngineHarness(
+        testScheduler,
+        store,
+        logger,
+        runEffect = runEffect,
+        random = random,
+        gate = gate,
+        timedReleases = timedReleases
+    )
     try {
         body(engine)
     } catch (e: Throwable) {

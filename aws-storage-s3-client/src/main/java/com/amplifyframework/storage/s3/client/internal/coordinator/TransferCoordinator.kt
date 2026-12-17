@@ -17,9 +17,11 @@ package com.amplifyframework.storage.s3.client.internal.coordinator
 import com.amplifyframework.foundation.logging.Logger
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
+import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferControl
 import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
@@ -29,6 +31,12 @@ import com.amplifyframework.storage.s3.client.internal.machines.MachineContext
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
+import com.amplifyframework.storage.s3.client.internal.policy.GrantState
+import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
+import com.amplifyframework.storage.s3.client.internal.policy.RetryClass
+import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
+import com.amplifyframework.storage.s3.client.internal.policy.RunGate
+import com.amplifyframework.storage.s3.client.internal.policy.plusSaturating
 import com.amplifyframework.storage.s3.client.internal.registry.Hash16
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeCoordinator
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
@@ -70,6 +78,15 @@ import kotlinx.coroutines.selects.select
  *   their results stale; its file changes and aborts run to their end.
  * - **Writes.** `apply` queues every store write on the writer, in order; a terminal result reaches its handle only
  *   once the transfer's last write is acknowledged (T3), and a taken result's record is then deleted (D35).
+ * - **The run gate (§5.8).** No request starts while the gate is closed: a data request's slot isn't granted, and a
+ *   control request or an abort waits, its transfer shown `WAITING`; one in flight runs on. Each attempt keeps the gate
+ *   it started under, so a failure with no response counts only if it ran wholly visible on a usable network (G1, G2).
+ * - **Slots (D45).** At most four slots are held across the scope's transfers, one per running data request; a free
+ *   slot goes to the transfer that wants one and holds fewest, then to the earliest submitted. A stopped or cancelled
+ *   upload gives its slot up at once, though its request may run on until its effect ends (MC 23); a download only once
+ *   its effect has ended (G10).
+ * - **The wake (§5.19).** One coroutine sleeps until the earliest deadline, re-armed only when a step moves it
+ *   earlier; its tick gives `Due` to every transfer whose deadline has passed, then finds the next with one scan.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
@@ -143,6 +160,33 @@ internal class TransferCoordinator(
     // The transfer the input being applied is of, which a defect fails.
     private var current: TransferId? = null
 
+    // The engine policy's state: the gate, the slots, the wake and the release poll.
+    private val retry = environment.retryPolicy
+    private var gate: RunGate = environment.gate()
+
+    // The effects of running data attempts, which hold a slot each, with their transfers.
+    private val slotHolds = HashMap<EffectId, TransferEntry>()
+
+    // The transfers that want a slot, so a grant reads only them.
+    private val slotWanters = LinkedHashSet<TransferEntry>()
+
+    // The slot being granted, until its attempt starts in the grant's step, or it lapses.
+    private var grant: PendingGrant? = null
+
+    // Aborts waiting for the gate; whether a transfer's control request or an abort waits for it.
+    private val parkedAborts = ArrayDeque<EffectRequest.Abort>()
+    private var hasParked = false
+
+    // The earliest deadline seen since the wake was last armed: the dirty flag that arms it, never a scan.
+    private var wakeCandidate: Long? = null
+    private val wake = Wake(pumpScope, environment.dispatchers.wake, clock) { generation, now ->
+        inbox.trySend(CoordinatorInput.Tick(generation, now))
+    }
+
+    // The 10 s release poll's next deadline, while a transfer that isn't persisted runs (D36).
+    private var releasePollAt: Long? = null
+    private var unpersistedRunning = 0
+
     init {
         pumpScope.launch {
             for (input in inbox) {
@@ -183,6 +227,21 @@ internal class TransferCoordinator(
     /** A client was built for the scope: loads the store, so transfers of an earlier launch resume. Lock-safe. */
     fun warmStart() {
         inbox.trySend(CoordinatorInput.WarmStart)
+    }
+
+    /** The process's grant changed, as its monitor posts each change (§5.8). Lock-safe. */
+    fun grant(state: GrantState) {
+        inbox.trySend(CoordinatorInput.Grant(state))
+    }
+
+    /** The process's default network changed, as its monitor posts each change (§5.8). Lock-safe. */
+    fun network(state: NetworkState) {
+        inbox.trySend(CoordinatorInput.Network(state))
+    }
+
+    /** A tick as the wake sends one: a test seam, so a test can send a late or a stale one. */
+    fun tick(generation: Long, now: Long) {
+        inbox.trySend(CoordinatorInput.Tick(generation, now))
     }
 
     /**
@@ -242,8 +301,10 @@ internal class TransferCoordinator(
         is CoordinatorInput.Progress -> input.tag.transfer
         is CoordinatorInput.Persisted -> input.token.transfer
         is CoordinatorInput.Released -> input.id
+        // A tick's steps each guard their own transfer.
         is CoordinatorInput.Submit, is CoordinatorInput.Bind, CoordinatorInput.WarmStart, is CoordinatorInput.Loaded,
-        is CoordinatorInput.Barrier, is CoordinatorInput.Snapshot -> null
+        is CoordinatorInput.Tick, is CoordinatorInput.Grant, is CoordinatorInput.Network, is CoordinatorInput.Barrier,
+        is CoordinatorInput.Snapshot -> null
     }
 
     private fun apply(input: CoordinatorInput) {
@@ -259,6 +320,10 @@ internal class TransferCoordinator(
             is CoordinatorInput.Progress -> progressed(input.tag, input.counter)
             is CoordinatorInput.Persisted -> acknowledged(input.token)
             is CoordinatorInput.Released -> released(input.id)
+            is CoordinatorInput.Tick -> ticked(input.generation, input.now)
+            // settle() starts what the gate held back once it is open.
+            is CoordinatorInput.Grant -> gate = gate.with(input.state)
+            is CoordinatorInput.Network -> gate = gate.with(input.state)
             is CoordinatorInput.Barrier -> barriers.addLast(PendingBarrier(lastWrite, input.done))
             is CoordinatorInput.Snapshot -> {
                 val snapshot = snapshotNow()
@@ -267,10 +332,16 @@ internal class TransferCoordinator(
         }
     }
 
-    // After every input. The engine policy adds the gate's changes, slot grants and the wake before the release poll,
-    // the hold work its decision after it, and listTransfers its hand-outs, in §5.5's order.
+    // After every input, in §5.5's order: what the open gate held back and the free slots, the wake, the release poll,
+    // then the barriers. The hold work adds its decision after the poll, and listTransfers its hand-outs.
     private fun settle() {
         PumpDispatcher.checkCurrent()
+        if (gate.isOpen) {
+            launchParked()
+            grantSlots()
+        }
+        keepReleasePoll()
+        armWake()
         releases.poll().forEach { inbox.trySend(CoordinatorInput.Released(it)) }
         releaseBarriers()
     }
@@ -297,7 +368,7 @@ internal class TransferCoordinator(
         entry.operation = releases.track(request.id, request.operation)
         entries[request.id] = entry
         // The store loads before the first write of the first persisted transfer, which the writer then follows.
-        if (entry.persisted) needStore()
+        if (entry.persisted) needStore() else unpersistedRunning += 1
         step(entry, TransferEvent.Start)
     }
 
@@ -318,23 +389,37 @@ internal class TransferCoordinator(
         return first + registered().filter { candidate -> first.none { it === candidate } }
     }
 
-    // Gives [event] to the machine and carries out what it returns, in order; a finished transfer absorbs it (T2).
-    private fun step(entry: TransferEntry, event: TransferEvent) {
+    // Gives [event] to the machine at [now] and carries out what it returns, in order; a finished transfer absorbs it
+    // (T2). Its deadline is read after, and arms the wake only if it is earlier than the one the wake is armed for.
+    private fun step(entry: TransferEntry, event: TransferEvent, now: Long = clock.now()) {
         if (entry.outcome != null) return
-        val actions = entry.machine.transition(event, MachineContext(clock.now(), clock.wallNow()))
+        val actions = entry.machine.transition(event, MachineContext(now, clock.wallNow(), retry))
         // Read while the machine is sound, so the file stays known if the machine breaks later.
         entry.ownedFile = entry.machine.ownedFile
         actions.forEach { carryOut(entry, it) }
         if (entry.outcome == null) {
             publish(entry)
+            entry.deadline = entry.machine.deadline
+            entry.dueAt = now.takeIf { event == TransferEvent.Due }
+            note(entry.activeDeadline)
         } else if (entry.unacknowledgedWrite == null) {
             deliver(entry)
         }
     }
 
-    // A changed snapshot only; a terminal one before Finish is the machine's bug, which publish refuses.
+    // A changed snapshot only; a terminal one before Finish is the machine's bug, which publish refuses. While its
+    // control request waits for the gate and none of its attempts runs, a transfer its machine shows moving bytes is
+    // WAITING, which its machine can't see (§5.8 rule 1).
     private fun publish(entry: TransferEntry) {
-        val progress = entry.machine.progress
+        val shown = entry.machine.progress
+        val progress = if (shown.state == S3TransferState.IN_PROGRESS &&
+            entry.parked.isNotEmpty() &&
+            entry.attempts.isEmpty()
+        ) {
+            shown.copy(state = S3TransferState.WAITING)
+        } else {
+            shown
+        }
         if (progress == entry.reported) return
         entry.reported = progress
         entry.handle.publish(progress)
@@ -355,13 +440,14 @@ internal class TransferCoordinator(
                 launch(entry, EffectRequest.CheckDestination(action.destination), blockingIo)
             is TransferAction.CheckFreeSpace -> launch(entry, EffectRequest.FreeSpace(action.directory), blockingIo)
             is TransferAction.Stage -> launch(entry, EffectRequest.Stage(action.data, stagingDirectory), io)
-            is TransferAction.WantSlot -> entry.slotWants.addLast(action.tag)
-            is TransferAction.StartAttempt -> startAttempt(entry, action.tag, action.request)
-            is TransferAction.CancelAttempt -> entry.attempts.remove(action.tag)?.let { cancel(it.effect) }
-            is TransferAction.StopAttempt -> entry.attempts[action.tag]?.let {
-                it.stopping = true
-                cancel(it.effect)
+            is TransferAction.WantSlot -> {
+                entry.slotWants.addLast(action.tag)
+                entry.slotsAsked += 1
+                slotWanters += entry
             }
+            is TransferAction.StartAttempt -> startAttempt(entry, action.tag, action.request)
+            is TransferAction.CancelAttempt -> cancelAttempt(entry, action.tag)
+            is TransferAction.StopAttempt -> stopAttempt(entry, action.tag)
             is TransferAction.Checkpoint ->
                 launch(entry, EffectRequest.Checkpoint(action.tag, action.sink, action.bytes), blockingIo)
             is TransferAction.Move -> launch(entry, EffectRequest.Move(action.partial, action.destination), blockingIo)
@@ -373,22 +459,91 @@ internal class TransferCoordinator(
         }
     }
 
+    // A data request runs only with the slot its grant's step gave it (D45), which only an open gate gives, and a control
+    // request waits while the gate is closed (G1).
     private fun startAttempt(entry: TransferEntry, tag: AttemptTag, request: AttemptRequest) {
         check(tag.transfer == entry.id) { "Transfer ${entry.id.value} started an attempt of another transfer." }
-        check(tag !in entry.attempts) { "Transfer ${entry.id.value} started an attempt that is running." }
-        // The engine policy adds the run gate here, and a data request's slot (G1, D45).
-        val counter = ProgressCounter(tag, request.payload) { inbox.trySend(CoordinatorInput.Progress(it.tag, it)) }
-        val transport = environment.transports(entry.context)
-        entry.attempts[tag] = AttemptState(launch(entry, EffectRequest.Attempt(tag, request, transport, counter), io))
+        check(tag !in entry.attempts && tag !in entry.parked) {
+            "Transfer ${entry.id.value} started an attempt that is running."
+        }
+        when {
+            request.isDataRequest -> {
+                val pending = grant
+                check(pending != null && pending.entry === entry && pending.tag == tag) {
+                    "Transfer ${entry.id.value} started a data request without its slot."
+                }
+                val effect = launchAttempt(entry, tag, request)
+                grant = null
+                slotHolds[effect] = entry
+            }
+            gate.isOpen -> launchAttempt(entry, tag, request)
+            else -> {
+                entry.parked[tag] = request
+                hasParked = true
+            }
+        }
     }
 
-    // Runs [request] on [dispatcher], tracked until its one result is applied.
-    private fun launch(entry: TransferEntry?, request: EffectRequest, dispatcher: CoroutineDispatcher): EffectId {
+    // Sends attempt [tag] now, under the gate it then keeps for its countability (G2); with [send] false it never sends,
+    // and reports once as cancelled.
+    private fun launchAttempt(
+        entry: TransferEntry,
+        tag: AttemptTag,
+        request: AttemptRequest,
+        send: Boolean = true
+    ): EffectId {
+        val counter = ProgressCounter(tag, request.payload) { inbox.trySend(CoordinatorInput.Progress(it.tag, it)) }
+        val transport = environment.transports(entry.context)
+        val effect = launch(entry, EffectRequest.Attempt(tag, request, transport, counter), io, run = send)
+        entry.attempts[tag] = AttemptState(effect, request, gate)
+        return effect
+    }
+
+    // Its want, its wait for the gate or its run end, and whatever it reports later is stale (T5); an upload's slot is
+    // free at once, a download's once its effect has ended.
+    private fun cancelAttempt(entry: TransferEntry, tag: AttemptTag) {
+        withdraw(entry, tag)
+        entry.parked.remove(tag)
+        val attempt = entry.attempts.remove(tag) ?: return
+        if (attempt.freesSlotAtStop) releaseSlot(attempt.effect)
+        cancel(attempt.effect)
+    }
+
+    // As a cancel, but its result still follows (T6, T7); one that waited for the gate ends interrupted, never sent.
+    // One that only wanted its slot never started, so it is given up and reports nothing.
+    private fun stopAttempt(entry: TransferEntry, tag: AttemptTag) {
+        withdraw(entry, tag)
+        entry.parked.remove(tag)?.let { request ->
+            launchAttempt(entry, tag, request, send = false)
+            entry.attempts.getValue(tag).stopping = true
+            return
+        }
+        val attempt = entry.attempts[tag] ?: return
+        attempt.stopping = true
+        if (attempt.freesSlotAtStop) releaseSlot(attempt.effect)
+        cancel(attempt.effect)
+    }
+
+    // A want of a slot for [tag], given up before its grant.
+    private fun withdraw(entry: TransferEntry, tag: AttemptTag) {
+        if (entry.slotWants.remove(tag) && entry.slotWants.isEmpty()) slotWanters -= entry
+    }
+
+    // Runs [request] on [dispatcher], tracked until its one result is applied; with [run] false its body never runs, as
+    // if a cancel had come first.
+    private fun launch(
+        entry: TransferEntry?,
+        request: EffectRequest,
+        dispatcher: CoroutineDispatcher,
+        run: Boolean = true
+    ): EffectId {
         val id = EffectId(++lastEffect)
         val outcome = AtomicReference<EffectOutcome>(EffectOutcome.Cancelled)
-        val started = AtomicBoolean()
+        val started = AtomicBoolean(!run)
+        // An attempt's own recorder, which the client's credentials provider writes its failure to (D6).
+        val context = if (request is EffectRequest.Attempt) dispatcher + CredentialsRecorder() else dispatcher
         // A cancel that takes the flag first keeps the body from running at all.
-        val job = pumpScope.launch(dispatcher) {
+        val job = pumpScope.launch(context) {
             if (started.compareAndSet(false, true)) outcome.set(environment.runEffect(request))
         }
         effects[id] = RunningEffect(job, request, entry?.id, started)
@@ -409,6 +564,8 @@ internal class TransferCoordinator(
     }
 
     private fun effectEnded(id: EffectId, outcome: EffectOutcome) {
+        // A download's slot, which it holds until its copy loop has stopped, whatever became of its transfer (§5.13).
+        releaseSlot(id)
         val effect = effects.remove(id) ?: return
         val request = effect.request
         if (request is EffectRequest.Abort) {
@@ -440,8 +597,22 @@ internal class TransferCoordinator(
             is EffectOutcome.Failed -> AttemptOutcome.Failed(outcome.error)
             else -> error("An attempt came back with another effect's outcome.")
         }
-        // The engine policy adds the run gate's epochs to countable (G2).
-        step(entry, TransferEvent.AttemptEnded(tag, result, countable = !attempt.stopping))
+        // Never a stopped attempt, and else one that ran wholly visible on a usable network, neither epoch changed (G2).
+        val countable = !attempt.stopping && RunGate.countable(attempt.start, gate)
+        if (result is AttemptOutcome.Failed && !attempt.stopping && !countable) noteUncounted(entry, result)
+        step(entry, TransferEvent.AttemptEnded(tag, result, countable))
+    }
+
+    // Once per transfer, so a network that stays broken in the background is seen (D43, R14); no key, no path.
+    private fun noteUncounted(entry: TransferEntry, failure: AttemptOutcome.Failed) {
+        if (entry.loggedUncounted) return
+        val retryClass = RetryPolicy.classify(failure)
+        if (retryClass != RetryClass.NO_RESPONSE && retryClass != RetryClass.CREDENTIALS_UNREACHABLE) return
+        entry.loggedUncounted = true
+        logger.info {
+            "Transfer coordinator $hash16: transfer ${entry.id.value} got no response during an attempt that didn't " +
+                "run wholly visible on a usable network; it waits and retries without spending its budget."
+        }
     }
 
     private fun event(request: EffectRequest, outcome: EffectOutcome): TransferEvent = when (request) {
@@ -553,11 +724,19 @@ internal class TransferCoordinator(
         endWork(entry)
     }
 
-    // Cancels the transfer's attempts and the effects that end with it; their results are stale from now on.
+    // Cancels the transfer's attempts and the effects that end with it; their results are stale from now on. Its wants,
+    // its waits for the gate and its deadline go; its uploads' slots are free at once, its download's once it ends.
     private fun endWork(entry: TransferEntry) {
-        entry.attempts.values.forEach { cancel(it.effect) }
+        entry.attempts.values.forEach { attempt ->
+            if (attempt.freesSlotAtStop) releaseSlot(attempt.effect)
+            cancel(attempt.effect)
+        }
         entry.attempts.clear()
         entry.slotWants.clear()
+        slotWanters -= entry
+        entry.parked.clear()
+        entry.deadline = null
+        if (!entry.persisted) unpersistedRunning -= 1
         effects.filterValues { it.owner == entry.id && it.request.endsWithTransfer }.keys.forEach { cancel(it) }
     }
 
@@ -615,7 +794,14 @@ internal class TransferCoordinator(
     private fun abort(entry: TransferEntry, request: AbortRequest) {
         // One abort per upload ID at a time (T4); the multipart PRs retry it and settle the record it leaves.
         if (!abortsInFlight.add(request.uploadId)) return
-        launch(null, EffectRequest.Abort(request, environment.transports(entry.context)), io)
+        val abort = EffectRequest.Abort(request, environment.transports(entry.context))
+        // A request like any other: it waits while the gate is closed (G1).
+        if (gate.isOpen) {
+            launch(null, abort, io)
+        } else {
+            parkedAborts.addLast(abort)
+            hasParked = true
+        }
     }
 
     private fun abortEnded(request: AbortRequest, outcome: EffectOutcome) {
@@ -644,6 +830,117 @@ internal class TransferCoordinator(
             }
             is LoadResult.MemoryOnly -> Reattach.Refused(result.reason)
             is LoadResult.Unreadable -> Reattach.OutOfReach
+        }
+    }
+
+    // Gives Due, at the time the wake woke, to every transfer whose deadline has passed, earliest first, then finds the
+    // next deadline with the one scan a tick makes; a stale tick does nothing.
+    private fun ticked(generation: Long, now: Long) {
+        if (!wake.accept(generation)) return
+        val due = ArrayList<Pair<TransferEntry, Long>>()
+        entries.values.forEach { entry ->
+            val deadline = entry.activeDeadline
+            if (entry.outcome == null && deadline != null && deadline <= now) due += entry to deadline
+        }
+        due.sortWith(compareBy({ it.second }, { it.first.sequence }))
+        due.forEach { (entry, _) ->
+            guarded(entry) {
+                step(entry, TransferEvent.Due, now)
+                if (entry.outcome == null && entry.activeDeadline == null && entry.deadline != null) {
+                    logger.debug {
+                        "Transfer coordinator $hash16: transfer ${entry.id.value} kept a deadline that has passed; " +
+                            "it waits for its next event."
+                    }
+                }
+            }
+        }
+        // settle() polls after this input, and arms the next poll.
+        if (releasePollAt?.let { it <= now } == true) releasePollAt = null
+        entries.values.forEach { if (it.outcome == null) note(it.activeDeadline) }
+        note(releasePollAt)
+    }
+
+    // What waited for the gate, now that it is open: each transfer's control requests, in submission order, then aborts.
+    // Each such transfer is shown as its machine shows it again.
+    private fun launchParked() {
+        if (!hasParked) return
+        hasParked = false
+        entries.values.filter { it.parked.isNotEmpty() }.forEach { entry ->
+            val parked = entry.parked.toList()
+            entry.parked.clear()
+            guarded(entry) {
+                parked.forEach { (tag, request) -> launchAttempt(entry, tag, request) }
+                publish(entry)
+            }
+        }
+        while (true) launch(null, parkedAborts.removeFirstOrNull() ?: break, io)
+    }
+
+    // Each free slot to the transfer that wants one and holds fewest, then the earliest submitted (D45). A grant its
+    // machine doesn't start an attempt with lapses, the slot going to the next want. A transfer that asked for a slot
+    // again in that step gets no other grant until the next input, so a machine that wants a slot again at every grant
+    // can't hold the pump; one that didn't keeps its other wants in line, each lapse using one up.
+    private fun grantSlots() {
+        var lapsed: MutableSet<TransferEntry>? = null
+        while (slotHolds.size < SLOT_LIMIT) {
+            val entry = slotWanters.asSequence()
+                .filter { lapsed?.contains(it) != true }
+                .minWithOrNull(compareBy({ it.slotsHeld }, { it.sequence })) ?: return
+            val tag = entry.slotWants.removeFirst()
+            if (entry.slotWants.isEmpty()) slotWanters -= entry
+            val pending = PendingGrant(entry, tag)
+            grant = pending
+            entry.slotsHeld += 1
+            val asked = entry.slotsAsked
+            guarded(entry) { step(entry, TransferEvent.SlotGranted(tag)) }
+            if (grant === pending) {
+                grant = null
+                entry.slotsHeld -= 1
+                if (entry.slotsAsked != asked) (lapsed ?: HashSet<TransferEntry>().also { lapsed = it }) += entry
+                logger.debug { "Transfer coordinator $hash16: transfer ${entry.id.value} took no slot it was granted." }
+            }
+        }
+    }
+
+    // A running data attempt's slot, once its upload stops or its effect ends; a second release finds nothing.
+    private fun releaseSlot(effect: EffectId) {
+        val holder = slotHolds.remove(effect) ?: return
+        holder.slotsHeld -= 1
+    }
+
+    // Every 10 s while a transfer that isn't persisted runs, for a queue whose releases come with no input (D36).
+    private fun keepReleasePoll() {
+        if (!releases.needsTimedPoll || unpersistedRunning == 0) {
+            releasePollAt = null
+        } else if (releasePollAt == null) {
+            releasePollAt = clock.now().plusSaturating(RELEASE_POLL_INTERVAL).also(::note)
+        }
+    }
+
+    // The dirty flag: a deadline earlier than any seen since the wake was armed.
+    private fun note(deadline: Long?) {
+        if (deadline == null) return
+        val candidate = wakeCandidate
+        if (candidate == null || deadline < candidate) wakeCandidate = deadline
+    }
+
+    // Arms the wake only for a deadline earlier than the one it sleeps for (§5.19).
+    private fun armWake() {
+        val candidate = wakeCandidate ?: return
+        wakeCandidate = null
+        wake.armFor(candidate)
+    }
+
+    // Steps one transfer outside its own input's guard, from settle() or a tick: a throw fails only that transfer.
+    private inline fun guarded(entry: TransferEntry, block: () -> Unit) {
+        val outer = current
+        current = entry.id
+        try {
+            block()
+        } catch (e: Throwable) {
+            defect(null, e)
+        } finally {
+            current = outer
         }
     }
 
@@ -715,7 +1012,17 @@ internal class TransferCoordinator(
         boundContexts = bound.mapNotNull { it.get() },
         contexts = availableContexts(),
         reattach = reattach,
-        abortsInFlight = abortsInFlight.toSet()
+        abortsInFlight = abortsInFlight.toSet(),
+        slotsInUse = slotHolds.size,
+        slotsHeld = entries.values.associate { entry -> entry.id to entry.slotsHeld },
+        parked = entries.values.associate { entry -> entry.id to entry.parked.keys.toList() },
+        parkedAborts = parkedAborts.size,
+        gate = gate,
+        wakeDeadline = wake.deadline,
+        wakeGeneration = wake.generation,
+        ticks = wake.ticks,
+        staleTicks = wake.staleTicks,
+        releasePollAt = releasePollAt
     )
 
     private class RunningEffect(
@@ -729,11 +1036,23 @@ internal class TransferCoordinator(
     // Released once every write numbered up to [writes] is acknowledged.
     private class PendingBarrier(val writes: Long, val done: CompletableDeferred<Unit>)
 
-    private companion object {
-        const val STOPPED = "The coordinator has stopped."
+    // The slot being granted to [entry]'s attempt [tag], in the step that gives it.
+    private class PendingGrant(val entry: TransferEntry, val tag: AttemptTag)
+
+    companion object {
+        /**
+         * The slots a scope's running data requests hold at once, across its transfers (D45): Swift's unmeasured part
+         * cap. A stopped upload's request may still be ending once it has given its slot up (MC 23).
+         */
+        const val SLOT_LIMIT = 4
+
+        /** How often the release queue is polled while a transfer that isn't persisted runs: 10 s (D36). */
+        const val RELEASE_POLL_INTERVAL = 10_000_000_000L
+
+        private const val STOPPED = "The coordinator has stopped."
 
         // What a finished transfer still carries out: ending or cleaning up what it started.
-        val TransferAction.cleansUp: Boolean
+        private val TransferAction.cleansUp: Boolean
             get() = this is TransferAction.CancelAttempt ||
                 this is TransferAction.StopAttempt ||
                 this is TransferAction.DeletePartial ||
@@ -769,5 +1088,18 @@ internal data class CoordinatorSnapshot(
     /** The contexts a rebuilt transfer may take, in §5.10's order: the bound ones, then the other registered ones. */
     val contexts: List<ServiceContext>,
     val reattach: Reattach,
-    val abortsInFlight: Set<String>
+    val abortsInFlight: Set<String>,
+    /** The data-request slots its running attempts hold. */
+    val slotsInUse: Int,
+    val slotsHeld: Map<TransferId, Int>,
+    /** Each transfer's control requests waiting for the gate. */
+    val parked: Map<TransferId, List<AttemptTag>>,
+    val parkedAborts: Int,
+    val gate: RunGate,
+    /** The deadline the wake sleeps until; null for none. */
+    val wakeDeadline: Long?,
+    val wakeGeneration: Long,
+    val ticks: Long,
+    val staleTicks: Long,
+    val releasePollAt: Long?
 )

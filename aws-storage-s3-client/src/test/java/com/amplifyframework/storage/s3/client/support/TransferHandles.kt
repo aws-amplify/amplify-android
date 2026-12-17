@@ -84,11 +84,15 @@ internal class RecordingControl : TransferControl {
 
 /**
  * A [ReleaseQueue] whose releases tests make: [release] does at once what a collection does, deterministically. Its
- * next [failingPolls] polls throw, as a bug in a poll would.
+ * next [failingPolls] polls throw, as a bug in a poll would. A test sends an input after a release, so the queue needs
+ * no timed poll unless it is [timed], as the GC's is.
  */
-internal class ManualReleaseQueue : ReleaseQueue {
+internal class ManualReleaseQueue(private val timed: Boolean = false) : ReleaseQueue {
     private val tracked = ConcurrentHashMap<TransferId, Ref>()
     private val released = ConcurrentLinkedQueue<TransferId>()
+
+    override val needsTimedPoll: Boolean
+        get() = timed
 
     /** How many of the next polls throw. */
     val failingPolls = AtomicInteger()

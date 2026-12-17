@@ -26,6 +26,7 @@ import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.AmplifyS3ValidationException
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
+import com.amplifyframework.storage.s3.client.internal.errors.S3ErrorMapper
 import io.kotest.assertions.withClue
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
@@ -76,6 +77,35 @@ class StoredErrorTest {
             "configuration",
             "unknown"
         )
+    }
+
+    @Test
+    fun `a provider's error is kept without the clause that points at its cause, which comes back without one`() {
+        // Given: the credentials provider's error, as the mapper makes it, and the identity ID provider's, as the path
+        // resolver does, each with what the provider threw as its cause
+        val credentials = S3ErrorMapper.credentials(IllegalStateException("Signed out."))
+        val identity = AmplifyS3CredentialsException(
+            "The identity ID provider could not provide an identity ID.",
+            "Check the identityIdProvider passed to AmplifyS3Client; the cause is the error it threw.",
+            IllegalStateException("Signed out.")
+        )
+
+        // When: each is stored and restored, as a failed transfer's is after a relaunch
+        val restored = listOf(credentials, identity).map {
+            StoredError.fromJson(StoredError.of(it).toJson())!!.toException()
+        }
+
+        // Then: the live errors keep their suggestions; the restored ones, which have no cause, don't point at one
+        credentials.recoverySuggestion shouldBe
+            "Check the credentials provider passed to AmplifyS3Client; the cause is the error it threw."
+        restored.map { it.recoverySuggestion } shouldBe listOf(
+            "Check the credentials provider passed to AmplifyS3Client.",
+            "Check the identityIdProvider passed to AmplifyS3Client."
+        )
+        restored.forEach {
+            it.shouldBeInstanceOf<AmplifyS3CredentialsException>()
+            it.cause.shouldBeNull()
+        }
     }
 
     @Test

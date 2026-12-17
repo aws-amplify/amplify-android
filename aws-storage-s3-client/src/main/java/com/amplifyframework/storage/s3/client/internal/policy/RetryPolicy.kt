@@ -1,0 +1,338 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License.
+ * A copy of the License is located at
+ *
+ *  http://aws.amazon.com/apache2.0
+ *
+ * or in the "license" file accompanying this file. This file is distributed
+ * on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing
+ * permissions and limitations under the License.
+ */
+package com.amplifyframework.storage.s3.client.internal.policy
+
+import aws.sdk.kotlin.runtime.ConfigurationException
+import aws.smithy.kotlin.runtime.auth.awscredentials.CredentialsProviderException
+import aws.smithy.kotlin.runtime.client.endpoints.EndpointProviderException
+import aws.smithy.kotlin.runtime.http.HttpErrorCode
+import aws.smithy.kotlin.runtime.http.HttpException
+import aws.smithy.kotlin.runtime.http.engine.HttpClientEngineClosedException
+import aws.smithy.kotlin.runtime.http.operation.ClientTimeoutException
+import aws.smithy.kotlin.runtime.identity.IdentityProviderException
+import com.amplifyframework.storage.s3.client.AmplifyS3ConfigurationException
+import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
+import com.amplifyframework.storage.s3.client.AmplifyS3Exception
+import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
+import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
+import com.amplifyframework.storage.s3.client.internal.errors.S3Action
+import com.amplifyframework.storage.s3.client.internal.errors.S3ErrorMapper
+import com.amplifyframework.storage.s3.client.internal.errors.S3ResponseDetails
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
+import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import java.io.FileNotFoundException
+import java.io.IOException
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.random.Random
+import kotlinx.coroutines.TimeoutCancellationException
+
+/**
+ * How a transfer request whose attempt failed is retried (§5.7, D42, D43). Each request, a single-part upload, a part,
+ * a download, a Create, a Complete, a ListParts, a HeadObject or an Abort, has its own [RetryBudget], which a resume
+ * resets. Every backoff is full jitter, a random time below its bound, drawn from [random]:
+ * - transient, and a counted failure with no response: 1 + 3 attempts, below `min(20 s, 0.5 s × 2^(n−1))`;
+ * - throttled: 1 + 6 attempts, below `min(20 s, 1 s × 2^(n−1))`, which reaches the cap: 51 s at most in all;
+ * - an expired session token: the first retried without a backoff and not counted, then transient;
+ * - clock skew: the first retried without a backoff and not counted, then permanent: S3's 403 is access denied;
+ * - with no response from an attempt that wasn't countable (G2): not counted, below `min(30 s, 1 s × 2^(n−1))`;
+ * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error.
+ * The download and multipart specials are classes their machines decide before asking; [decide] fails them.
+ */
+internal class RetryPolicy(private val random: Random) {
+    /**
+     * What to do after [failure], an attempt of a request for [action] that ended so, counting it in [budget].
+     * [countable] is the attempt's, from its epochs (G2); a failure with an S3 response counts whatever it is.
+     */
+    fun decide(
+        failure: AttemptOutcome.Failed,
+        action: S3Action,
+        countable: Boolean,
+        budget: RetryBudget
+    ): RetryDecision = when (classify(failure)) {
+        RetryClass.CLOCK_SKEW -> if (budget.clockSkewRetried) {
+            fail(failure, action)
+        } else {
+            budget.clockSkewRetried = true
+            RetryDecision.RetryNow
+        }
+        RetryClass.EXPIRED_CREDENTIALS -> if (budget.expiredCredentialsRetried) {
+            transient(failure, action, budget)
+        } else {
+            budget.expiredCredentialsRetried = true
+            RetryDecision.RetryNow
+        }
+        RetryClass.THROTTLED -> {
+            budget.throttled += 1
+            if (budget.throttled > THROTTLED_RETRIES) {
+                fail(failure, action)
+            } else {
+                RetryDecision.RetryAfter(jitter(throttledBound(budget.throttled)), counted = true)
+            }
+        }
+        // A deterministic defect spends a budget instead of retrying for 7 days (§5.5).
+        RetryClass.TRANSIENT, RetryClass.FOREIGN_CANCELLATION -> transient(failure, action, budget)
+        RetryClass.NO_RESPONSE, RetryClass.CREDENTIALS_UNREACHABLE -> if (countable) {
+            transient(failure, action, budget)
+        } else {
+            budget.uncounted += 1
+            RetryDecision.RetryAfter(jitter(uncountedBound(budget.uncounted)), counted = false)
+        }
+        RetryClass.CREDENTIALS, RetryClass.CONFIGURATION, RetryClass.PRECONDITION_FAILED,
+        RetryClass.RANGE_NOT_SATISFIABLE, RetryClass.NO_SUCH_UPLOAD, RetryClass.INVALID_PART, RetryClass.REFUSED,
+        RetryClass.LOCAL_FILE, RetryClass.UNKNOWN -> fail(failure, action)
+    }
+
+    private fun transient(failure: AttemptOutcome.Failed, action: S3Action, budget: RetryBudget): RetryDecision {
+        budget.transient += 1
+        if (budget.transient > TRANSIENT_RETRIES) return fail(failure, action)
+        return RetryDecision.RetryAfter(jitter(transientBound(budget.transient)), counted = true)
+    }
+
+    // Full jitter: a random time from 0 up to, not including, the bound.
+    private fun jitter(bound: Long): Long = (random.nextDouble() * bound).toLong()
+
+    private fun fail(failure: AttemptOutcome.Failed, action: S3Action) = RetryDecision.Fail(mapped(failure, action))
+
+    companion object {
+        /** Retries after counted transient failures: 1 + 3 attempts. */
+        const val TRANSIENT_RETRIES = 3
+
+        /** Retries after throttling: 1 + 6 attempts, whose bounds reach [MAXIMUM_DELAY]. */
+        const val THROTTLED_RETRIES = 6
+
+        /** The largest bound of a counted failure's backoff: 20 s. */
+        const val MAXIMUM_DELAY = 20_000_000_000L
+
+        /** The largest bound of an uncounted failure's backoff: 30 s. */
+        const val MAXIMUM_UNCOUNTED_DELAY = 30_000_000_000L
+
+        private const val TRANSIENT_BASE = 500_000_000L
+        private const val THROTTLED_BASE = 1_000_000_000L
+        private const val UNCOUNTED_BASE = 1_000_000_000L
+
+        // Past this many doublings every base is over its cap, and the shift could overflow.
+        private const val MAXIMUM_DOUBLINGS = 30
+
+        /** The bound, in nanoseconds, of the backoff after [failures] counted transient failures. */
+        fun transientBound(failures: Int): Long = bound(TRANSIENT_BASE, MAXIMUM_DELAY, failures)
+
+        /** The bound, in nanoseconds, of the backoff after [failures] throttled ones. */
+        fun throttledBound(failures: Int): Long = bound(THROTTLED_BASE, MAXIMUM_DELAY, failures)
+
+        /** The bound, in nanoseconds, of the backoff after [failures] uncounted ones. */
+        fun uncountedBound(failures: Int): Long = bound(UNCOUNTED_BASE, MAXIMUM_UNCOUNTED_DELAY, failures)
+
+        private fun bound(base: Long, cap: Long, failures: Int): Long {
+            val doublings = (failures - 1).coerceAtLeast(0)
+            return if (doublings > MAXIMUM_DOUBLINGS) cap else minOf(cap, base shl doublings)
+        }
+
+        /**
+         * What [failure] says about the next attempt, from codes read before anything is redacted, rendering nothing.
+         * §5.7's order, but for three: the app's credentials provider (step 2) comes first, as it wins in the mapper
+         * (D6); the engine's own errors (step 7's) and a foreign cancellation come next; and a `configureClient`
+         * provider, by type, before configuration (3). Then S3's response, by code then status (4), a missing file (5),
+         * a timeout or an I/O failure with no response (6), a closed engine (8), and the rest (9).
+         */
+        fun classify(failure: AttemptOutcome.Failed): RetryClass {
+            val error = failure.error
+            failure.providerFailure?.let { return credentials(it) }
+            return when {
+                error is AmplifyS3Exception -> own(error)
+                error is CancellationException || error is ForeignCancellation -> RetryClass.FOREIGN_CANCELLATION
+                // A provider that configureClient set, which no recorder sees: classified by its type (D6).
+                error is CredentialsProviderException || error is IdentityProviderException -> credentials(error)
+                error is ConfigurationException || error is EndpointProviderException -> RetryClass.CONFIGURATION
+                else -> S3ResponseDetails.of(error)?.let(::response) ?: withoutResponse(error)
+            }
+        }
+
+        /**
+         * [failure]'s error for the app: the mapper's for [action], the credentials provider's failure winning, as in
+         * the request APIs; the engine's own errors as they are.
+         */
+        fun mapped(failure: AttemptOutcome.Failed, action: S3Action): AmplifyS3Exception {
+            // The mapper rethrows a CancellationException, which here is never the caller's own.
+            val error = (failure.error as? CancellationException)?.let(::ForeignCancellation) ?: failure.error
+            return S3ErrorMapper.map(error, action, failure.providerFailure)
+        }
+
+        // A credentials provider that couldn't reach its service, an I/O failure, a timeout or a network error behind
+        // its failure, fails like a request with no response (step 2); its own cancellation is permanent.
+        private fun credentials(failure: Throwable): RetryClass {
+            val unreachable = failure.causeChain().any {
+                it is IOException ||
+                    it is ClientTimeoutException ||
+                    it is TimeoutCancellationException ||
+                    it.isNetworkHttpError()
+            }
+            return if (unreachable) RetryClass.CREDENTIALS_UNREACHABLE else RetryClass.CREDENTIALS
+        }
+
+        // What the engine itself made, such as a download sink it couldn't cut: permanent (§5.7 step 7).
+        private fun own(error: AmplifyS3Exception): RetryClass = when (error) {
+            is AmplifyS3LocalFileException -> RetryClass.LOCAL_FILE
+            is AmplifyS3ConfigurationException -> RetryClass.CONFIGURATION
+            is AmplifyS3CredentialsException -> RetryClass.CREDENTIALS
+            else -> RetryClass.UNKNOWN
+        }
+
+        // By S3's code, then by its status (§5.7 step 4).
+        private fun response(details: S3ResponseDetails): RetryClass {
+            val code = details.errorCode
+            return when {
+                code in clockSkewCodes -> RetryClass.CLOCK_SKEW
+                code in expiredCredentialsCodes && details.statusCode == 400 -> RetryClass.EXPIRED_CREDENTIALS
+                code in throttlingCodes -> RetryClass.THROTTLED
+                code in transientCodes -> RetryClass.TRANSIENT
+                code == "NoSuchUpload" -> RetryClass.NO_SUCH_UPLOAD
+                code == "InvalidPart" -> RetryClass.INVALID_PART
+                else -> when (details.statusCode) {
+                    429, 503 -> RetryClass.THROTTLED
+                    500, 502, 504 -> RetryClass.TRANSIENT
+                    412 -> RetryClass.PRECONDITION_FAILED
+                    416 -> RetryClass.RANGE_NOT_SATISFIABLE
+                    else -> RetryClass.REFUSED
+                }
+            }
+        }
+
+        // Steps 5, 6, 8 and 9: a file that vanished, a timeout or an I/O failure, the closed engine, and the rest.
+        private fun withoutResponse(error: Throwable): RetryClass {
+            val chain = error.causeChain()
+            return when {
+                chain.any { it is FileNotFoundException || it.javaClass.name == NO_SUCH_FILE } -> RetryClass.LOCAL_FILE
+                // An attempt or call timeout set in configureClient: the request got no whole response.
+                error is ClientTimeoutException -> RetryClass.NO_RESPONSE
+                chain.any { it is IOException } || error.isNetworkHttpError() -> RetryClass.NO_RESPONSE
+                error is HttpClientEngineClosedException -> RetryClass.CONFIGURATION
+                else -> RetryClass.UNKNOWN
+            }
+        }
+
+        // At most RedactedCause.MAX_DEPTH throwables of the cause chain, so a cycle ends.
+        private fun Throwable.causeChain() = generateSequence(this) { it.cause }.take(RedactedCause.MAX_DEPTH).toList()
+
+        // An engine failure with a network error code but no I/O cause, such as another engine's connect timeout.
+        private fun Throwable.isNetworkHttpError() = this is HttpException && errorCode != HttpErrorCode.SDK_UNKNOWN
+
+        private const val NO_SUCH_FILE = "java.nio.file.NoSuchFileException"
+
+        /** S3's codes for a request time too far from S3's: the SDK's skew interceptor learns the offset. */
+        private val clockSkewCodes = setOf("RequestTimeTooSkewed", "RequestExpired", "RequestInTheFuture")
+
+        /** S3's codes, with 400, for a session token that expired before the request was signed. */
+        private val expiredCredentialsCodes = setOf("ExpiredToken", "TokenRefreshRequired")
+
+        /** S3's and AWS's throttling codes. */
+        private val throttlingCodes = setOf(
+            "SlowDown",
+            "ServiceUnavailable",
+            "Throttling",
+            "ThrottlingException",
+            "RequestLimitExceeded",
+            "TooManyRequestsException"
+        )
+
+        /** S3's codes for a failure a later attempt may not hit. */
+        private val transientCodes = setOf("RequestTimeout", "InternalError", "OperationAborted")
+    }
+}
+
+/** What a failed attempt's error says about the next attempt (§5.7). */
+internal enum class RetryClass {
+    /** The app's credentials provider failed: permanent `credentials` (step 2). */
+    CREDENTIALS,
+
+    /**
+     * The credentials provider failed with an `IOException`, a timeout or a network error in its cause chain: as
+     * [NO_RESPONSE], then `credentials`.
+     */
+    CREDENTIALS_UNREACHABLE,
+
+    /** The SDK's configuration, an endpoint rule or a closed HTTP engine: permanent `configuration`. */
+    CONFIGURATION,
+
+    /** `RequestTimeTooSkewed`, `RequestExpired`, `RequestInTheFuture`: retried once at once, uncounted, then permanent. */
+    CLOCK_SKEW,
+
+    /** A 400 `ExpiredToken` or `TokenRefreshRequired`: retried once at once, uncounted, then transient. */
+    EXPIRED_CREDENTIALS,
+
+    /** 429, 503 and the throttling codes: 1 + 6 attempts. */
+    THROTTLED,
+
+    /** 500, 502, 504, `RequestTimeout`, `InternalError`, `OperationAborted`, a 200 carrying an error: 1 + 3. */
+    TRANSIENT,
+
+    /** 412: a download machine restarts once without its pin, then fails (§5.14). */
+    PRECONDITION_FAILED,
+
+    /** 416: a download machine restarts a resumed attempt (§5.14). */
+    RANGE_NOT_SATISFIABLE,
+
+    /** `NoSuchUpload`: the multipart machine confirms Complete's with HeadObject (§5.7). */
+    NO_SUCH_UPLOAD,
+
+    /** `InvalidPart`: the multipart machine lists the parts and retries Complete once (§5.7). */
+    INVALID_PART,
+
+    /** Any other S3 response, 403 `AccessDenied`, 404 and 400 among them: permanent. */
+    REFUSED,
+
+    /** A file the upload reads vanished, or the engine's own local file failed: permanent `localFile`. */
+    LOCAL_FILE,
+
+    /** No response: a network or TLS failure, a truncated body, a timeout; counted only when countable (G2). */
+    NO_RESPONSE,
+
+    /** A `CancellationException` the coordinator didn't cause: counted transient, then `unknown` (§5.5). */
+    FOREIGN_CANCELLATION,
+
+    /** Anything else: permanent `unknown`. */
+    UNKNOWN
+}
+
+/**
+ * One request's failures so far, which [RetryPolicy.decide] counts: a machine keeps one per request, copies it with
+ * its `deepCopy`, and starts a new one at a resume (D42).
+ */
+internal data class RetryBudget(
+    /** Counted transient failures, no-response and credentials-provider ones included. */
+    var transient: Int = 0,
+    /** Throttled failures. */
+    var throttled: Int = 0,
+    /** Failures with no response that weren't countable: they only lengthen the backoff. */
+    var uncounted: Int = 0,
+    /** Whether the one free retry after an expired session token is spent. */
+    var expiredCredentialsRetried: Boolean = false,
+    /** Whether the one free retry after clock skew is spent. */
+    var clockSkewRetried: Boolean = false
+)
+
+/** What to do after a request's attempt failed. */
+internal sealed interface RetryDecision {
+    /**
+     * Start the request again without a backoff: a data request wants its slot again (D45), a control request starts;
+     * the failure doesn't count.
+     */
+    data object RetryNow : RetryDecision
+
+    /** Send it again once [delay] nanoseconds have passed; [counted] says whether the failure spent the budget. */
+    data class RetryAfter(val delay: Long, val counted: Boolean) : RetryDecision
+
+    /** Fail the request with [error], the failed attempt's mapped error. */
+    data class Fail(val error: AmplifyS3Exception) : RetryDecision
+}

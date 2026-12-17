@@ -280,7 +280,9 @@ class TransferCoordinatorGuardTest {
         val upload = engine.submit(machine, machine.id)
         advanceUntilIdle()
 
-        // Then: the guard failed it without reading the broken machine, at its last published snapshot
+        // Then: its attempt was sent; the guard failed it without reading the broken machine, at its last published
+        // snapshot
+        engine.transport.calls.size shouldBe 1
         upload.handle.state shouldBe FAILED
         upload.handle.snapshot shouldBe S3TransferProgress(0, 100, FAILED)
     }
@@ -422,12 +424,10 @@ class TransferCoordinatorGuardTest {
                 broken = true
                 error("Broken at its progress.")
             }
-            return if (event ==
-                TransferEvent.Start
-            ) {
-                listOf(TransferAction.StartAttempt(tag, testPut()))
-            } else {
-                emptyList()
+            return when (event) {
+                TransferEvent.Start -> listOf(TransferAction.WantSlot(tag))
+                TransferEvent.SlotGranted(tag) -> listOf(TransferAction.StartAttempt(tag, testPut()))
+                else -> emptyList()
             }
         }
 
