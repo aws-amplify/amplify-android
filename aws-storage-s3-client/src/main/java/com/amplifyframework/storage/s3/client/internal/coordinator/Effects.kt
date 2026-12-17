@@ -25,6 +25,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
 import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
+import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
@@ -33,6 +34,8 @@ import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
 import com.amplifyframework.storage.s3.client.internal.transport.OffsetSink
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
+import com.amplifyframework.storage.s3.client.internal.work.HoldAnswer
+import com.amplifyframework.storage.s3.client.internal.work.HoldScheduler
 import java.io.File
 import java.io.IOException
 import java.util.TreeMap
@@ -98,6 +101,12 @@ internal sealed interface EffectRequest {
         override val endsWithTransfer: Boolean
             get() = false
     }
+
+    /** Query [token] of [scope]'s hold work through [holds], single-flight (§5.9). */
+    data class HoldQuery(val token: Long, val scope: ScopeKey, val holds: HoldScheduler) : EffectRequest
+
+    /** WorkManager's `getInstance` through [holds], which keeps its first success (§5.9). */
+    data class ProbeWorkManager(val holds: HoldScheduler) : EffectRequest
 }
 
 /** What an effect came back with: [Cancelled] when its job was cancelled before it had a result, started or not. */
@@ -129,6 +138,11 @@ internal sealed interface EffectOutcome {
 
     /** The abort failed; [error] is the transport's, as thrown. */
     data class AbortFailed(val error: Throwable) : EffectOutcome
+
+    data class HoldQueried(val answer: HoldAnswer) : EffectOutcome
+
+    /** [failure] is null when WorkManager can be had, or isn't needed in this process, where its workers don't run. */
+    data class WorkManagerProbed(val failure: Throwable?) : EffectOutcome
 }
 
 /**
@@ -148,6 +162,8 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
             EffectOutcome.Deleted
         }
         is EffectRequest.Abort -> abort(request)
+        is EffectRequest.HoldQuery -> EffectOutcome.HoldQueried(request.holds.query(request.scope))
+        is EffectRequest.ProbeWorkManager -> EffectOutcome.WorkManagerProbed(request.holds.probe())
         // Its refusals are local-file errors, which name no path.
         is EffectRequest.Inspect -> EffectOutcome.Inspected(request.inspector.inspect(request.file))
         // Filled by the PRs that first ask for them: downloadFile and uploadData.

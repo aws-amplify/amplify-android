@@ -47,8 +47,10 @@ dependencies {
     implementation(project(":foundation-bridge"))
     implementation(libs.kotlin.serializationJson)
     implementation(libs.androidx.sqlite.bundled)
+    implementation(libs.androidx.workmanager)
 
-    // testImplementation: JVM unit tests; Robolectric for the tests that build an SDK client or need a real Context.
+    // testImplementation: JVM unit tests; Robolectric for the tests that build an SDK client, need a real Context or run
+    // WorkManager, through work-testing.
     testImplementation(libs.bundles.test.unit)
     testImplementation(libs.bundles.test.unit.android)
     testImplementation(libs.test.kotlin.reflection)
@@ -57,6 +59,7 @@ dependencies {
     testImplementation(libs.androidx.sqlite.jvm)
     // The transport's wire tests: the SDK's own OkHttp engine against a server on 127.0.0.1.
     testImplementation(libs.test.mockwebserver)
+    testImplementation(libs.test.androidx.workmanager)
     testImplementation(project(":testutils"))
 
     // androidTestImplementation: device tests only, so the published module never depends on :core.

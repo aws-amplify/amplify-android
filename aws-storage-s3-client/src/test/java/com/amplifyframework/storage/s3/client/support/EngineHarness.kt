@@ -14,6 +14,7 @@
  */
 package com.amplifyframework.storage.s3.client.support
 
+import androidx.work.ExistingWorkPolicy
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3CancelledException
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
@@ -34,6 +35,7 @@ import com.amplifyframework.storage.s3.client.internal.coordinator.EffectOutcome
 import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
 import com.amplifyframework.storage.s3.client.internal.coordinator.EngineDispatchers
 import com.amplifyframework.storage.s3.client.internal.coordinator.EngineEnvironment
+import com.amplifyframework.storage.s3.client.internal.coordinator.GateMonitors
 import com.amplifyframework.storage.s3.client.internal.coordinator.HandleRef
 import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
 import com.amplifyframework.storage.s3.client.internal.coordinator.TransferCoordinator
@@ -58,17 +60,21 @@ import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
+import com.amplifyframework.storage.s3.client.internal.work.HoldScheduler
 import io.kotest.assertions.withClue
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.shouldBe
 import io.mockk.mockk
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestResult
@@ -99,9 +105,12 @@ internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = Servi
  * fake transport, the JVM's file inspector unless a test passes its own, [stores] (a recording one for every scope
  * unless a test passes its own, given the writer's lane), a manual release queue per coordinator, timed as the GC's
  * when [timedReleases], a clock on virtual time, the jitter of [random], seeded unless a test passes its own,
- * coordinators that start from [gate], a machine log, [logger], and effects that run as [runEffect] does, the real
- * bodies unless a test answers one itself. Nothing runs until the test advances the scheduler.
+ * coordinators that start from [gate] unless a test passes its own [monitors], a machine log, [logger], and effects
+ * that run as [runEffect] does, the real bodies unless a test answers one itself. With [holds] it keeps its hold
+ * through a [FakeHoldScheduler] over [work], and with [workManager] through that real WorkManager scheduler; else it
+ * keeps none, as the tests of PRs before the hold expect. Nothing runs until the test advances the scheduler.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 internal class EngineHarness(
     scheduler: TestCoroutineScheduler,
     val store: RecordingTransferStore = RecordingTransferStore(),
@@ -111,7 +120,12 @@ internal class EngineHarness(
     random: Random = Random(17),
     gate: () -> RunGate = { RunGate.UNMONITORED },
     timedReleases: Boolean = false,
-    inspector: FileInspector = JvmFileInspector
+    inspector: FileInspector = JvmFileInspector,
+    monitors: GateMonitors? = null,
+    holds: Boolean = false,
+    work: FakeWorkDatabase = FakeWorkDatabase { EPOCH_MS + scheduler.currentTime },
+    /** A real WorkManager scheduler in place of the fake, for the tests that run WorkManager itself. */
+    workManager: HoldScheduler? = null
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
@@ -123,12 +137,20 @@ internal class EngineHarness(
     /** The release queues the runtime gave its coordinators, one each, oldest first. */
     val releaseQueues = CopyOnWriteArrayList<ManualReleaseQueue>()
 
+    /** The fake WorkManager the engine keeps its hold through; null for an engine that keeps none. */
+    val holds: FakeHoldScheduler? =
+        if (holds) FakeHoldScheduler(work, CoroutineScope(SupervisorJob() + dispatcher)) { runtime } else null
+
+    // Real WorkManager's scheduler, if a test passes one, counting the enqueues made off the pump (G6).
+    private val realHolds: PumpCheckedScheduler? = workManager?.let(::PumpCheckedScheduler)
+
     val environment = EngineEnvironment(
         dispatchers = EngineDispatchers(io = dispatcher, default = dispatcher, wake = dispatcher),
         delivery = delivery,
         clock = clock,
         random = random,
-        gate = gate,
+        monitors = monitors ?: GateMonitors.fixed(gate),
+        holds = realHolds ?: this.holds,
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
         transports = { transport },
@@ -193,6 +215,37 @@ internal class EngineHarness(
     /** Releases transfer [id]'s operation as a collection would, in the queue of the coordinator that tracks it. */
     fun release(id: TransferId) = releaseQueues.forEach { it.release(id) }
 
+    /**
+     * What every engine test checks once its runtime has stopped: no machine call ran off its pump (§7 rule 4), no
+     * transport call was unscripted, and every hold enqueue, to the fake WorkManager or a real one, was made on the
+     * pump (G6).
+     */
+    fun checkEnd() {
+        withClue("machine calls off the pump") { log.offPumpCount shouldBe 0 }
+        withClue("unscripted transport calls") { transport.unscripted.shouldBeEmpty() }
+        withClue("hold enqueues off the pump") {
+            holds?.enqueues.orEmpty().filterNot { it.onPump }.shouldBeEmpty()
+            (realHolds?.offPump?.get() ?: 0) shouldBe 0
+        }
+    }
+
+    /**
+     * Runs [body], then stops the runtime and checks its end. A body that fails releases the store's holds and kills
+     * the runtime instead, so a store call it left held, shielded or not, can't hide the failure.
+     */
+    suspend fun running(body: suspend (EngineHarness) -> Unit) {
+        try {
+            body(this)
+        } catch (e: Throwable) {
+            // Released first: the kill closes the store, and a close held at a gate the body left shut would never end.
+            store.release()
+            runtime.killForTests()
+            throw e
+        }
+        runtime.shutdownForTests()
+        checkEnd()
+    }
+
     companion object {
         val WAITING = S3TransferProgress(0, 100, S3TransferState.WAITING)
     }
@@ -200,9 +253,9 @@ internal class EngineHarness(
 
 /**
  * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, its sources inspected by
- * [inspector], bounded at [timeout] (D67), then stops the engine's runtime and checks what every engine test must: no
- * machine call ran off its pump (§7 rule 4), and no transport call was unscripted. A body that fails releases the
- * store's holds and kills the runtime instead, so a store call it left held, shielded or not, can't hide the failure.
+ * [inspector], its coordinators hearing [monitors] if a test passes them, bounded at [timeout] (D67), then stops the
+ * engine's runtime and checks what every engine test must ([EngineHarness.checkEnd]); a body that fails kills the
+ * runtime instead ([EngineHarness.running]).
  */
 internal fun engineTest(
     store: RecordingTransferStore = RecordingTransferStore(),
@@ -213,6 +266,8 @@ internal fun engineTest(
     gate: () -> RunGate = { RunGate.UNMONITORED },
     timedReleases: Boolean = false,
     inspector: FileInspector = JvmFileInspector,
+    holds: Boolean = false,
+    monitors: GateMonitors? = null,
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = timeout) {
     val engine = EngineHarness(
@@ -223,19 +278,21 @@ internal fun engineTest(
         random = random,
         gate = gate,
         timedReleases = timedReleases,
-        inspector = inspector
+        inspector = inspector,
+        monitors = monitors,
+        holds = holds
     )
-    try {
-        body(engine)
-    } catch (e: Throwable) {
-        // Released first: the kill closes the store, and a close held at a gate the body left shut would never end.
-        engine.store.release()
-        engine.runtime.killForTests()
-        throw e
+    engine.running { body(it) }
+}
+
+/** [delegate], a real WorkManager scheduler, counting the enqueues made off a coordinator's pump (G6). */
+private class PumpCheckedScheduler(private val delegate: HoldScheduler) : HoldScheduler by delegate {
+    val offPump = AtomicInteger()
+
+    override fun enqueue(scope: ScopeKey, policy: ExistingWorkPolicy, expedited: Boolean, done: (Throwable?) -> Unit) {
+        if (!PumpDispatcher.isCurrent) offPump.incrementAndGet()
+        delegate.enqueue(scope, policy, expedited, done)
     }
-    engine.runtime.shutdownForTests()
-    withClue("machine calls off the pump") { engine.log.offPumpCount shouldBe 0 }
-    withClue("unscripted transport calls") { engine.transport.unscripted.shouldBeEmpty() }
 }
 
 /** A submitted test transfer: its handle and operation, which the test holds. */

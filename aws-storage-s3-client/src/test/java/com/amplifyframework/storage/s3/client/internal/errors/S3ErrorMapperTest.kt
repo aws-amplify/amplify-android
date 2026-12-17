@@ -1031,7 +1031,8 @@ class S3ErrorMapperTest {
         runTest(timeout = 60.seconds) {
             // Given: the chains spikes J2, J3 and S10 measured (gate 4.8): bodies cut short, h2's length check, a
             // stale chunked upload and a broken pipe; on ART, a host lookup, refused connections, a connect timeout, a
-            // handshake closed early and a reset; untrusted and expired certificates; and a certificate for another
+            // handshake closed early and a reset, and spikes S2's and S8's aborted sockets and connect and Okio's
+            // timeouts after a freeze (gate 0c); untrusted and expired certificates; and a certificate for another
             // host, which no device clock can cause, so its suggestion leaves the clock out (gate 4.7); and OkHttp's
             // other peer failures under a pinner: no pin matched, and an untrusted chain that Android's chain cleaner
             // wraps in the same SSLPeerUnverifiedException, which is still an untrusted certificate

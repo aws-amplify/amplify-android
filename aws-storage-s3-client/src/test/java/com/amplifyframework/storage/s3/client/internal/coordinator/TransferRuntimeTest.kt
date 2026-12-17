@@ -19,11 +19,13 @@ import androidx.sqlite.execSQL
 import com.amplifyframework.foundation.logging.LogLevel
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.S3TransferState.FAILED
+import com.amplifyframework.storage.s3.client.internal.monitor.PlatformMonitors
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.InMemoryTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
 import com.amplifyframework.storage.s3.client.internal.store.StoreMode
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
+import com.amplifyframework.storage.s3.client.internal.work.WorkManagerHoldScheduler
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
 import com.amplifyframework.storage.s3.client.support.ForkedLock
@@ -89,6 +91,23 @@ class TransferRuntimeTest {
         runtime.shutdownForTests()
 
         // Then: nothing was asked of it, so no file and no WorkManager call
+        confirmVerified(context)
+    }
+
+    @Test
+    fun `the process's environment hears the platform's monitors, from a closed gate, and holds through WorkManager`() {
+        // Given: a context that answers nothing
+        val context = mockk<Context>()
+
+        // When: the process's environment is built over it
+        val environment = EngineEnvironment.production(context)
+
+        // Then: its coordinators hear the platform's monitors, whose gate is closed until their first reads, and
+        // keep their hold through WorkManager, reading nothing yet
+        val monitors = environment.monitors.shouldBeInstanceOf<PlatformMonitors>()
+        monitors.gate.isOpen shouldBe false
+        monitors.gate.grant.known shouldBe false
+        environment.holds.shouldBeInstanceOf<WorkManagerHoldScheduler>()
         confirmVerified(context)
     }
 
@@ -203,6 +222,7 @@ class TransferRuntimeTest {
             error.shouldBeInstanceOf<AmplifyS3UnknownException>().message shouldBe
                 "The transfer could not start because this bucket's transfers have stopped."
             shouldThrow<IllegalStateException> { engine.runtime.registry.coordinator(videos) }
+            engine.checkEnd()
         }
 
     @Test

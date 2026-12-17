@@ -16,18 +16,32 @@ package com.amplifyframework.storage.s3.client.internal.policy
 
 /**
  * Whether the process may make network requests (§5.8): it is [visible], with a started activity or an importance of
- * 100, 125 (its own foreground service) or 200, or some coordinator has a hold run attached. [epoch] grows at each
- * loss of either, never at a gain.
+ * 100, 125 (its own foreground service) or 200, or [holdAttached], some coordinator has a hold run attached that is
+ * job-backed, any below API 31. [epoch] grows at each loss of either, never at a gain. [activityStarted] says whether
+ * an activity is started: visibility without one rests on the importance alone, which an FGS changes with no callback.
+ * [known] is false until the monitor's first read or started activity, so an unread process isn't taken for a hidden
+ * one.
  */
-internal data class GrantState(val visible: Boolean, val holdAttached: Boolean, val epoch: Long) {
+internal data class GrantState(
+    val visible: Boolean,
+    val holdAttached: Boolean,
+    val epoch: Long,
+    val activityStarted: Boolean = visible,
+    val known: Boolean = true
+) {
     /** Some grant holds, so a request may start (rule 1). */
     val isGranted: Boolean
         get() = visible || holdAttached
 
     /** The state once visibility is [visible] and hold attachment [holdAttached]: a loss of either grows the epoch. */
-    fun then(visible: Boolean, holdAttached: Boolean): GrantState {
+    fun then(
+        visible: Boolean,
+        holdAttached: Boolean,
+        activityStarted: Boolean = visible,
+        known: Boolean = this.known
+    ): GrantState {
         val lost = (this.visible && !visible) || (this.holdAttached && !holdAttached)
-        return GrantState(visible, holdAttached, if (lost) epoch + 1 else epoch)
+        return GrantState(visible, holdAttached, if (lost) epoch + 1 else epoch, activityStarted, known)
     }
 }
 
@@ -72,8 +86,9 @@ internal data class RunGate(val grant: GrantState, val network: NetworkState) {
 
     companion object {
         /**
-         * What a coordinator assumes until the platform's monitors post the grant and the network: a visible process
-         * on a usable network, so attempts start and their failures count as in the foreground.
+         * The gate of a coordinator with no platform monitor, as a test's fixed gate gives: a visible process on a
+         * usable network, so attempts start and their failures count as in the foreground. Production starts from the
+         * platform monitors' state, closed until their first reads.
          */
         val UNMONITORED = RunGate(
             GrantState(visible = true, holdAttached = false, epoch = 0),

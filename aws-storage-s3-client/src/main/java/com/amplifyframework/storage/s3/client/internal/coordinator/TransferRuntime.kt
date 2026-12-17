@@ -28,8 +28,10 @@ internal class TransferRuntime(val environment: EngineEnvironment) {
     /** Each scope's coordinator and registered client contexts. */
     val registry: CoordinatorRegistry<TransferCoordinator> = CoordinatorRegistry(build = ::build)
 
-    // Lock-only, under the registry's lock; the coordinator reads the registry's contexts later, from its pump.
+    // Lock-only, under the registry's lock; the coordinator reads the registry's contexts later, from its pump. It hears
+    // the monitors from here on, starting with their state now, so no change between its build and this is lost.
     private fun build(scope: ScopeKey) = TransferCoordinator(scope, environment) { registry.contexts(scope) }
+        .also(environment.monitors::subscribe)
 
     /**
      * Stops every coordinator for good, as tests do after each test: queued writes and pending deletes are done, stores

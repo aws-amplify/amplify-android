@@ -27,11 +27,12 @@ import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
 import com.amplifyframework.storage.s3.client.internal.store.StoredTransfer
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
+import com.amplifyframework.storage.s3.client.internal.work.HoldRun
 import kotlinx.coroutines.CompletableDeferred
 
 /**
- * Everything that reaches a coordinator: its pump applies each in inbox order, one at a time. The hold's inputs come
- * with the hold work, and `listTransfers`' with that API.
+ * Everything that reaches a coordinator: its pump applies each in inbox order, one at a time. A hold query's answer is
+ * its effect's outcome; `listTransfers`' inputs come with that API.
  */
 internal sealed interface CoordinatorInput {
     /** A transfer API's new transfer. */
@@ -72,6 +73,24 @@ internal sealed interface CoordinatorInput {
 
     /** The process's default network changed (§5.8). */
     data class Network(val state: NetworkState) : CoordinatorInput
+
+    /** A run of the scope's hold work started and attached (§5.9). */
+    data class HoldAttached(val run: HoldRun) : CoordinatorInput
+
+    /**
+     * [run] ended: [stopped] by WorkManager, with the stop's reason on API 31+; [retried]; or [cancelled] by a
+     * cancellation that isn't a stop.
+     */
+    data class HoldDetached(
+        val run: HoldRun,
+        val stopped: Boolean,
+        val retried: Boolean,
+        val cancelled: Boolean,
+        val stopReason: Int?
+    ) : CoordinatorInput
+
+    /** Enqueue [token]'s operation ended, with its [failure] or null. */
+    data class WorkOp(val token: Long, val failure: Throwable?) : CoordinatorInput
 
     /** Completes [done] once every write queued before it is acknowledged: `quiesce()`. */
     data class Barrier(val done: CompletableDeferred<Unit>) : CoordinatorInput

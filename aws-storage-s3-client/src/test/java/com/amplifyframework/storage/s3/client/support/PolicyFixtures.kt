@@ -148,7 +148,10 @@ internal fun measuredBodyFailures(): List<Throwable> = listOf(
     HttpException(SocketException("Broken pipe"), retryable = true)
 )
 
-/** Spike S10's chains on ART (API 24-36), with stand-ins for the platform's leaves that aren't I/O errors. */
+/**
+ * Spike S10's chains on ART (API 24-36), and spikes S2's and S8's after a network cut or a freeze (API 34-36, gate 0c
+ * §3 item 7), with stand-ins for the platform's leaves that aren't I/O errors.
+ */
 internal object DeviceFailures {
     val unknownHost = HttpException(
         UnknownHostException(
@@ -221,6 +224,38 @@ internal object DeviceFailures {
 
     val reset = HttpException(SocketException("Connection reset"), retryable = true)
 
+    /** S2: a socket open at Android 15's network cut (`s2-api35-previous-logcat.txt`). */
+    val connectionAbort = HttpException(SocketException("Software caused connection abort"), retryable = true)
+
+    /** S2: a connect in progress at the cut (`s2-api35-cached-logcat.txt`). */
+    val connectAborted = HttpException(
+        ConnectException("Failed to connect to /10.0.2.2:18780").apply {
+            initCause(
+                ConnectException(
+                    "failed to connect to /10.0.2.2 (port 18780) from /10.0.2.16 (port 53040) after 2000ms: " +
+                        "isConnected failed: ECONNABORTED (Software caused connection abort)"
+                ).apply {
+                    initCause(ErrnoStandIn("isConnected failed: ECONNABORTED (Software caused connection abort)"))
+                }
+            )
+        },
+        retryable = true
+    )
+
+    /** S8: Okio's timeout at a thaw, over the socket it closed (`s8-api35-1m-forced-logcat.txt`). */
+    val thawTimeout = HttpException(
+        SocketTimeoutException("timeout").apply { initCause(SocketException("Socket closed")) },
+        HttpErrorCode.SOCKET_TIMEOUT,
+        true
+    )
+
+    /** S8: the same timeout over the cut's abort (`s8-api35-1m-forced-logcat.txt`). */
+    val thawTimeoutAborted = HttpException(
+        SocketTimeoutException("timeout").apply { initCause(SocketException("Software caused connection abort")) },
+        HttpErrorCode.SOCKET_TIMEOUT,
+        true
+    )
+
     val hostnameMismatch = HttpException(
         SSLPeerUnverifiedException(
             "Hostname 10.0.2.2 not verified: certificate: sha256/0Abc=, DN: CN=wrong.invalid, " +
@@ -230,7 +265,17 @@ internal object DeviceFailures {
     )
 
     /** Every chain but the host lookup, the hostname mismatch and the untrusted chains, which get texts of their own. */
-    val network = listOf(refused, refusedOnApi24, connectTimeout, handshakeClosed, reset)
+    val network = listOf(
+        refused,
+        refusedOnApi24,
+        connectTimeout,
+        handshakeClosed,
+        reset,
+        connectionAbort,
+        connectAborted,
+        thawTimeout,
+        thawTimeoutAborted
+    )
 }
 
 /**

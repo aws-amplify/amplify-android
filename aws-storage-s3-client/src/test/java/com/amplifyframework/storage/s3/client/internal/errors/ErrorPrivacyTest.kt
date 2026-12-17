@@ -143,10 +143,10 @@ import org.robolectric.RobolectricTestRunner
 
 /**
  * The privacy suite (D25): for every error source in [sources], SDK calls, path resolution, bucket resolution,
- * getUrl, the transfer store, the coordinator and its retry policy, no key, identity ID, presigned-URL parameter,
- * local path or foreign message reaches an error's message, recovery suggestion, `toString()` or stack trace, except
- * that the app's own provider's throwable stays the cause, so the stack trace, and only the stack trace, prints its
- * message as the provider wrote it (D25 (2)). A PR that adds an error source adds its rows to [sources].
+ * getUrl, the transfer store, the coordinator, its retry policy and its hold, no key, identity ID, presigned-URL
+ * parameter, local path or foreign message reaches an error's message, recovery suggestion, `toString()` or stack
+ * trace, except that the app's own provider's throwable stays the cause, so the stack trace, and only the stack trace,
+ * prints its message as the provider wrote it (D25 (2)). A PR that adds an error source adds its rows to [sources].
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -403,7 +403,7 @@ class ErrorPrivacyTest {
     }
 
     // What a transfer the coordinator fails ends with: [submit] submits it on an engine of its own, on a scheduler this
-    // drives, after the coordinator stops when [stopped]. The engine stops afterwards.
+    // drives, after the coordinator stops when [stopped]. The engine stops afterwards, and its end is checked.
     private suspend fun transferFailure(
         stopped: Boolean = false,
         submit: (EngineHarness) -> Submitted
@@ -421,6 +421,7 @@ class ErrorPrivacyTest {
         val error = submitted.operation.result().shouldBeFailure().error
         stop()
         scheduler.advanceUntilIdle()
+        engine.checkEnd()
         return error
     }
 
@@ -1123,8 +1124,31 @@ class ErrorPrivacyTest {
         },
         Source("a content type outside printable ASCII", null, cause = Cause.NONE, given = { listOf(contentType) }) {
             checkNotNull(UploadHeaders.failure(emptyMap(), contentType))
+        },
+        // The hold: a saved transfer in a process whose WorkManager can't be had, its getInstance failing as a
+        // damaged work database would, naming the database's path.
+        Source("a saved transfer whose WorkManager can't be had, the error naming a path", "Cannot open") {
+            holdFailure(IllegalStateException("Cannot open $localPath/no_backup/androidx.work.workdb"))
         }
     )
+
+    // What a saved transfer of the private key fails with when the hold's WorkManager can't be had: [error] is what
+    // its getInstance threw. The engine stops afterwards, and its end is checked.
+    private suspend fun holdFailure(error: Throwable): AmplifyS3Exception {
+        val scheduler = TestCoroutineScheduler()
+        val engine = EngineHarness(scheduler, holds = true)
+        checkNotNull(engine.holds).unavailable = error
+        val submitted = engine.submit(
+            TestTransferMachine(engine.log, key = key, persists = true, startsAttempt = false),
+            persisted = true
+        )
+        scheduler.advanceUntilIdle()
+        val failure = submitted.operation.result().shouldBeFailure().error
+        CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
+        scheduler.advanceUntilIdle()
+        engine.checkEnd()
+        return failure
+    }
 
     // What the retry policy fails a transfer's request for [action] with once [failure], each attempt's, counted, has
     // spent the request's budget.

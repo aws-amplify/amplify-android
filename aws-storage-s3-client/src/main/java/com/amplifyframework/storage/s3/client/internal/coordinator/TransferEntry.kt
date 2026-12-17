@@ -117,6 +117,9 @@ internal class TransferEntry(
     /** Whether an uncounted failure of it has been logged, which happens once per transfer (D43). */
     var loggedUncounted = false
 
+    /** Whether the coordinator counts it runnable for the hold (§5.9): unfinished, and not shown paused. */
+    var holdRunnable = false
+
     /** Whether its last write was its terminal record, after which it writes nothing but its delivery. */
     val wroteTerminal: Boolean
         get() = record?.isTerminal == true

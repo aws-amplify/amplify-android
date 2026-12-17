@@ -18,33 +18,47 @@ import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import java.io.File
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestCoroutineScheduler
 
 /**
- * The process-death harness's core (§7 rule 6): "processes" that are runtimes over one store [directory], each with
- * real SQLite stores and an engine of its own on [scheduler]. A test kills one at any input boundary, as a process
- * death would: nothing queued is applied or written, the connection closes and the scope's lock is released, before
- * the next starts. The hold PR adds WorkManager's database, and recovery the warm start and the hold run.
+ * The process-death harness's core (§7 rule 6): "processes" that are runtimes over one store [directory] and one
+ * WorkManager database, [work], each with real SQLite stores, a fake WorkManager over [work] and an engine of its own
+ * on [scheduler]. A test kills one at any input boundary, as a process death would: nothing queued is applied or
+ * written, its hold runs end reporting nothing, the connection closes and the scope's lock is released, and
+ * WorkManager's next start finds RUNNING work ENQUEUED, before the next process starts. Recovery adds the warm start.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 internal class ProcessDeathHarness(private val directory: File, private val scheduler: TestCoroutineScheduler) {
     private val running = mutableListOf<EngineHarness>()
 
+    /** WorkManager's database, which outlives every process. */
+    val work = FakeWorkDatabase { EPOCH_MS + scheduler.currentTime }
+
     /** Starts the next process: an engine whose stores are the scope's SQLite files in the directory. */
     fun start(): EngineHarness {
-        val engine = EngineHarness(scheduler, stores = { scope, lane -> store(scope, lane) })
+        val engine = EngineHarness(scheduler, stores = { scope, lane -> store(scope, lane) }, holds = true, work = work)
         running += engine
         return engine
     }
 
-    /** Kills [process], which never runs again. */
+    /** Kills [process], which never runs again, and checks its end as every engine test's is. */
     suspend fun kill(process: EngineHarness) {
-        running -= process
-        process.runtime.killForTests()
+        stop(process)
+        process.checkEnd()
     }
 
-    /** Kills every process still running, for a test's end, so no lock outlives it in this JVM. */
+    /** Kills every process still running, for a test's end, so no lock outlives it in this JVM, then checks each. */
     suspend fun killAll() {
-        running.toList().forEach { kill(it) }
+        val processes = running.toList()
+        processes.forEach { stop(it) }
+        processes.forEach { it.checkEnd() }
+    }
+
+    private suspend fun stop(process: EngineHarness) {
+        running -= process
+        process.holds?.die()
+        process.runtime.killForTests()
     }
 
     /** Where [scope]'s files are. */

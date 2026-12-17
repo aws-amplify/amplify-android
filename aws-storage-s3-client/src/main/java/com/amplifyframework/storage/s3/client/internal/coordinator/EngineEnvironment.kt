@@ -23,6 +23,7 @@ import com.amplifyframework.storage.s3.client.internal.ReleaseQueue
 import com.amplifyframework.storage.s3.client.internal.TransferDelivery
 import com.amplifyframework.storage.s3.client.internal.client.EngineClock
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.monitor.PlatformMonitors
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.policy.RunGate
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
@@ -32,6 +33,8 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocati
 import com.amplifyframework.storage.s3.client.internal.transport.AndroidFileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
+import com.amplifyframework.storage.s3.client.internal.work.HoldScheduler
+import com.amplifyframework.storage.s3.client.internal.work.WorkManagerHoldScheduler
 import java.io.File
 import kotlin.random.Random
 import kotlinx.coroutines.CoroutineDispatcher
@@ -52,10 +55,12 @@ internal class EngineEnvironment(
      */
     val random: Random = Random.Default,
     /**
-     * The run gate a coordinator starts from when it is built, read lock-only; the platform's monitors then post each
-     * change to every coordinator. Until they exist, a visible process on a usable network.
+     * Where coordinators hear the run gate: the gate each starts from, read lock-only when it is built, then each
+     * change in order. Tests default to a visible process on a usable network, which they change by posting.
      */
-    val gate: () -> RunGate = { RunGate.UNMONITORED },
+    val monitors: GateMonitors = GateMonitors.fixed { RunGate.UNMONITORED },
+    /** The process's WorkManager for the hold work; null for a test engine that keeps no hold (§5.9). */
+    val holds: HoldScheduler? = null,
     logger: Logger = AmplifyLogging.logger<AmplifyS3Client>(),
     /**
      * A scope's store, given the writer's lane, so the writer's calls don't switch threads; it opens nothing yet, and
@@ -83,7 +88,11 @@ internal class EngineEnvironment(
     val retryPolicy = RetryPolicy(random)
 
     companion object {
-        /** The process's environment: each scope's store and files in [baseDirectory], else in `noBackupFilesDir`. */
+        /**
+         * The process's environment: each scope's store and files in [baseDirectory], else in `noBackupFilesDir`; the
+         * platform's grant and network monitors, which start at a coordinator's first work; and WorkManager for the
+         * hold work. Building it reads nothing from [appContext].
+         */
         fun production(
             appContext: Context,
             baseDirectory: File? = null,
@@ -94,6 +103,8 @@ internal class EngineEnvironment(
             val guarded = GuardedLogger.of(logger)
             return EngineEnvironment(
                 clock = clock,
+                monitors = PlatformMonitors.create(appContext, guarded),
+                holds = WorkManagerHoldScheduler(appContext, guarded),
                 logger = guarded,
                 stores = { scope, lane ->
                     SQLiteTransferStore.create(appContext, baseDirectory, scope, lane, clock, guarded)

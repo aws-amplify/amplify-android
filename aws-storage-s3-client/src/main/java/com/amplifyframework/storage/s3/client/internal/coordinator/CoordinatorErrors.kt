@@ -14,6 +14,7 @@
  */
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
+import com.amplifyframework.storage.s3.client.AmplifyS3ConfigurationException
 import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
@@ -68,5 +69,13 @@ internal object CoordinatorErrors {
     fun mismatchedResult() = AmplifyS3UnknownException(
         "The transfer finished with a result of another kind.",
         "Start the transfer again; if this happens again, report it."
+    )
+
+    /** A persisted transfer refused before it started, since WorkManager's `getInstance` threw [error] (D53, Q23). */
+    fun workManagerUnavailable(error: Throwable) = AmplifyS3ConfigurationException(
+        "WorkManager is not initialized: saved transfers can't continue in the background without it.",
+        "Let WorkManager's initializer run, or call WorkManager.initialize in Application.onCreate, or implement " +
+            "Configuration.Provider in your Application; then start the transfer again.",
+        RedactedCause(error)
     )
 }
