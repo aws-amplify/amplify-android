@@ -148,13 +148,20 @@ class RetryClassificationTest {
             Triple(S3Call.PUT, xml(400, "ExpiredToken"), RetryClass.EXPIRED_CREDENTIALS),
             Triple(S3Call.GET, xml(400, "TokenRefreshRequired"), RetryClass.EXPIRED_CREDENTIALS),
             Triple(S3Call.GET, xml(403, "ExpiredToken"), RetryClass.REFUSED),
+            // Swift's rows "429", "408", "503", "503 SlowDown", "503 ServiceUnavailable" and "400 Throttling"
+            // (RetryPolicyTests.swift:53-63): throttling is a 429, SlowDown or Throttling, and a 408 or a 503 with
+            // another code or none is transient
             Triple(S3Call.HEAD, s3Response(429), RetryClass.THROTTLED),
-            Triple(S3Call.HEAD, s3Response(503), RetryClass.THROTTLED),
+            Triple(S3Call.GET, s3Response(408), RetryClass.TRANSIENT),
+            Triple(S3Call.HEAD, s3Response(503), RetryClass.TRANSIENT),
             Triple(S3Call.GET, xml(503, "SlowDown"), RetryClass.THROTTLED),
-            Triple(S3Call.GET, xml(503, "ServiceUnavailable"), RetryClass.THROTTLED),
+            Triple(S3Call.GET, xml(503, "ServiceUnavailable"), RetryClass.TRANSIENT),
             Triple(S3Call.GET, xml(400, "Throttling"), RetryClass.THROTTLED),
-            Triple(S3Call.GET, xml(400, "ThrottlingException"), RetryClass.THROTTLED),
-            Triple(S3Call.GET, xml(400, "RequestLimitExceeded"), RetryClass.THROTTLED),
+            // A 429 is throttling whatever its code, checked before the transient codes, as Swift checks it
+            Triple(S3Call.GET, xml(429, "InternalError"), RetryClass.THROTTLED),
+            // Codes S3 doesn't send, which Swift's policy doesn't list: a 400 is refused, a 429 throttled by its status
+            Triple(S3Call.GET, xml(400, "ThrottlingException"), RetryClass.REFUSED),
+            Triple(S3Call.GET, xml(400, "RequestLimitExceeded"), RetryClass.REFUSED),
             Triple(S3Call.GET, xml(429, "TooManyRequestsException"), RetryClass.THROTTLED),
             Triple(S3Call.PUT, xml(500, "SlowDown"), RetryClass.THROTTLED),
             Triple(S3Call.HEAD, s3Response(500), RetryClass.TRANSIENT),
@@ -181,7 +188,6 @@ class RetryClassificationTest {
                 s3Response(301, headers = mapOf("x-amz-bucket-region" to "eu-west-1")),
                 RetryClass.REFUSED
             ),
-            Triple(S3Call.GET, s3Response(408), RetryClass.REFUSED),
             Triple(S3Call.GET, xml(501, "NotImplemented"), RetryClass.REFUSED),
             Triple(S3Call.GET, s3Response(404, "Not Found, not XML"), RetryClass.REFUSED)
         )
@@ -378,22 +384,19 @@ class RetryClassificationTest {
 
     @Test
     fun `every throttling row reaches the 20 s cap, then fails`() = runTest(timeout = 100.seconds) {
-        // Given: each throttling response S3 or AWS sends, as real calls report them, and an RNG that returns nearly 1
+        // Given: each throttling response S3 sends, as real calls report them, a 429 whatever its code among them, and
+        // an RNG that returns nearly 1
         val fixture = Fixture()
         val throttled = listOf(
             S3Call.HEAD to s3Response(429),
-            S3Call.HEAD to s3Response(503),
             S3Call.GET to s3Response(503, s3ErrorXml("SlowDown", "Reduce your request rate.")),
-            S3Call.GET to s3Response(503, s3ErrorXml("ServiceUnavailable", "Retry.")),
             S3Call.GET to s3Response(400, s3ErrorXml("Throttling", "Retry.")),
-            S3Call.GET to s3Response(400, s3ErrorXml("ThrottlingException", "Retry.")),
-            S3Call.GET to s3Response(400, s3ErrorXml("RequestLimitExceeded", "Retry.")),
             S3Call.GET to s3Response(429, s3ErrorXml("TooManyRequestsException", "Retry."))
         )
         val policy = RetryPolicy(fixedRandom(1 - Math.ulp(1.0)))
-        val bounds = listOf(1L, 2, 4, 8, 16, 20).map { it * second }
+        val bounds = listOf(0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 20.0).map { (it * second).toLong() }
 
-        // When / Then: each is retried six times, below bounds that double from 1 s to the cap, and the seventh fails
+        // When / Then: each is retried seven times, below bounds that double from 0.5 s to the cap, and the eighth fails
         // with that attempt's error, with S3's status
         throttled.forEach { (call, response) ->
             withClue("$call ${response.status}") {
@@ -473,12 +476,17 @@ class RetryClassificationTest {
             s3Failure(500) to s3Response(500),
             s3Failure(502) to s3Response(502),
             s3Failure(504) to s3Response(504),
+            s3Failure(503) to s3Response(503),
+            s3Failure(408) to s3Response(408),
             s3Failure(429) to s3Response(429),
+            s3Failure(400, "Throttling") to xml(400, "Throttling"),
             s3Failure(503, "SlowDown") to xml(503, "SlowDown"),
             s3Failure(503, "InternalError") to xml(503, "InternalError"),
             s3Failure(400, "ExpiredToken") to xml(400, "ExpiredToken"),
             s3Failure(400, "TokenRefreshRequired") to xml(400, "TokenRefreshRequired"),
             s3Failure(403, "RequestTimeTooSkewed") to xml(403, "RequestTimeTooSkewed"),
+            s3Failure(400, "RequestExpired") to xml(400, "RequestExpired"),
+            s3Failure(403, "RequestInTheFuture") to xml(403, "RequestInTheFuture"),
             s3Failure(403, "AccessDenied") to xml(403, "AccessDenied"),
             s3Failure(404, "NoSuchKey") to xml(404, "NoSuchKey")
         )

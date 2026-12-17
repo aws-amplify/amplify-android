@@ -58,6 +58,7 @@ import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.UP
 import com.amplifyframework.storage.s3.client.support.PartsMachine
 import com.amplifyframework.storage.s3.client.support.ScriptedMachine
 import com.amplifyframework.storage.s3.client.support.TestTransferMachine
+import com.amplifyframework.storage.s3.client.support.droppedConnection
 import com.amplifyframework.storage.s3.client.support.engineTest
 import com.amplifyframework.storage.s3.client.support.fixedRandom
 import com.amplifyframework.storage.s3.client.support.photos
@@ -66,8 +67,10 @@ import com.amplifyframework.storage.s3.client.support.returning
 import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.socketTimeout
 import com.amplifyframework.storage.s3.client.support.throwing
+import com.amplifyframework.storage.s3.client.support.unknownHost
 import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.testutils.assertions.shouldBeFailure
+import io.kotest.assertions.withClue
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
@@ -446,7 +449,7 @@ class TransferGateTest {
     ) { engine ->
         // Given: two background uploads under a hold run, the process not visible (V2-D17), whose requests have each
         // failed three times with no response, as many as a counted budget lets a request retry, and whose fourth
-        // attempts run
+        // attempts run once the three uncounted backoffs, 0.375, 0.75 and 1.5 s at a jitter of one half, have passed
         val first = CompletableDeferred<Unit>()
         val second = CompletableDeferred<Unit>()
         engine.transport.script(
@@ -460,7 +463,7 @@ class TransferGateTest {
         val failsFirst = engine.submit(engine.machine(retries = true))
         val failsAfter = engine.submit(engine.machine(retries = true))
         runCurrent()
-        advanceTimeBy(3_500)
+        advanceTimeBy(2_625)
         runCurrent()
         engine.transport.calls.size shouldBe 8
 
@@ -489,6 +492,36 @@ class TransferGateTest {
 
         // Then: both retried and completed
         listOf(failsFirst, failsAfter).forEach { it.handle.state shouldBe COMPLETED }
+    }
+
+    @Test
+    fun `a transfer outlasts a network drop`() = engineTest(gate = { held }, random = fixedRandom(0.5)) { engine ->
+        // Given: a background upload under a hold run, so none of its attempts is countable, with a jitter of one half;
+        // its first attempt loses its connection, the next eight find no network, and the tenth succeeds
+        engine.transport.script(
+            PUT,
+            throwing(droppedConnection()),
+            *Array(8) { throwing(unknownHost()) },
+            putSucceeds()
+        )
+        val upload = engine.submit(engine.machine(retries = true))
+        runCurrent()
+
+        // When / Then: each attempt is retried after 0.375, 0.75, 1.5, 3, 6, 12, 15, 15 and 15 s, three quarters of
+        // bounds that double from 0.5 s to the 20 s cap, as Swift's connectivity tier waits, each uncounted
+        listOf(0.375, 0.75, 1.5, 3.0, 6.0, 12.0, 15.0, 15.0, 15.0).forEachIndexed { index, backoff ->
+            withClue("after attempt ${index + 1}") {
+                engine.coordinator.snapshot().wakeDeadline shouldBe engine.clock.now() + (backoff * 1e9).toLong()
+                advanceTimeBy((backoff * 1_000).toLong())
+                runCurrent()
+                engine.transport.calls.size shouldBe index + 2
+            }
+        }
+
+        // And: the tenth attempt completed the upload, as in Swift, and the transfer's uncounted failures were logged
+        // once (D43)
+        upload.handle.state shouldBe COMPLETED
+        engine.uncountedLogs() shouldBe 1
     }
 
     @Test

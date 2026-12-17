@@ -23,10 +23,11 @@ import kotlinx.coroutines.launch
 
 /**
  * A coordinator's one wake (§5.19): a coroutine on [dispatcher] that sleeps on [clock] until the deadline it is armed
- * for, then sends a tick of its generation, at the time it reads where its sleep ends: on the timer's thread for an
- * unconfined [dispatcher], so a busy dispatcher can't make a tick look late to the stall watchdog. It is armed again
- * only for an earlier deadline; the one it replaces is cancelled, so its sleep sends nothing (SW-C3), and a tick of
- * another generation is stale. Confined to the pump, but for its coroutine, in [scope], which a stop cancels.
+ * for, then sends a tick of its generation, at the time it reads once it runs on [dispatcher] again, as Swift's wake
+ * task reads it on the cooperative pool. A busy dispatcher can so make a tick late, which delays a stall or a backoff
+ * and never brings one early. It is armed again only for an earlier deadline; the one it replaces is cancelled, so its
+ * sleep sends nothing (SW-C3), and a tick of another generation is stale. Confined to the pump, but for its coroutine,
+ * in [scope], which a stop cancels.
  */
 internal class Wake(
     private val scope: CoroutineScope,

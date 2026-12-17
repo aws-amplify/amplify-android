@@ -108,11 +108,12 @@ internal class EngineEnvironment(
 
 /**
  * The dispatchers a coordinator derives its lanes from: [io] for SDK calls and its one-at-a-time writer and file lanes,
- * [default] for its pump, and [wake] for its wake, whose `delay` must run on the environment's clock. The wake's is
- * unconfined, so a tick reads the time on the timer's own thread, however busy [default] is (§5.19).
+ * [default] for its pump, and [wake] for its wake, whose `delay` must run on the environment's clock. The wake's is the
+ * default dispatcher, as Swift's wake runs on the cooperative pool, so a tick reads the time once it runs there: a busy
+ * dispatcher can make it late, which only delays a stall or a backoff (§5.19).
  */
 internal class EngineDispatchers(
     val io: CoroutineDispatcher = Dispatchers.IO,
     val default: CoroutineDispatcher = Dispatchers.Default,
-    val wake: CoroutineDispatcher = Dispatchers.Unconfined
+    val wake: CoroutineDispatcher = Dispatchers.Default
 )

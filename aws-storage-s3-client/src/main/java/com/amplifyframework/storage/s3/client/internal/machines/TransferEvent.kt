@@ -72,8 +72,10 @@ internal sealed interface TransferEvent {
     data object StageSkipped : TransferEvent
 
     /**
-     * A data-request slot is attempt [tag]'s for this step: start it now, or the grant lapses (D45). A step that lets
-     * it lapse and wants a slot again holds the transfer's other wants back until the coordinator's next input.
+     * A data-request slot is attempt [tag]'s for this step: start it now, or the grant lapses (D45) and the slot is
+     * offered to the transfer's next want. Unless the transfer finishes in this step, a lapse that leaves it no want, or
+     * whose step asks for a slot again, stops the granting to every transfer until the coordinator's next input, as
+     * Swift's per-upload grant does.
      */
     data class SlotGranted(val tag: AttemptTag) : TransferEvent
 

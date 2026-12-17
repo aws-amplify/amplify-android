@@ -28,7 +28,6 @@ import com.amplifyframework.storage.s3.client.internal.machines.MachineContext
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
-import com.amplifyframework.storage.s3.client.internal.policy.StallWatchdog
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
 import com.amplifyframework.storage.s3.client.support.TestTransferMachine
 import com.amplifyframework.storage.s3.client.support.engineTest
@@ -39,7 +38,9 @@ import com.amplifyframework.storage.s3.client.support.testPut
 import com.amplifyframework.storage.s3.client.support.throwing
 import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.testutils.assertions.shouldBeFailure
+import io.kotest.assertions.withClue
 import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.longs.shouldBeGreaterThanOrEqual
 import io.kotest.matchers.longs.shouldBeLessThan
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
@@ -61,6 +62,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Rule
 import org.junit.Test
@@ -462,40 +464,59 @@ class TransferWakeTest {
         }
 
     @Test
-    fun `the production wake reads a tick's time on the timer's thread, however busy the default dispatcher is`() =
-        runBlocking<Unit> {
-            // Given: every thread of the default dispatcher held by work that blocks, as an app's own work can hold
-            // them; this test runs in real time
-            val threads = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
-            val holding = CountDownLatch(threads)
-            val release = CountDownLatch(1)
+    fun `the production wake reads a tick's time once it runs on the default dispatcher`() = runBlocking<Unit> {
+        // Given: the production wake on the system's clock, armed for 300 ms from now and asleep in its delay, which
+        // the clock tells when the sleep starts; this test runs in real time
+        val asleep = CompletableDeferred<Unit>()
+        val clock = object : EngineClock {
+            override fun now() = EngineClock.Default.now()
+
+            override fun wallNow() = EngineClock.Default.wallNow()
+
+            override suspend fun sleepUntil(deadline: Long) {
+                asleep.complete(Unit)
+                super.sleepUntil(deadline)
+            }
+        }
+        val threads = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
+        val holding = CountDownLatch(threads)
+        val release = CountDownLatch(1)
+        val wakeScope = CoroutineScope(SupervisorJob())
+        try {
+            val ticks = Channel<Long>(Channel.UNLIMITED)
+            val wake = Wake(wakeScope, EngineDispatchers().wake, clock) { _, now -> ticks.trySend(now) }
+            val deadline = clock.now() + 300_000_000
+            wake.armFor(deadline)
+            withTimeout(10_000) { asleep.await() }
+
+            // When: every thread of the default dispatcher is then held by work that blocks, as an app's own work can
+            // hold them, from before the deadline until 300 ms after it; the last holder starts only once the wake's
+            // coroutine has left its thread for its delay
             repeat(threads) {
                 launch(Dispatchers.Default) {
                     holding.countDown()
                     release.await()
                 }
             }
-            val wakeScope = CoroutineScope(SupervisorJob())
-            try {
-                holding.await(10, TimeUnit.SECONDS).shouldBeTrue()
-                val ticks = Channel<Long>(Channel.UNLIMITED)
-                val wake = Wake(wakeScope, EngineDispatchers().wake, EngineClock.Default) { _, now ->
-                    ticks.trySend(now)
-                }
-
-                // When: the wake is armed for 50 ms from now
-                val deadline = EngineClock.Default.now() + 50_000_000
-                wake.armFor(deadline)
-
-                // Then: its tick came while the dispatcher was still held, at a time under the watchdog's tolerance of
-                // 1 s late, so a busy dispatcher doesn't look like a frozen process (§5.19)
-                val now = checkNotNull(withTimeoutOrNull(2_000) { ticks.receive() }) { "No tick while held." }
-                (now - deadline) shouldBeLessThan StallWatchdog.LATE_TOLERANCE
-            } finally {
-                release.countDown()
-                wakeScope.cancel()
+            holding.await(10, TimeUnit.SECONDS).shouldBeTrue()
+            withClue("the dispatcher was held only after the deadline, so this run can't tell; rerun it") {
+                clock.now() shouldBeLessThan deadline
             }
+            val whileHeld = withTimeoutOrNull((deadline - clock.now()) / 1_000_000 + 300) { ticks.receive() }
+            val released = clock.now()
+            release.countDown()
+
+            // Then: the timer fired while the dispatcher was held, and the tick came, with its time read then, only
+            // once the wake ran there again, as Swift's wake task reads it once it resumes on the cooperative pool
+            // (§5.19): a busy dispatcher makes a tick late, which only opens another window or starts a backoff late
+            whileHeld.shouldBeNull()
+            val now = checkNotNull(withTimeoutOrNull(2_000) { ticks.receive() }) { "No tick once released." }
+            now shouldBeGreaterThanOrEqual released
+        } finally {
+            release.countDown()
+            wakeScope.cancel()
         }
+    }
 
     @Test
     fun `no poll is armed for a persisted transfer`() = engineTest(timedReleases = true) { engine ->

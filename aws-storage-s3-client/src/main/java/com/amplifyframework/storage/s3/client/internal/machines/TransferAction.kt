@@ -59,9 +59,10 @@ internal sealed interface TransferAction {
     }
 
     /**
-     * Asks for a data-request slot for attempt [tag]; [TransferEvent.SlotGranted] follows once one is free and the run
-     * gate is open (D45, G1). A cancel or a stop of [tag] before then gives the want up, and nothing reports for it;
-     * cancel a want no longer needed, whose grant would only lapse.
+     * Asks for a data-request slot for attempt [tag]; [TransferEvent.SlotGranted] follows at a settle with a slot free,
+     * the run gate open and the transfer first in line, unless a lapse has stopped that settle's granting (D45, G1). A
+     * cancel or a stop of [tag] before then gives the want up, and nothing reports for it; cancel a want no longer
+     * needed, whose grant would only lapse, and stop the granting until the next input if it were the transfer's last.
      */
     data class WantSlot(val tag: AttemptTag) : TransferAction
 
