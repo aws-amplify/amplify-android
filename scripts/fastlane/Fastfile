@@ -49,8 +49,11 @@ platform :android do |options|
   end
 
   # Wraps create_next_release_pr, inferring the previous release from the VERSION_NAME in each
-  # component's properties file instead of requiring it as input. A release PR always bumps that
-  # value, so on the base branch it holds the last released version.
+  # component's properties file. A release PR always bumps that value, so on the base branch it
+  # holds the last released version. Without an override, the shared lane falls back to the newest
+  # matching git tag instead. If a release PR has merged but its tag hasn't been pushed yet, that
+  # lookup quietly prepares the same release a second time. Checking that the VERSION_NAME tag
+  # exists fails fast in that case.
   #
   # Pass release_tag (a single version, e.g. 2.43.0) to override the inferred value for the
   # component selected by release_component_target.
