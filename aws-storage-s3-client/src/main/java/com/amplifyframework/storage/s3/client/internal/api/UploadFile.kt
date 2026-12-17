@@ -17,15 +17,79 @@ package com.amplifyframework.storage.s3.client.internal.api
 import com.amplifyframework.storage.s3.client.AmplifyS3Client
 import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Path
+import com.amplifyframework.storage.s3.client.S3TransferProgress
+import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.S3UploadFileOptions
 import com.amplifyframework.storage.s3.client.S3UploadResult
-import com.amplifyframework.storage.s3.client.internal.notYetImplemented
+import com.amplifyframework.storage.s3.client.internal.TransferHandle
+import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.ClientCore
+import com.amplifyframework.storage.s3.client.internal.client.validationError
+import com.amplifyframework.storage.s3.client.internal.coordinator.HandleRef
+import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRequest
+import com.amplifyframework.storage.s3.client.internal.machines.UploadMachine
+import com.amplifyframework.storage.s3.client.internal.machines.UploadRequest
+import com.amplifyframework.storage.s3.client.internal.policy.StallWatchdog
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
 import java.io.File
 
-// PR 01 shell; the uploadFile PR replaces the body inside transfer, which checks first that the client is open.
-@Suppress("UNUSED_PARAMETER")
+/**
+ * uploadFile's body, still named for the PR 01 shell so AmplifyS3Client.kt keeps its call (§4.7, §5.15). Before it
+ * returns: the closed check, the bucket with its acceleration rule (D33), then the upload's own stall timeout (D15),
+ * any of which fails the operation at once. The upload's machine then checks the rest on its bucket's coordinator: the
+ * local path, the file, the headers, the size, then the path, so an invalid one sends nothing. Persisted, it starts
+ * once its coordinator has found WorkManager, and the hold counts it while it is neither paused nor finished (§5.9,
+ * D53).
+ */
 internal fun AmplifyS3Client.uploadFileShell(
     path: S3Path,
     local: File,
     options: S3UploadFileOptions
-): S3Operation<S3UploadResult> = core.transfer { throw notYetImplemented("uploadFile") }
+): S3Operation<S3UploadResult> = core.transfer {
+    val settings = core.context.settings
+    val accelerate = options.useAccelerateEndpoint ?: settings.useAccelerateEndpoint
+    val scope = core.context.buckets.scope(options.bucket, accelerate)
+    options.progressStallTimeout?.validationError(UPLOAD_STALL_TIMEOUT_SUGGESTION)?.let { throw it }
+    val upload = UploadRequest(
+        id = TransferId.random(),
+        path = path,
+        local = local,
+        scope = scope,
+        accelerate = accelerate,
+        contentType = UploadHeaders.contentType(options.contentType),
+        // Its own copy, which the pump reads.
+        metadata = options.metadata.toMap(),
+        sse = options.serverSideEncryption,
+        stallTimeout = options.progressStallTimeout,
+        multipartUploadThreshold = settings.multipartUploadThreshold
+    )
+    val machine = UploadMachine(
+        upload,
+        watchdog = StallWatchdog.resolve(options.progressStallTimeout, settings.progressStallTimeout),
+        sameFile = core.runtime.environment.inspector::isSameFile
+    )
+    core.submitUpload(upload, machine)
+}
+
+/** An upload's suggestion for its own stall timeout that isn't valid. */
+internal const val UPLOAD_STALL_TIMEOUT_SUGGESTION =
+    "Pass S3StallTimeout.Interval with a positive, finite duration (S3StallTimeout.seconds from Java), " +
+        "S3StallTimeout.Disabled to turn the stall timeout off for this upload, or null to use the client's."
+
+// Hands [machine] to the coordinator of [upload]'s scope, persisted, and returns its operation; a coordinator that has
+// stopped fails it at once, and one whose WorkManager can't be had fails it before it starts (D53).
+private fun ClientCore.submitUpload(upload: UploadRequest, machine: UploadMachine): S3Operation<S3UploadResult> {
+    val coordinator = runtime.registry.coordinator(upload.scope)
+    val handle = TransferHandle<S3UploadResult>(
+        upload.id,
+        S3TransferProgress(0, null, S3TransferState.WAITING),
+        coordinator.control,
+        runtime.environment.delivery
+    )
+    val operation = S3Operation(handle)
+    coordinator.submit(
+        TransferRequest(upload.id, TransferKind.UPLOAD_FILE, machine, HandleRef.upload(handle), operation, context)
+    )
+    return operation
+}
