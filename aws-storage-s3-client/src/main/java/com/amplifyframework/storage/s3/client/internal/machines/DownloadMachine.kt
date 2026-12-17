@@ -69,6 +69,10 @@ import kotlin.time.Instant
  *   the pin, where n is the bytes kept, which a pause, a stop and a failure all keep (MC 19). With no pin, nothing kept
  *   can be checked, so it asks for the range again; with every byte kept that the pinned response gives, when that
  *   response holds the transfer's bytes as a paused attempt's 2xx must, it asks for nothing, and the data is finished.
+ * - The sink holds at most its ceiling, the device's for one download (gate S15): an array whose peak, with the one it
+ *   copies from, would pass it fails downloadData with [AmplifyS3ValidationException] before it is allocated, as does
+ *   an `OutOfMemoryError` in an attempt while the sink has an array, the copy's, the SDK's or the credentials
+ *   provider's; neither is retried.
  * - A 2xx is taken only where [placement] puts it, and its body only if it is as long as the response says, as Swift's
  *   checks go: a whole object's running first attempt takes any 2xx and body, and a 206 without `Content-Range` any
  *   body. A resumed attempt's that isn't the transfer's bytes from where it asked, or would run past its range by its

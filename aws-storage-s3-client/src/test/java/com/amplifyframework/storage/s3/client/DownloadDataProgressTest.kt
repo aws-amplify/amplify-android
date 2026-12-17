@@ -65,8 +65,9 @@ import org.junit.rules.Timeout
 
 /**
  * downloadData's transfer on a fake transport and virtual time, as Swift's DownloadDataTests test theirs: its progress
- * and totals, how its errors map and are retried, cancellation, its slots, and the two ways an object too large for
- * memory fails. Its pauses, resumes and restarts are DownloadDataResumeTest's.
+ * and totals, how its errors map and are retried, cancellation, its slots, and the ways an object too large for memory
+ * fails: the array's cap, the sink's ceiling, and an OutOfMemoryError at the allocation or after it. Its pauses,
+ * resumes and restarts are DownloadDataResumeTest's.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 class DownloadDataProgressTest {
@@ -492,6 +493,58 @@ class DownloadDataProgressTest {
         error.cause.shouldBeInstanceOf<RedactedCause>().className shouldBe OutOfMemoryError::class.java.name
         engine.transport.gets.size shouldBe 1
     }
+
+    @Test
+    fun `a size above the sink's ceiling is a validation error before any allocation, never retried`() =
+        engineTest { engine ->
+            // Given: a download of an 8,000-byte object into a sink whose ceiling is 4,000 bytes, as a device's
+            // would be, and which records every array it is asked for
+            val allocations = mutableListOf<Int>()
+            val sink = DataSink(ceiling = { 4_000 }) { size -> ByteArray(size).also { allocations += size } }
+            engine.transport.script(GET, serves(wholeObject(8_000), objectBytes(8_000)))
+
+            // When
+            val download = engine.submitDownload(sink = sink)
+            advanceUntilIdle()
+
+            // Then: it failed at the response with the ceiling's validation error pointing to downloadFile, with no
+            // cause, after one GetObject, and no array was asked for
+            val error = download.operation.result().shouldBeFailure().error
+                .shouldBeInstanceOf<AmplifyS3ValidationException>()
+            error.message shouldBe "The download is 8000 bytes, more than the 4000 bytes of memory one download may " +
+                "use in this app."
+            error.recoverySuggestion shouldBe "Use downloadFile for an object this large, or download a smaller " +
+                "bytesRange of it."
+            error.cause.shouldBeNull()
+            allocations.shouldBeEmpty()
+            engine.transport.gets.size shouldBe 1
+        }
+
+    @Test
+    fun `an OutOfMemoryError in the copy, after the allocation, is a validation error, never retried`() =
+        engineTest { engine ->
+            // Given: a download whose 8,000-byte array is allocated at its response, then whose copy runs out of
+            // memory after 4,000 bytes, as an okio segment or one of the SDK's buffers would
+            val recording = RecordingSink()
+            val outOfMemory = OutOfMemoryError("Failed to allocate a 8208 byte allocation with 0 free bytes")
+            engine.transport.script(GET, servesCut(wholeObject(8_000), objectBytes(8_000), 4_000, outOfMemory))
+
+            // When
+            val download = engine.submitDownload(sink = recording.sink)
+            advanceUntilIdle()
+
+            // Then: the validation error pointing to downloadFile, naming the bytes held, the OutOfMemoryError redacted
+            // under it, after one GetObject into the one array, rather than an unknown error whose retry fails again
+            val error = download.operation.result().shouldBeFailure().error
+                .shouldBeInstanceOf<AmplifyS3ValidationException>()
+            error.message shouldBe "The app ran out of memory during the download, after its first 4000 bytes."
+            error.recoverySuggestion shouldBe "Use downloadFile for an object this large, or download a smaller " +
+                "bytesRange of it."
+            error.cause.shouldBeInstanceOf<RedactedCause>().className shouldBe OutOfMemoryError::class.java.name
+            engine.transport.gets.size shouldBe 1
+            recording.arrays.map { it.size } shouldBe listOf(8_000)
+            download.handle.snapshot shouldBe S3TransferProgress(4_000, 8_000, FAILED)
+        }
 
     @Test
     fun `a download's GetObject holds one of the scope's four data-request slots`() = engineTest { engine ->
