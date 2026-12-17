@@ -307,16 +307,16 @@ class GetPropertiesTest {
             // When
             val error = client.getProperties(S3Path.fromString(key)).shouldBeFailure().error
 
-            // Then: access denied, with status 403 and no code, whose suggestion adds that S3 answers so for a missing
-            // object the credentials can't list, and that a HEAD's refusal without a code can also be the clock or the
-            // credentials; after one request, and no text holds the key
+            // Then: access denied, with status 403 and no code, whose suggestion adds that S3 answers so to a read of a
+            // missing object the credentials can't list, and that a HEAD's refusal without a code can also be the
+            // clock or the credentials; after one request, and no text holds the key
             error shouldMatch Expected(
                 AmplifyS3AccessDeniedException::class,
                 "S3 denied access. S3 returned HTTP 403 with no error code.",
                 "Check that the IAM policy of the credentials, and the bucket policy, allow this action on this " +
-                    "path. S3 also answers 403 for an object that does not exist when the credentials cannot list " +
-                    "the bucket. S3 sent no error code (a HEAD response never has one), so this can also be a wrong " +
-                    "device clock or rejected credentials.",
+                    "path. S3 also answers 403 to a read of an object that does not exist when the credentials " +
+                    "cannot list the bucket. S3 sent no error code (a HEAD response never has one), so this can " +
+                    "also be a wrong device clock or rejected credentials.",
                 statusCode = 403
             )
             engine.requests.size shouldBe 1

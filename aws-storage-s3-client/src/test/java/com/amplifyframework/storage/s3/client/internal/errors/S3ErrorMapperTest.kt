@@ -92,8 +92,13 @@ class S3ErrorMapperTest {
     val timeout: Timeout = Timeout.seconds(120)
 
     private val accessDenied = "Check that the IAM policy of the credentials, and the bucket policy, allow this " +
-        "action on this path. S3 also answers 403 for an object that does not exist when the credentials cannot " +
-        "list the bucket."
+        "action on this path. S3 also answers 403 to a read of an object that does not exist when the credentials " +
+        "cannot list the bucket."
+    private val deleteDenied = "Check that the IAM policy of the credentials, and the bucket policy, allow " +
+        "s3:DeleteObject on this path. A missing object is not the cause: S3 answers an allowed delete of one with " +
+        "success."
+    private val noCode = " S3 sent no error code (a HEAD response never has one), so this can also be a wrong device " +
+        "clock or rejected credentials."
     private val rejectedCredentials = "Check that the credentials provider returns current, valid credentials and " +
         "that the device clock is correct, then retry the operation."
     private val retryLater = "This is usually temporary. Retry the operation later."
@@ -267,8 +272,7 @@ class S3ErrorMapperTest {
                 ),
                 Pair(S3Call.HEAD, s3Response(403)) to accessDenied(
                     "S3 denied access. S3 returned HTTP 403 with no error code.",
-                    "$accessDenied S3 sent no error code (a HEAD response never has one), so this can also be a " +
-                        "wrong device clock or rejected credentials.",
+                    "$accessDenied$noCode",
                     403,
                     null
                 ),
@@ -282,6 +286,52 @@ class S3ErrorMapperTest {
 
             // When / Then
             cases.forEach { (call, response, expected) -> fixture.failure(call, response).shouldMatch(expected) }
+        }
+
+    @Test
+    fun `a 403 gets a delete's suggestion for both remove actions, and the read sentence for every other`() =
+        runTest(timeout = 60.seconds) {
+            // Given: the SDK's errors for a DeleteObject answered with 403 AccessDenied in S3's XML, and with a bodiless
+            // 403, and the suggestion each action's 403 should get
+            val fixture = Fixture()
+            fixture.answer = { s3Response(403, s3ErrorXml("AccessDenied", "Access Denied")) }
+            val coded = shouldThrow<S3Exception> { S3Call.DELETE.send(fixture.own) }.asThrown() as Exception
+            fixture.answer = { s3Response(403) }
+            val bodiless = shouldThrow<S3Exception> { S3Call.DELETE.send(fixture.own) }.asThrown() as Exception
+            val suggestions = mapOf(
+                S3Action.GET_PROPERTIES to accessDenied,
+                S3Action.CHECK_EXISTENCE to accessDenied,
+                S3Action.CREATE_URL to accessDenied,
+                S3Action.LIST to accessDenied,
+                S3Action.REMOVE to deleteDenied,
+                S3Action.REMOVE_MANY to deleteDenied,
+                S3Action.COPY to accessDenied
+            )
+
+            // When / Then: every action is listed, so a new one has to pick its text; each maps both errors to access
+            // denied with its suggestion, a delete's without the missing-object sentence a read's has, and without a
+            // code both add the same sentence
+            suggestions.keys shouldBe S3Action.entries.toSet()
+            suggestions.forEach { (action, suggestion) ->
+                withClue(action) {
+                    S3ErrorMapper.map(coded, action).shouldMatch(
+                        accessDenied(
+                            "S3 denied access. S3 returned HTTP 403 AccessDenied.",
+                            suggestion,
+                            403,
+                            "AccessDenied"
+                        )
+                    )
+                    S3ErrorMapper.map(bodiless, action).shouldMatch(
+                        accessDenied(
+                            "S3 denied access. S3 returned HTTP 403 with no error code.",
+                            suggestion + noCode,
+                            403,
+                            null
+                        )
+                    )
+                }
+            }
         }
 
     @Test

@@ -17,6 +17,7 @@ package com.amplifyframework.storage.s3.client.support
 import aws.sdk.kotlin.services.s3.S3Client
 import aws.sdk.kotlin.services.s3.abortMultipartUpload
 import aws.sdk.kotlin.services.s3.copyObject
+import aws.sdk.kotlin.services.s3.deleteObject
 import aws.sdk.kotlin.services.s3.headObject
 import aws.sdk.kotlin.services.s3.listObjectsV2
 import aws.sdk.kotlin.services.s3.model.GetObjectRequest
@@ -78,7 +79,8 @@ internal enum class S3Call {
     LIST,
     COPY,
     PUT,
-    ABORT;
+    ABORT,
+    DELETE;
 
     /** Sends this call through [client]; it returns only if S3 answered with success. */
     suspend fun send(client: S3Client, key: String = KEY, bucket: String = testConfiguration.bucket) {
@@ -111,6 +113,10 @@ internal enum class S3Call {
                 this.bucket = bucket
                 this.key = key
                 uploadId = "upload-1"
+            }
+            DELETE -> client.deleteObject {
+                this.bucket = bucket
+                this.key = key
             }
         }
     }
