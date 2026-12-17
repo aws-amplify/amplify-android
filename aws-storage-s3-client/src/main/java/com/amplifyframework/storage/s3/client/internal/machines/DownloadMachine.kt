@@ -77,7 +77,10 @@ import kotlin.time.Instant
  *   without the pin, and the next time fails.
  * - A size above [DataSink.MAXIMUM_SIZE] that a response gives fails downloadData with [AmplifyS3ValidationException]
  *   before anything is allocated, as an `OutOfMemoryError` where the sink allocates does (D48).
- * - A failure is retried as the retry policy says, from what the attempt kept; a resume starts a new budget.
+ * - A failure is retried as the retry policy says, from what the attempt kept; a resume starts a new budget. A block's
+ *   cut asks again at once, uncounted, behind the closed gate, from what the attempt kept, which a stop of the hold run
+ *   checkpoints for a file download, before the cut reports or after; a gate change is ignored in every phase, as no
+ *   stall watchdog runs for a download (§5.19).
  * - A pause stops the attempt, whose report decides: a 2xx that already came wins if it holds the range, a whole
  *   object's too (T7), else the download stays paused, or goes on, from the range's first byte; without a 2xx, its
  *   bytes stay for the resume. Once the body is in, the sink makes it durable: downloadData's cuts its array to it, and
@@ -205,6 +208,8 @@ internal class DownloadMachine private constructor(
             is TransferEvent.CheckpointFailed -> checkpointFailed(event.tag, event.error)
             TransferEvent.Due -> due(context)
             is TransferEvent.Fail -> fail(event.error)
+            // Only an upload's watchdog follows the gate (§5.19): ignored in every phase, a file download's too.
+            is TransferEvent.GateChanged -> NONE
             // A file download's; downloadData is never in their phases.
             is TransferEvent.Bound -> bound()
             TransferEvent.DestinationChecked -> destinationChecked()
@@ -244,7 +249,8 @@ internal class DownloadMachine private constructor(
     )
 
     // A stop of the hold run (§5.9): a file download on its way saves what it kept past its last checkpoint now,
-    // however little, as the process may be killed before its next 8 MiB; a paused one saved it at its pause.
+    // however little, as the process may be killed before its next 8 MiB, what an attempt a block cut short kept
+    // included, reported or not; a paused one saved it at its pause.
     override fun holdStopped(): List<TransferAction> = when (phase) {
         is Phase.Running, is Phase.WaitingForSlot, is Phase.BackingOff -> maybeCheckpoint(forced = true)
         else -> NONE

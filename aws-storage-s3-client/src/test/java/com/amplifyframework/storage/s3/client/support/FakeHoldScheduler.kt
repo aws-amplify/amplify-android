@@ -129,6 +129,11 @@ internal class FakeWorkDatabase(private val wallNow: () -> Long) {
         }
     }
 
+    /** The app's `pruneWork`: every finished work is deleted. */
+    fun prune() = lock.withLock {
+        chains.values.forEach { chain -> chain.removeAll { it.state.isFinished } }
+    }
+
     /** The app's `cancelAllWork`: every unfinished work is CANCELLED. */
     fun cancelAll() = lock.withLock {
         chains.values.flatten().filter { !it.state.isFinished }.forEach { it.state = CANCELLED }
@@ -158,8 +163,9 @@ internal class FakeWorkDatabase(private val wallNow: () -> Long) {
 /**
  * The coordinator side's WorkManager (§7), over [work]: it records each probe, query and enqueue, can hold a probe, a
  * query or an operation, and fails or refuses as a test sets. A test starts, stops and cancels runs as WorkManager
- * would, and can have a stopped run's work reset late or re-run before a query reads it; each run is the worker's own
- * [runHold] in [runs], with [runtime]'s coordinators.
+ * would, with a network or without, collects a run's future as the garbage collector would, and can have a stopped
+ * run's work reset late or re-run before a query reads it; each run is the worker's own [runHold] in [runs], with
+ * [runtime]'s coordinators.
  */
 internal class FakeHoldScheduler(
     val work: FakeWorkDatabase,
@@ -188,7 +194,7 @@ internal class FakeHoldScheduler(
 
     /**
      * While set, a stopped run's work stays RUNNING until the next query has read it, as when that query reaches
-     * WorkManager's executor before WorkerWrapper's reset does.
+     * WorkManager's executor before WorkerWrapper's reset does; so does a collected run's work before its failure.
      */
     @Volatile
     var resetsLate = false
@@ -200,6 +206,10 @@ internal class FakeHoldScheduler(
      */
     @Volatile
     var rerunsBeforeRead: CompletableDeferred<Unit>? = null
+
+    /** While set, what the next query runs before it reads, as an app call WorkManager's executor ran first. */
+    @Volatile
+    var beforeRead: (() -> Unit)? = null
 
     /** While set, each enqueue's operation waits for it before it reports. */
     @Volatile
@@ -224,7 +234,13 @@ internal class FakeHoldScheduler(
 
     private class Run(val work: FakeWorkDatabase.Work, var job: Job? = null) {
         @Volatile
+        var stopped = false
+
+        @Volatile
         var stopReason: Int? = null
+
+        @Volatile
+        var collected = false
 
         @Volatile
         var dead = false
@@ -253,6 +269,10 @@ internal class FakeHoldScheduler(
             rerunsBeforeRead = null
             while (true) (lateResets.poll() ?: break)()
             start(scope, attachAfter = attach)
+        }
+        beforeRead?.let { call ->
+            beforeRead = null
+            call()
         }
         val answer = when {
             unavailable != null -> HoldAnswer.Unavailable(unavailable!!)
@@ -288,9 +308,14 @@ internal class FakeHoldScheduler(
 
     /**
      * WorkManager starts [scope]'s due work and returns its ID: the worker's own run, attaching to its coordinator once
-     * [attachAfter], if set, completes. The worker gets the count from before the start, as WorkerParameters does.
+     * [attachAfter], if set, completes, [withNetwork] as a JobScheduler start gives one and a GreedyScheduler start
+     * doesn't. The worker gets the count from before the start, as WorkerParameters does.
      */
-    fun start(scope: ScopeKey = photos, attachAfter: CompletableDeferred<Unit>? = null): UUID {
+    fun start(
+        scope: ScopeKey = photos,
+        attachAfter: CompletableDeferred<Unit>? = null,
+        withNetwork: Boolean = false
+    ): UUID {
         val started = checkNotNull(work.startDue(scope)) { "No hold work of the scope is due." }
         val run = Run(started)
         running[started.id] = run
@@ -301,29 +326,45 @@ internal class FakeHoldScheduler(
                 runHold(
                     started.id,
                     attempt,
+                    withNetwork,
                     HoldWorkData.encode(scope),
                     tags(scope),
                     runtime,
-                    { run.stopReason != null }
+                    { run.stopped }
                 ) { run.stopReason }
             } catch (e: CancellationException) {
                 null
             }
             running.remove(started.id, run)
             if (run.dead) return@launch
-            val stopped = run.stopReason != null
-            if (stopped && resetsLate) {
-                lateResets += { work.ended(started, null) }
+            val stopped = run.stopped
+            // WorkerWrapper FAILs a work whose worker's future was collected, whatever the worker returns.
+            val ended = if (run.collected) HoldResult.FAILURE else result.takeIf { !stopped }
+            if ((stopped || run.collected) && resetsLate) {
+                lateResets += { work.ended(started, ended) }
             } else {
-                work.ended(started, result.takeIf { !stopped })
+                work.ended(started, ended)
             }
         }
         return started.id
     }
 
-    /** WorkManager stops run [id] for [reason]: its work goes back to ENQUEUED once the run has ended. */
-    fun stop(id: UUID, reason: Int = WorkInfo.STOP_REASON_TIMEOUT) {
+    /**
+     * WorkManager stops run [id] for [reason], null as the worker reads none below API 31: its work goes back to
+     * ENQUEUED once the run has ended.
+     */
+    fun stop(id: UUID, reason: Int? = WorkInfo.STOP_REASON_TIMEOUT) {
         check(stopRun(id, reason)) { "Hold work $id isn't running." }
+    }
+
+    /**
+     * Run [id]'s future is collected while it waits, as spike S14's unpinned worker's was: its completer's finalizer
+     * cancels the run's coroutine with no stop, and WorkManager FAILs its work.
+     */
+    fun collect(id: UUID) {
+        val run = checkNotNull(running[id]) { "Hold work $id isn't running." }
+        run.collected = true
+        run.job?.cancel()
     }
 
     /** The app's `cancelAllWork`: every unfinished work is CANCELLED and each running one stopped. */
@@ -332,9 +373,10 @@ internal class FakeHoldScheduler(
         work.cancelAll()
     }
 
-    private fun stopRun(id: UUID, reason: Int): Boolean {
+    private fun stopRun(id: UUID, reason: Int?): Boolean {
         val run = running[id] ?: return false
         run.stopReason = reason
+        run.stopped = true
         run.job?.cancel()
         return true
     }

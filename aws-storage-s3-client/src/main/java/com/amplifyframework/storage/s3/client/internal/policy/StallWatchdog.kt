@@ -23,16 +23,20 @@ import java.math.RoundingMode
  * One upload's progress stall watchdog (§5.19), Swift's arithmetic. Armed, it waits [interval] less its [window], at
  * most 10 s, then watches the window. The waiting part's end only opens the window; the window's end is a stall if
  * its tick comes at most 1 s late, and a later tick, such as a frozen process's, opens another window. Arming starts a
- * full interval and disarming forgets an open window, so a pause and a resume never leave a short one. Times are the
- * clock's monotonic nanoseconds; a machine owns it, on its pump.
+ * full interval and disarming forgets an open window, so a pause and a resume never leave a short one. The run gate
+ * moves it too (spike S6): it is disarmed while the gate is closed under its upload's request, and armed with a full
+ * interval when the gate opens again or the network's epoch grows; a stall of a request the gate changed under is an
+ * uncounted interruption, not a failure. Times are the clock's monotonic nanoseconds; a machine owns it, on its pump.
  */
 internal class StallWatchdog private constructor(
     /** How long an upload may make no progress, in nanoseconds; more than 0. */
     val interval: Long,
     deadline: Long?,
-    observing: Boolean
+    observing: Boolean,
+    held: Boolean,
+    interrupted: Boolean
 ) {
-    constructor(interval: Long) : this(interval, null, false) {
+    constructor(interval: Long) : this(interval, null, false, false, false) {
         require(interval > 0) { "A stall interval is more than 0 ns." }
     }
 
@@ -44,24 +48,66 @@ internal class StallWatchdog private constructor(
     var isObserving: Boolean = observing
         private set
 
+    /** Whether the closed gate holds it disarmed: progress arms nothing until the gate opens again. */
+    var isHeld: Boolean = held
+        private set
+
+    /**
+     * Whether the gate changed under its upload's request since it was armed from disarmed: a stall is then an
+     * uncounted interruption, never a failure. A stall leaves it as it was, for the machine to read.
+     */
+    var isInterrupted: Boolean = interrupted
+        private set
+
     /** The interval's last part, which it watches: at most [MAXIMUM_WINDOW]. */
     val window: Long
         get() = minOf(interval, MAXIMUM_WINDOW)
 
-    /** Starts a full interval at [now]: when a data request starts or resumes, and on progress. */
+    /**
+     * Starts a full interval at [now]: when a data request starts or resumes, and on progress. Armed from disarmed, a
+     * request's run starts afresh, no longer interrupted; while the gate holds it, it does nothing.
+     */
     fun arm(now: Long) {
-        val waiting = interval - window
-        isObserving = waiting == 0L
-        deadline = now.plusSaturating(if (isObserving) window else waiting)
+        if (isHeld) return
+        if (deadline == null) isInterrupted = false
+        start(now)
     }
 
-    /** Stops watching, forgetting an open window: when the upload pauses, backs off, waits or ends. */
+    /** Stops watching, forgetting an open window and the gate's changes: when the upload pauses, backs off or ends. */
     fun disarm() {
         deadline = null
         isObserving = false
+        isHeld = false
+        isInterrupted = false
     }
 
-    /** Decides at [now], a tick's time, whether the upload stalled; a stall disarms it. */
+    /**
+     * The run gate changed under its upload's request as [change] says, at [now]: from then on a stall is an
+     * uncounted interruption. A closed gate holds it disarmed; one that opens again, or whose network's epoch grows,
+     * arms a full interval; a grant's epoch leaves it running. A disarmed watchdog, with no request of its upload in
+     * flight, is left as it is.
+     */
+    fun gateChanged(change: GateChange, now: Long) {
+        if (deadline == null && !isHeld) return
+        isInterrupted = true
+        when (change) {
+            GateChange.CLOSED -> {
+                isHeld = true
+                deadline = null
+                isObserving = false
+            }
+            GateChange.OPENED, GateChange.NETWORK_CHANGED -> {
+                isHeld = false
+                start(now)
+            }
+            GateChange.GRANT_CHANGED -> Unit
+        }
+    }
+
+    /**
+     * Decides at [now], a tick's time, whether the upload stalled. A stall disarms it but leaves [isInterrupted], which
+     * says whether the stall fails the upload or is an uncounted interruption.
+     */
     fun check(now: Long): Boolean {
         val due = deadline ?: return false
         if (now < due) return false
@@ -70,15 +116,23 @@ internal class StallWatchdog private constructor(
             deadline = now.plusSaturating(window)
             return false
         }
-        disarm()
+        deadline = null
+        isObserving = false
         return true
     }
 
     /** A copy that shares nothing with this one, for a machine's `deepCopy`. */
-    fun copy(): StallWatchdog = StallWatchdog(interval, deadline, isObserving)
+    fun copy(): StallWatchdog = StallWatchdog(interval, deadline, isObserving, isHeld, isInterrupted)
 
     /** The error an upload this watchdog stalled fails with. */
     fun stalled(): AmplifyS3TransferException = stallError(interval)
+
+    // A full interval from [now]: the waiting part, or the window alone when the interval is no longer than it.
+    private fun start(now: Long) {
+        val waiting = interval - window
+        isObserving = waiting == 0L
+        deadline = now.plusSaturating(if (isObserving) window else waiting)
+    }
 
     companion object {
         /** The longest observation window: 10 s. */

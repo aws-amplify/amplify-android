@@ -19,10 +19,12 @@ import com.amplifyframework.storage.s3.client.S3TransferState.CANCELLED
 import com.amplifyframework.storage.s3.client.S3TransferState.COMPLETED
 import com.amplifyframework.storage.s3.client.S3TransferState.IN_PROGRESS
 import com.amplifyframework.storage.s3.client.S3TransferState.PAUSED
+import com.amplifyframework.storage.s3.client.S3TransferState.WAITING
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
 import com.amplifyframework.storage.s3.client.internal.coordinator.perform
 import com.amplifyframework.storage.s3.client.internal.machines.DownloadDestination
+import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
@@ -48,6 +50,7 @@ import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.serves
 import com.amplifyframework.storage.s3.client.support.servesCut
 import com.amplifyframework.storage.s3.client.support.servesHeld
+import com.amplifyframework.storage.s3.client.support.socketTimeout
 import com.amplifyframework.storage.s3.client.support.submitDownload
 import com.amplifyframework.storage.s3.client.support.submitDownloadFile
 import com.amplifyframework.storage.s3.client.support.testContext
@@ -64,11 +67,15 @@ import io.kotest.matchers.types.shouldBeInstanceOf
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.TestResult
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.junit.Rule
 import org.junit.Test
@@ -81,7 +88,8 @@ import org.junit.rules.Timeout
  * 412 that cuts the partial, a resume with no pin, a partial deleted while paused, a checkpoint every 8 MiB, a cancel
  * saved at once, and a cancel or failure that deletes the partial only once nothing writes it, a pause or cancel while
  * it is moved, a first GetObject that waits for the first record, and a stop of the hold run that checkpoints a running
- * download (§5.9). Every GetObject records whether every earlier one had ended as it started (G10).
+ * download (§5.9), one a 2 s block cut short included (§5.8). Every GetObject records whether every earlier one had
+ * ended as it started (G10).
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 class DownloadFileResumeTest {
@@ -601,6 +609,95 @@ class DownloadFileResumeTest {
     }
 
     @Test
+    fun `a hold run's stop after a block's cut saves what the cut attempt kept, and the rest follows the block`():
+        TestResult {
+        val checkpoints = CopyOnWriteArrayList<Long>()
+        return engineTest(
+            holds = true,
+            runEffect = { request ->
+                if (request is EffectRequest.Checkpoint) checkpoints += request.bytes
+                perform(request)
+            }
+        ) { engine ->
+            // Given: a download whose first GetObject, once 400 of 1,000 bytes are in, reads on through any cancel
+            // until its read times out, then writes a stray chunk of 64 bytes and fails; whose second records the
+            // partial's length as it is sent; and a hold run attached for it
+            val local = File(folder.newFolder(), "video.mp4")
+            val bytes = objectBytes(1_000)
+            val readTimeout = CompletableDeferred<Unit>()
+            lateinit var partial: File
+            val lengthAtResume = CompletableDeferred<Long>()
+            val rest = serves(partialObject(400, 999, 1_000), bytes.copyOfRange(400, 1_000))
+            engine.transport.gets(
+                servesUntilTimeout(wholeObject(1_000), bytes, before = 400, stray = 64, timeout = readTimeout),
+                {
+                    lengthAtResume.complete(partial.length())
+                    rest()
+                }
+            )
+            val download = engine.submitDownloadFile(local)
+            partial = download.partial
+            runCurrent()
+            val fake = checkNotNull(engine.holds)
+            val run = fake.start()
+            runCurrent()
+
+            // When: the network is blocked, as Data Saver blocks it in the background, and stays so for 2 s, which cuts
+            // the GetObject short; WorkManager then stops the hold run while the cut read runs on (spike S10)
+            engine.coordinator.network(NetworkState(available = true, validated = true, blocked = true, epoch = 1))
+            runCurrent()
+            advanceTimeBy(2.seconds)
+            runCurrent()
+            val atTheCut = download.handle.snapshot
+            val beforeTheStop = checkpoints.toList() to engine.store.writes.toList()
+            fake.stop(run)
+            runCurrent()
+            val atTheStop = engine.store.writes.toList()
+            val readingAtTheStop = !engine.transport.calls.single().ended
+
+            // When: the read times out, and a minute passes with the network still blocked
+            readTimeout.complete(Unit)
+            runCurrent()
+            advanceTimeBy(60.seconds)
+            runCurrent()
+            val behindTheBlock = download.handle.snapshot
+            val partialBehindTheBlock = partial.length()
+            val sentBehindTheBlock = engine.transport.gets.size
+
+            // Then: from the cut the download showed WAITING with its 400 bytes, and neither the block nor the cut asked
+            // for a checkpoint; the stop checkpointed those 400, far short of 8 MiB, and saved them pinned, as its
+            // machine, not yet told of the cut, showed them, while the cut read ran on (§5.9, §5.11); the read's end
+            // kept them, its stray chunk in the partial past them, and nothing was sent behind the block, nor logged
+            // as a failure with no response
+            val id = download.id.value
+            atTheCut shouldBe S3TransferProgress(400, 1_000, WAITING)
+            beforeTheStop shouldBe (emptyList<Long>() to listOf("upsert $id 1 waiting"))
+            atTheStop shouldBe listOf("upsert $id 1 waiting", "upsert $id 2 in_progress")
+            readingAtTheStop.shouldBeTrue()
+            engine.store.upserted[1].bytesTransferred shouldBe 400
+            engine.store.upserted[1].pinnedETag shouldBe ETAG_1
+            behindTheBlock shouldBe S3TransferProgress(400, 1_000, WAITING)
+            partialBehindTheBlock shouldBe 464
+            sentBehindTheBlock shouldBe 1
+            engine.logger.messages.count { (_, message) -> "got no response" in message } shouldBe 0
+
+            // When: the block ends
+            engine.coordinator.network(NetworkState(available = true, validated = true, blocked = false, epoch = 1))
+            download.operation.result().shouldBeSuccess()
+
+            // Then: the next GetObject asked for the rest after the 400 kept, with If-Match, alone, from a partial cut
+            // to 400 first (G10); then the move, and the file is the object, whole
+            engine.transport.gets.map { it.range to it.ifMatch } shouldBe
+                listOf(null to null, S3ByteRange.From(400) to ETAG_1)
+            lengthAtResume.await() shouldBe 400
+            alone shouldBe listOf(true, true)
+            checkpoints shouldBe listOf(400L, 1_000L)
+            engine.store.writes.drop(2).take(2) shouldBe listOf("upsert $id 3 moving", "upsert $id 4 completed")
+            local.readBytes().contentEquals(bytes).shouldBeTrue()
+        }
+    }
+
+    @Test
     fun `a rebuilt download's writes go on from its record's revision, creation date and order`() =
         engineTest { engine ->
             // Given: a record an earlier process saved at revision 4, pinned at 400 of 1,000 bytes, with its partial
@@ -643,6 +740,25 @@ class DownloadFileResumeTest {
             engine.transport.gets.map { it.range to it.ifMatch } shouldBe listOf(S3ByteRange.From(400) to ETAG_1)
             local.readBytes().contentEquals(bytes).shouldBeTrue()
         }
+
+    // Answers a GetObject with [response] and the first [before] bytes of [body], then reads on through any cancel
+    // until [timeout] opens, as a body read blocked in a socket does until its read timeout (spike S10); then a chunk
+    // of [stray] bytes more, which its copy loop had read, reaches the partial, and the read fails.
+    private fun servesUntilTimeout(
+        response: ObjectResponse,
+        body: ByteArray,
+        before: Int,
+        stray: Int,
+        timeout: CompletableDeferred<Unit>
+    ): Answer = {
+        checkNotNull(counter).respond(response)
+        checkNotNull(sink).respond(response)
+        checkNotNull(sink).write(0, body, 0, before)
+        checkNotNull(counter).add(before.toLong())
+        withContext(NonCancellable) { timeout.await() }
+        checkNotNull(sink).write(before.toLong(), body, before, stray)
+        throw socketTimeout()
+    }
 
     // Answers a GetObject as the SDK transport does, writing [body] [step] bytes at a time and letting others run
     // between steps, so each step's count reaches the machine on its own.

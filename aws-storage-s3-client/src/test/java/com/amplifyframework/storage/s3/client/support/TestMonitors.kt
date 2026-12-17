@@ -17,6 +17,7 @@ package com.amplifyframework.storage.s3.client.support
 import android.app.ActivityManager.RunningAppProcessInfo
 import android.app.Application
 import android.net.ConnectivityManager
+import android.os.Build
 import com.amplifyframework.storage.s3.client.internal.coordinator.GateMonitors
 import com.amplifyframework.storage.s3.client.internal.monitor.NetworkMonitor
 import com.amplifyframework.storage.s3.client.internal.monitor.PlatformMonitors
@@ -41,20 +42,23 @@ internal class Importance(@Volatile var now: Int = RunningAppProcessInfo.IMPORTA
 
 /**
  * The process's real monitors over a mock Application, registering and reading in [scope]: the grant reads
- * [importance], and the network, whose callback the mock ConnectivityManager takes and never calls, is usable unless
- * a test passes a [network] of its own. Nothing is read until a coordinator's first work starts them.
+ * [importance], with hold runs granting as on [sdkInt], and the network, whose callback the mock ConnectivityManager
+ * takes and never calls, is usable unless a test passes a [network] of its own. Nothing is read until a coordinator's
+ * first work starts them.
  */
 internal fun testPlatformMonitors(
     scope: CoroutineScope,
     importance: Importance,
     logger: RecordingLogger = RecordingLogger(),
-    network: NetworkMonitor = NetworkMonitor().apply { assumeUsable() }
+    network: NetworkMonitor = NetworkMonitor().apply { assumeUsable() },
+    sdkInt: Int = Build.VERSION.SDK_INT
 ): PlatformMonitors {
     val connectivity = mockk<ConnectivityManager>(relaxed = true)
     val application = mockk<Application>(relaxed = true) {
         every { getSystemService(ConnectivityManager::class.java) } returns connectivity
     }
-    return PlatformMonitors(application, logger, scope, ProcessGrantMonitor(scope, importance::read), network)
+    val grant = ProcessGrantMonitor(scope, importance::read, sdkInt)
+    return PlatformMonitors(application, logger, scope, grant, network)
 }
 
 /** A test's fixed [gate] that counts the times a coordinator starts it. */

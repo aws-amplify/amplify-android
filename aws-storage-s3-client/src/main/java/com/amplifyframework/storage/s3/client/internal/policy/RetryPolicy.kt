@@ -30,6 +30,7 @@ import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
 import com.amplifyframework.storage.s3.client.internal.errors.S3ErrorMapper
 import com.amplifyframework.storage.s3.client.internal.errors.S3ResponseDetails
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
 import java.io.FileNotFoundException
@@ -43,14 +44,18 @@ import kotlinx.coroutines.TimeoutCancellationException
  * a single-part upload, a part, a download, a Create, a Complete, a ListParts, a HeadObject or an Abort, has its own
  * [RetryBudget], which a resume resets. A backoff after a tier's nth failure is drawn from [random] below
  * [backoffBound], `min(20 s, 0.5 s × 2^(n−1))`, which every tier shares:
- * - transient, and a counted failure with no response: 1 + 3 attempts, full jitter, a random time below the bound;
+ * - transient, and a counted failure with no response or request timeout: 1 + 3 attempts, full jitter, a random time
+ *   below the bound;
  * - throttled: 1 + 7 attempts, full jitter, whose bounds reach the cap: 51.5 s at most in all;
  * - an expired session token: the first retried without a backoff and not counted, then transient;
  * - clock skew: the first two retried without a backoff and not counted, then permanent: S3's 403 is access denied.
  *   Two, since a request signed and then held, as in a frozen process, teaches the SDK the hold as skew, so its first
  *   retry is signed that far off and fails too (spike J4.3b);
- * - with no response from an attempt that wasn't countable (G2): not counted and never failing, equal jitter, half to
- *   all of the bound, as Swift's connectivity tier draws it;
+ * - with no response, or a request timeout, from an attempt that wasn't countable (G2), and a stall the engine cut
+ *   short: not counted and never failing, equal jitter, half to all of the bound, as Swift's connectivity tier draws
+ *   it;
+ * - an attempt a block of the network cut short: started again at once, not counted, the budget untouched, as the
+ *   closed gate holds the next attempt until it reopens;
  * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error. A
  *   certificate a TLS check refused is permanent, as in Swift for the default checks' refusals, and also for a check
  *   set in `configureClient`, such as a certificate pinner, which Swift's data requests never apply.
@@ -59,7 +64,8 @@ import kotlinx.coroutines.TimeoutCancellationException
 internal class RetryPolicy(private val random: Random) {
     /**
      * What to do after [failure], an attempt of a request for [action] that ended so, counting it in [budget].
-     * [countable] is the attempt's, from its epochs (G2); a failure with an S3 response counts whatever it is.
+     * [countable] is the attempt's, from its epochs (G2): a request timeout counts only when it is, as no response
+     * does; any other failure with an S3 response counts whatever it is, and an interruption never does.
      */
     fun decide(
         failure: AttemptOutcome.Failed,
@@ -89,11 +95,17 @@ internal class RetryPolicy(private val random: Random) {
         }
         // A deterministic defect spends a budget instead of retrying for 7 days (§5.5).
         RetryClass.TRANSIENT, RetryClass.FOREIGN_CANCELLATION -> transient(failure, action, budget)
-        RetryClass.NO_RESPONSE, RetryClass.CREDENTIALS_UNREACHABLE -> if (countable) {
+        RetryClass.NO_RESPONSE, RetryClass.CREDENTIALS_UNREACHABLE, RetryClass.REQUEST_TIMEOUT -> if (countable) {
             transient(failure, action, budget)
         } else {
-            budget.uncounted += 1
-            RetryDecision.RetryAfter(equalJitter(backoffBound(budget.uncounted)), counted = false)
+            uncounted(budget)
+        }
+        // The engine's own doing, so no attempt's countability makes it count. A block's cut starts again at once: the
+        // closed gate holds the next attempt, and a backoff timed from the cut would outlast a block that ends sooner.
+        RetryClass.INTERRUPTION -> if ((failure.error as? AttemptInterruption)?.backsOff == false) {
+            RetryDecision.RetryNow
+        } else {
+            uncounted(budget)
         }
         RetryClass.CREDENTIALS, RetryClass.CONFIGURATION, RetryClass.PRECONDITION_FAILED,
         RetryClass.RANGE_NOT_SATISFIABLE, RetryClass.NO_SUCH_UPLOAD, RetryClass.INVALID_PART, RetryClass.REFUSED,
@@ -104,6 +116,12 @@ internal class RetryPolicy(private val random: Random) {
         budget.transient += 1
         if (budget.transient > TRANSIENT_RETRIES) return fail(failure, action)
         return RetryDecision.RetryAfter(jitter(backoffBound(budget.transient)), counted = true)
+    }
+
+    // Backs off while the gate is open, or waits for it, as the slot or the gate then holds the request: never fails.
+    private fun uncounted(budget: RetryBudget): RetryDecision {
+        budget.uncounted += 1
+        return RetryDecision.RetryAfter(equalJitter(backoffBound(budget.uncounted)), counted = false)
     }
 
     // Full jitter: a random time from 0 up to, not including, the bound.
@@ -144,14 +162,16 @@ internal class RetryPolicy(private val random: Random) {
 
         /**
          * What [failure] says about the next attempt, from codes read before anything is redacted, rendering nothing.
-         * §5.7's order, but for three: the app's credentials provider (step 2) comes first, as it wins in the mapper
-         * (D6); the engine's own errors (step 7's) and a foreign cancellation come next; and a `configureClient`
-         * provider, by type, before configuration (3). Then S3's response, by code then status (4), a missing file (5),
-         * a timeout, a certificate a TLS check refused, which is permanent, or another I/O failure with no response
-         * (6), a response the SDK couldn't parse, a closed engine (8), and the rest (9).
+         * The engine's own interruption first, whatever the attempt's provider threw (§5.8). Then §5.7's order, but for
+         * three: the app's credentials provider (step 2) comes first, as it wins in the mapper (D6); the engine's own
+         * errors (step 7's) and a foreign cancellation come next; and a `configureClient` provider, by type, before
+         * configuration (3). Then S3's response, by code then status (4), a missing file (5), a timeout, a certificate
+         * a TLS check refused, which is permanent, or another I/O failure with no response (6), a response the SDK
+         * couldn't parse, a closed engine (8), and the rest (9).
          */
         fun classify(failure: AttemptOutcome.Failed): RetryClass {
             val error = failure.error
+            if (error is AttemptInterruption) return RetryClass.INTERRUPTION
             failure.providerFailure?.let { return credentials(it) }
             return when {
                 error is AmplifyS3Exception -> own(error)
@@ -194,7 +214,7 @@ internal class RetryPolicy(private val random: Random) {
         }
 
         // By S3's code, then by its status (§5.7 step 4); throttling, a 429 or its codes, before the transient codes, as
-        // Swift's policy checks them.
+        // Swift's policy checks them, and a request timeout, S3's code with any status or a 408, before them too.
         private fun response(details: S3ResponseDetails): RetryClass {
             val code = details.errorCode
             val status = details.statusCode
@@ -202,6 +222,7 @@ internal class RetryPolicy(private val random: Random) {
                 code in clockSkewCodes -> RetryClass.CLOCK_SKEW
                 code in expiredCredentialsCodes && status == 400 -> RetryClass.EXPIRED_CREDENTIALS
                 status == 429 || code in throttlingCodes -> RetryClass.THROTTLED
+                code == REQUEST_TIMEOUT || status == 408 -> RetryClass.REQUEST_TIMEOUT
                 code in transientCodes -> RetryClass.TRANSIENT
                 code == "NoSuchUpload" -> RetryClass.NO_SUCH_UPLOAD
                 code == "InvalidPart" -> RetryClass.INVALID_PART
@@ -247,6 +268,9 @@ internal class RetryPolicy(private val random: Random) {
 
         private const val NO_SUCH_FILE = "java.nio.file.NoSuchFileException"
 
+        /** S3's code for an upload whose bytes stopped coming for its idle timeout, as a frozen process's do (S8). */
+        private const val REQUEST_TIMEOUT = "RequestTimeout"
+
         /** S3's codes for a request time too far from S3's: the SDK's skew interceptor learns the offset. */
         private val clockSkewCodes = setOf("RequestTimeTooSkewed", "RequestExpired", "RequestInTheFuture")
 
@@ -256,15 +280,18 @@ internal class RetryPolicy(private val random: Random) {
         /** S3's codes for throttling, whatever the status, as Swift's policy has them; a 429 is throttling too. */
         private val throttlingCodes = setOf("SlowDown", "Throttling")
 
-        /** S3's codes for a failure a later attempt may not hit, the error mapper's other transient codes. */
-        private val transientCodes = setOf("RequestTimeout", "InternalError", "ServiceUnavailable", "OperationAborted")
+        /**
+         * S3's codes for a failure a later attempt may not hit, the error mapper's other transient codes but
+         * `RequestTimeout`, which is a request timeout.
+         */
+        private val transientCodes = setOf("InternalError", "ServiceUnavailable", "OperationAborted")
 
         /**
          * The statuses S3, or a proxy before it, answers with when it may take the request later, as Swift's policy has
-         * them, and the error mapper does but for its 429, which is throttling; a 503 with another code or none is
-         * transient.
+         * them, and the error mapper does but for its 429, which is throttling, and its 408, a request timeout; a 503
+         * with another code or none is transient.
          */
-        private val transientStatuses = setOf(408, 500, 502, 503, 504)
+        private val transientStatuses = setOf(500, 502, 503, 504)
     }
 }
 
@@ -292,10 +319,17 @@ internal enum class RetryClass {
     THROTTLED,
 
     /**
-     * 408, 500, 502, 503 and 504, `RequestTimeout`, `InternalError`, `ServiceUnavailable`, `OperationAborted`, a 200
-     * carrying an error, and a 2xx that couldn't be parsed: 1 + 3 attempts.
+     * 500, 502, 503 and 504, `InternalError`, `ServiceUnavailable`, `OperationAborted`, a 200 carrying an error, and a
+     * 2xx that couldn't be parsed: 1 + 3 attempts.
      */
     TRANSIENT,
+
+    /**
+     * S3's `RequestTimeout`, whatever its status, and a 408 from S3 or a proxy before it: the request's bytes stopped
+     * coming, as when the process froze mid-upload (spikes S8, S6). As [NO_RESPONSE]: counted only when countable,
+     * then the mapper's service error.
+     */
+    REQUEST_TIMEOUT,
 
     /** 412: a download machine restarts once without its pin, then fails (§5.14). */
     PRECONDITION_FAILED,
@@ -325,6 +359,13 @@ internal enum class RetryClass {
     FOREIGN_CANCELLATION,
 
     /**
+     * An attempt the engine cut short, an [AttemptInterruption]: never counted, whatever its countability (§5.8,
+     * §5.19). A stall's backs off as an uncounted failure with no response does; a block's starts the request again at
+     * once, its budget untouched, while the closed gate holds it.
+     */
+    INTERRUPTION,
+
+    /**
      * Anything else, a certificate a TLS check refused and a Create or a part answered without its upload ID or ETag
      * among them: permanent `unknown`.
      */
@@ -336,11 +377,13 @@ internal enum class RetryClass {
  * its `deepCopy`, and starts a new one at a resume (D42).
  */
 internal data class RetryBudget(
-    /** Counted transient failures, no-response and credentials-provider ones included. */
+    /** Counted transient failures, no-response, request-timeout and credentials-provider ones included. */
     var transient: Int = 0,
     /** Throttled failures. */
     var throttled: Int = 0,
-    /** Failures with no response that weren't countable: they only lengthen the backoff. */
+    /**
+     * Uncountable failures with no response or request timeouts, and stalls cut short: they only lengthen the backoff.
+     */
     var uncounted: Int = 0,
     /** Whether the one free retry after an expired session token is spent. */
     var expiredCredentialsRetried: Boolean = false,

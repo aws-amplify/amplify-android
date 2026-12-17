@@ -36,6 +36,7 @@ import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.coordinator.CoordinatorErrors
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
+import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
@@ -66,10 +67,10 @@ import org.junit.Test
 
 /**
  * The download machine with a local file (§5.15): its records and when they are written, the first one before any
- * request, its checkpoints, a hold's stop's among them, and their failures, the local file's checks, the free space,
- * the move and an end's order, a partial found short, and a rebuild from a record, pinned or not, ranged or
- * accelerated, and of a `moving` one, whose repair is part of its move (§5.22). Engine and client tests run it end to
- * end.
+ * request, its checkpoints, a hold's stop's among them, of a block's cut's bytes too, and their failures, the local
+ * file's checks, the free space, the move and an end's order, a partial found short, the gate changes it ignores in
+ * every phase (§5.19), and a rebuild from a record, pinned or not, ranged or accelerated, and of a `moving` one, whose
+ * repair is part of its move (§5.22). Engine and client tests run it end to end.
  */
 class DownloadFileMachineTest {
     private val local = File("/data/user/0/com.example/files/video.mp4")
@@ -132,6 +133,23 @@ class DownloadFileMachineTest {
             step(TransferEvent.AttemptStarted(tag(1), response))
             step(TransferEvent.SpaceChecked(Long.MAX_VALUE))
             step(TransferEvent.Progress(tag(1), bytes))
+        }
+
+        // Tells the machine of every gate change, as the coordinator does while an attempt is in flight (§5.8), then
+        // gives it [next]: each change must ask for nothing and leave what it shows and its deadline as they were,
+        // and [next] must be answered as a copy that heard none of them answers it. Returns what [next] returned.
+        fun afterGateChanges(next: TransferEvent): List<TransferAction> {
+            val copy = this.machine.deepCopy()
+            val before = progress to this.machine.deadline
+            val changed = GateChange.entries.flatMap { step(TransferEvent.GateChanged(it)) }
+            val after = progress to this.machine.deadline
+            val answered = step(next)
+            withClue("the gate changes before $next") {
+                changed.shouldBeEmpty()
+                after shouldBe before
+                answered shouldBe copy.transition(next, MachineContext(now, 0, RetryPolicy(Random(1))))
+            }
+            return answered
         }
     }
 
@@ -525,6 +543,142 @@ class DownloadFileMachineTest {
         // resumed, none were sent yet, and an array is never persisted (D48)
         stopped.forEach { it.shouldBeEmpty() }
         data.progress shouldBe S3TransferProgress(400, 1_000, IN_PROGRESS)
+    }
+
+    @Test
+    fun `a block's cut keeps what its attempt wrote, which a hold's stop saves, before the cut reports or after`() {
+        // Given: two downloads of a 1,000-byte object with 400 bytes in, pinned, whose attempts the coordinator cuts
+        // short, the network having been blocked for 2 s: a machine hears of a cut only at its attempt's end, failed
+        // with the cut's interruption, not countable (§5.8 rule 2)
+        val stoppedFirst = Driver().running(wholeObject(1_000), 400)
+        val cutFirst = Driver().running(wholeObject(1_000), 400)
+        val cut = AttemptOutcome.Failed(AttemptInterruption.blocked())
+
+        // When: WorkManager stops the hold run while the first's cut attempt still reads, as a body read runs on to its
+        // read timeout (spike S10); its checkpoint reports, the cut attempt ends, and the hold run is stopped again
+        val atStop = stoppedFirst.machine.holdStopped()
+        val saved = stoppedFirst.step(TransferEvent.Checkpointed(stoppedFirst.tag(2), 400))
+        val afterCut = stoppedFirst.step(TransferEvent.AttemptEnded(stoppedFirst.tag(1), cut, countable = false))
+        val again = stoppedFirst.machine.holdStopped()
+
+        // And: the second's cut attempt ends first, then the hold run is stopped, and its checkpoint reports
+        val cutEnded = cutFirst.step(TransferEvent.AttemptEnded(cutFirst.tag(1), cut, countable = false))
+        val shownAfterCut = cutFirst.progress
+        val afterStop = cutFirst.machine.holdStopped()
+        val savedAfter = cutFirst.step(TransferEvent.Checkpointed(cutFirst.tag(3), 400))
+
+        // Then: the first's stop checkpointed the 400 bytes its cut attempt kept, saved in progress as its machine
+        // shows them; the cut then wanted the slot again at once, with no backoff and no write, its 400 bytes kept, so
+        // the second stop asks nothing. The second's cut wanted its slot at once, waiting with its 400 bytes, which the
+        // stop then checkpointed and saved waiting; both saved pinned (§5.9, §5.11)
+        atStop shouldBe listOf(TransferAction.Checkpoint(stoppedFirst.tag(2), stoppedFirst.destination.sink, 400))
+        saved.persisted().map { Triple(it.reason, it.record.status, it.record.bytesTransferred) } shouldBe
+            listOf(Triple(WriteReason.CHECKPOINT, TransferStatus.IN_PROGRESS, 400L))
+        afterCut shouldBe listOf(TransferAction.WantSlot(stoppedFirst.tag(3)))
+        stoppedFirst.machine.deadline.shouldBeNull()
+        again.shouldBeEmpty()
+        cutEnded shouldBe listOf(TransferAction.WantSlot(cutFirst.tag(2)))
+        shownAfterCut shouldBe S3TransferProgress(400, 1_000, WAITING)
+        afterStop shouldBe listOf(TransferAction.Checkpoint(cutFirst.tag(3), cutFirst.destination.sink, 400))
+        savedAfter.persisted().map { Triple(it.reason, it.record.status, it.record.bytesTransferred) } shouldBe
+            listOf(Triple(WriteReason.CHECKPOINT, TransferStatus.WAITING, 400L))
+        (saved + savedAfter).persisted().forEach { it.record.pinnedETag shouldBe ETAG_1 }
+
+        // When: the block ends and each is granted its slot; the first's attempt takes its 206 and 300 more bytes, and
+        // is cut short too; the hold run is stopped again, and the first is granted its slot once more
+        val requests = listOf(stoppedFirst.grant(3), cutFirst.grant(2))
+        stoppedFirst.step(TransferEvent.AttemptStarted(stoppedFirst.tag(3), partialObject(400, 999, 1_000)))
+        stoppedFirst.step(TransferEvent.Progress(stoppedFirst.tag(3), 300))
+        val secondCut = stoppedFirst.step(TransferEvent.AttemptEnded(stoppedFirst.tag(3), cut, countable = false))
+        val secondStop = stoppedFirst.machine.holdStopped()
+        val last = stoppedFirst.grant(4)
+
+        // Then: each asked for the bytes after the 400 kept, with If-Match on the pin, from a partial its effect cuts
+        // to them first, so nothing a cut attempt wrote past them stays; the second cut kept the 700 bytes in by then,
+        // which the stop checkpointed, and the next attempt asks for the rest after them
+        requests.map { it.range to it.ifMatch } shouldBe List(2) { S3ByteRange.From(400) to ETAG_1 }
+        cutFirst.started?.from shouldBe 400
+        secondCut shouldBe listOf(TransferAction.WantSlot(stoppedFirst.tag(4)))
+        secondStop shouldBe listOf(TransferAction.Checkpoint(stoppedFirst.tag(5), stoppedFirst.destination.sink, 700))
+        (last.range to last.ifMatch) shouldBe (S3ByteRange.From(700) to ETAG_1)
+        stoppedFirst.started?.from shouldBe 700
+    }
+
+    @Test
+    fun `a gate change in any phase of a file download asks for nothing and changes nothing, as no watchdog runs`() {
+        // Given: a download of a 1,000-byte object; one running with 400 bytes in; a rebuilt `moving` record of 1,000
+        // bytes whose partial is still there; and a rebuilt record pinned at 400 of 1,000 bytes
+        val driver = Driver()
+        val cancelled = Driver().running(wholeObject(1_000), 400)
+        val moving = rebuild(record(TransferStatus.MOVING, bytes = 1_000, pin = ETAG_1, total = 1_000))
+        val restarted = rebuild(record(TransferStatus.IN_PROGRESS, bytes = 400, pin = ETAG_1, total = 1_000))
+        val unavailable = AttemptOutcome.Failed(s3Failure(500, "InternalError"))
+        val rest = partialObject(400, 999, 1_000)
+
+        // When: before each event of their lives, each machine is told the run gate closed, opened, and that the
+        // network's and the grant's epochs grew under an open gate (§5.8). The first starts, resolves its key, is
+        // checked and saved, waits for its slot, runs to 400 bytes, is paused and reports, checkpoints, resumes, fails
+        // with S3's 500 and backs off, runs for the rest, is made durable, saved as moving and renamed; the second is
+        // cancelled, reports and has its partial deleted; the third is bound, inspects its partial, is checked, made
+        // durable, saved as moving and renamed; the fourth is bound, checked and granted its slot
+        listOf(
+            TransferEvent.Start,
+            TransferEvent.Resolved("public/video.mp4"),
+            TransferEvent.DestinationChecked,
+            TransferEvent.Saved(WriteReason.KEY_RESOLVED),
+            TransferEvent.SlotGranted(driver.tag(1)),
+            TransferEvent.AttemptStarted(driver.tag(1), wholeObject(1_000)),
+            TransferEvent.SpaceChecked(Long.MAX_VALUE),
+            TransferEvent.Progress(driver.tag(1), 400),
+            pause,
+            TransferEvent.AttemptEnded(driver.tag(1), AttemptOutcome.Interrupted, false),
+            TransferEvent.Checkpointed(driver.tag(2), 400),
+            resume,
+            TransferEvent.SlotGranted(driver.tag(3)),
+            TransferEvent.AttemptEnded(driver.tag(3), unavailable, true)
+        ).forEach { driver.afterGateChanges(it) }
+        driver.now = checkNotNull(driver.machine.deadline) { "It backs off from the 500." }
+        driver.afterGateChanges(TransferEvent.Due)
+        val resumed = driver.afterGateChanges(TransferEvent.SlotGranted(driver.tag(4)))
+        val completed = listOf(
+            TransferEvent.AttemptStarted(driver.tag(4), rest),
+            TransferEvent.Progress(driver.tag(4), 600),
+            TransferEvent.AttemptEnded(driver.tag(4), get(rest, 600), true),
+            TransferEvent.Checkpointed(driver.tag(4), 1_000),
+            TransferEvent.Saved(WriteReason.MOVING),
+            TransferEvent.Moved(1_000)
+        ).map { driver.afterGateChanges(it) }.last()
+        cancelled.afterGateChanges(cancel)
+        cancelled.afterGateChanges(TransferEvent.AttemptEnded(cancelled.tag(1), AttemptOutcome.Interrupted, false))
+        val deleted = cancelled.afterGateChanges(TransferEvent.PartialDeleted(cancelled.partial))
+        val repaired = listOf(
+            TransferEvent.Bound(testContext()),
+            TransferEvent.Inspected(identity(1_000)),
+            TransferEvent.DestinationChecked,
+            TransferEvent.Checkpointed(moving.tag(1), 1_000),
+            TransferEvent.Saved(WriteReason.MOVING),
+            TransferEvent.Moved(1_000)
+        ).map { moving.afterGateChanges(it) }.last()
+        restarted.afterGateChanges(TransferEvent.Bound(testContext()))
+        restarted.afterGateChanges(TransferEvent.DestinationChecked)
+        val fromCheckpoint = restarted.afterGateChanges(TransferEvent.SlotGranted(restarted.tag(1)))
+
+        // Then: in every phase, the gate changes asked for nothing, and left what each showed and its deadline as they
+        // were, the backoff's too, and each next event was answered as by a copy that heard none (checked at each
+        // step), as only an upload's watchdog follows the gate (§5.19). So the first resumed with If-Match, backed off
+        // and asked for the rest, then completed; the cancel ended cancelled; the repair moved and completed; the
+        // rebuild asked for the rest after its checkpoint with If-Match
+        listOf(resumed, fromCheckpoint).map { actions ->
+            val get = actions.single().shouldBeInstanceOf<TransferAction.StartAttempt>().request
+                .shouldBeInstanceOf<AttemptRequest.Get>().request
+            get.range to get.ifMatch
+        } shouldBe List(2) { S3ByteRange.From(400) to ETAG_1 }
+        completed.finish().outcome.shouldBeInstanceOf<Result.Success<*>>()
+        driver.progress shouldBe S3TransferProgress(1_000, 1_000, COMPLETED)
+        deleted.finish().outcome.shouldBeInstanceOf<Result.Failure<*>>().error
+            .shouldBeInstanceOf<AmplifyS3CancelledException>()
+        repaired.finish().outcome.shouldBeInstanceOf<Result.Success<*>>()
+        moving.progress shouldBe S3TransferProgress(1_000, 1_000, COMPLETED)
     }
 
     @Test

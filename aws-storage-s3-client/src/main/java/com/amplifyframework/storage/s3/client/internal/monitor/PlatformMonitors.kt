@@ -31,7 +31,8 @@ import kotlinx.coroutines.launch
 /**
  * The platform's monitors as a runtime's coordinators hear them (§5.8): the process's grant and its default network,
  * registered in [scope] at the first [start], once, never on the caller's thread. Until their first reads the gate is
- * closed, so the first requests wait for them, and the grant isn't known.
+ * closed, so the first requests wait for them, and the grant isn't known. The network's unblocking has the grant read
+ * the importance again, as a job's start lifts the block from API 35 (spike S2).
  */
 internal class PlatformMonitors(
     private val appContext: Context,
@@ -41,6 +42,16 @@ internal class PlatformMonitors(
     val network: NetworkMonitor
 ) : GateMonitors {
     private val started = AtomicBoolean(false)
+
+    // Guarded by the network monitor's lock, under which it calls its listeners.
+    private var networkBlocked = false
+
+    init {
+        network.subscribe { state ->
+            if (networkBlocked && !state.blocked) grant.networkUnblocked()
+            networkBlocked = state.blocked
+        }
+    }
 
     override val gate: RunGate
         get() = RunGate(grant.state, network.state)
@@ -57,7 +68,7 @@ internal class PlatformMonitors(
         network.subscribe(listener::network)
     }
 
-    override fun holdRuns(delta: Int) = grant.holdRuns(delta)
+    override fun holdRuns(delta: Int, withNetwork: Boolean) = grant.holdRuns(delta, withNetwork)
 
     override fun reread() = grant.reread()
 
