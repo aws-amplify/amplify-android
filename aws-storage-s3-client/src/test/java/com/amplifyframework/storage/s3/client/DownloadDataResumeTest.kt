@@ -547,8 +547,9 @@ class DownloadDataResumeTest {
             rest.complete(Unit)
             val result = download.operation.result().shouldBeSuccess().data
 
-            // Then: the GetObject ran on, as a closed gate cancels nothing in flight (§5.8 rule 2), and the download
-            // showed its bytes in progress meanwhile; its 2xx completed it, with no other request
+            // Then: the GetObject ran on, as a lost network cancels nothing in flight; only a block lasting 2 s cuts
+            // one (§5.8 rule 2, gate 0c). The download showed its bytes in progress meanwhile, and its 2xx completed
+            // it, with no other request
             meanwhile shouldBe S3TransferProgress(500, 1_000, IN_PROGRESS)
             engine.transport.calls.single().cancelled shouldBe false
             result.data shouldBe object1000
