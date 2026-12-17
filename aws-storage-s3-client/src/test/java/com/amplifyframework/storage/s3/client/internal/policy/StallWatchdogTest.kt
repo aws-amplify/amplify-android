@@ -31,7 +31,7 @@ import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
 import org.junit.Test
 
-/** The stall watchdog's arithmetic; Swift's StallWatchdogTests, ported by name. */
+/** The stall watchdog's arithmetic, Swift's StallWatchdogTests ported by name, and what the run gate does to it. */
 class StallWatchdogTest {
     private fun seconds(value: Long): Long = value * 1_000_000_000
 
@@ -217,21 +217,120 @@ class StallWatchdogTest {
 
     @Test
     fun `a copy shares nothing with its watchdog, as a machine's deepCopy needs`() {
-        // Given: a watchdog whose window is open, and its copy
+        // Given: a watchdog whose window is open, and its copy; and a watchdog the closed gate holds, and its copy
         val watchdog = StallWatchdog(seconds(60)).apply {
             arm(now = 0)
             check(now = seconds(50))
         }
         val copy = watchdog.copy()
+        val held = StallWatchdog(seconds(60)).apply {
+            arm(now = 0)
+            gateChanged(GateChange.CLOSED, now = seconds(1))
+        }
+        val heldCopy = held.copy()
 
-        // When: the copy stalls
+        // When: the copy stalls, and the held one's copy hears the gate open
         copy.check(now = seconds(60)).shouldBeTrue()
+        heldCopy.gateChanged(GateChange.OPENED, now = seconds(2))
 
-        // Then: the original still watches its window, and the copy started from its state
+        // Then: the originals are as they were, and the copies started from their states
         watchdog.isObserving.shouldBeTrue()
         watchdog.deadline shouldBe seconds(60)
         copy.deadline.shouldBeNull()
         copy.interval shouldBe watchdog.interval
+        held.isHeld.shouldBeTrue()
+        held.deadline.shouldBeNull()
+        heldCopy.isHeld.shouldBeFalse()
+        heldCopy.isInterrupted.shouldBeTrue()
+        heldCopy.deadline shouldBe seconds(52)
+    }
+
+    @Test
+    fun `a closed gate holds the watchdog disarmed until it opens, which arms a full interval`() {
+        // Given: a watchdog with a 60 s interval, armed at 0 s as its upload's request starts
+        val watchdog = StallWatchdog(seconds(60))
+        watchdog.arm(now = 0)
+
+        // When: the gate closes under the request at 30 s, as a block or a lost grant closes it, and progress comes
+        // behind it at 40 s
+        watchdog.gateChanged(GateChange.CLOSED, now = seconds(30))
+        watchdog.arm(now = seconds(40))
+
+        // Then: it is held disarmed, so the progress armed nothing and no check stalls it, however late (spike S6)
+        watchdog.isHeld.shouldBeTrue()
+        watchdog.deadline.shouldBeNull()
+        watchdog.check(now = seconds(1_000)).shouldBeFalse()
+
+        // When: the gate opens again at 1,000 s
+        watchdog.gateChanged(GateChange.OPENED, now = seconds(1_000))
+
+        // Then: a full interval runs from then: the window opens at 1,050 s, and the stall at 1,060 s is an
+        // interruption, which the machine reads once the stall has disarmed the watchdog
+        watchdog.isHeld.shouldBeFalse()
+        watchdog.deadline shouldBe seconds(1_050)
+        watchdog.check(now = seconds(1_050)).shouldBeFalse()
+        watchdog.check(now = seconds(1_060)).shouldBeTrue()
+        watchdog.deadline.shouldBeNull()
+        watchdog.isInterrupted.shouldBeTrue()
+    }
+
+    @Test
+    fun `an epoch that grows under an open gate makes a stall an interruption`() {
+        // Given: two watchdogs with a 60 s interval, armed at 0 s
+        val network = StallWatchdog(seconds(60)).apply { arm(now = 0) }
+        val grant = StallWatchdog(seconds(60)).apply { arm(now = 0) }
+
+        // When: at 30 s the network's epoch grows under the first one's request, and the grant's under the second's,
+        // the gate staying open
+        network.gateChanged(GateChange.NETWORK_CHANGED, now = seconds(30))
+        grant.gateChanged(GateChange.GRANT_CHANGED, now = seconds(30))
+
+        // Then: the network's change armed a full interval, until 80 s, and the grant's left the first one running,
+        // until 50 s; both now stall as interruptions
+        network.deadline shouldBe seconds(80)
+        grant.deadline shouldBe seconds(50)
+        listOf(network, grant).forEach { watchdog ->
+            watchdog.isHeld.shouldBeFalse()
+            watchdog.isInterrupted.shouldBeTrue()
+        }
+        grant.check(now = seconds(50)).shouldBeFalse()
+        grant.check(now = seconds(60)).shouldBeTrue()
+        grant.isInterrupted.shouldBeTrue()
+    }
+
+    @Test
+    fun `a watchdog armed from disarmed starts clean, and the gate leaves a disarmed one as it is`() {
+        // Given: a watchdog with a 10 s interval, all window, that a closure and a reopening interrupted, then stalled
+        val watchdog = StallWatchdog(seconds(10))
+        watchdog.arm(now = 0)
+        watchdog.gateChanged(GateChange.CLOSED, now = seconds(1))
+        watchdog.gateChanged(GateChange.OPENED, now = seconds(2))
+        watchdog.check(now = seconds(12)).shouldBeTrue()
+
+        // When: the gate closes while it is disarmed, with no request of its upload in flight
+        watchdog.gateChanged(GateChange.CLOSED, now = seconds(13))
+
+        // Then: nothing holds it
+        watchdog.isHeld.shouldBeFalse()
+        watchdog.deadline.shouldBeNull()
+
+        // When: the upload's next attempt arms it
+        watchdog.arm(now = seconds(14))
+
+        // Then: that run starts clean, so its stall fails the upload
+        watchdog.isInterrupted.shouldBeFalse()
+        watchdog.deadline shouldBe seconds(24)
+        watchdog.check(now = seconds(24)).shouldBeTrue()
+        watchdog.isInterrupted.shouldBeFalse()
+
+        // And: disarming, as a pause or a backoff does, forgets a hold and an interruption
+        watchdog.arm(now = seconds(30))
+        watchdog.gateChanged(GateChange.CLOSED, now = seconds(31))
+        watchdog.disarm()
+        watchdog.isHeld.shouldBeFalse()
+        watchdog.isInterrupted.shouldBeFalse()
+        watchdog.arm(now = seconds(32))
+        watchdog.deadline shouldBe seconds(42)
     }
 
     @Test
