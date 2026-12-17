@@ -143,9 +143,12 @@ function stopDuplicates {
 }
 stopDuplicates
 
-# Most modules complete within 30 minutes, but aws-storage-s3 needs 25-30 device-minutes on a fast device
-# and runs past 30 on slower ones in the pool, mostly in per-test orchestrator overhead.
-job_timeout=60
+# aws-storage-s3 needs 25-30 device-minutes on a fast device and runs past 30 on slower ones in the pool,
+# mostly in per-test orchestrator overhead. The other modules finish well within 30.
+job_timeout=30
+if [[ "$module_name" == "aws-storage-s3" ]]; then
+  job_timeout=60
+fi
 
 # Retry the Device Farm test run on failure. Transient issues like DNS
 # flakes, auth credential races, or process crashes on shared Device Farm
