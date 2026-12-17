@@ -44,6 +44,7 @@ dependencies {
 
     androidTestImplementation(libs.bundles.test.android)
     androidTestImplementation(project(":testutils"))
+    androidTestImplementation(project(":testmodels"))
     androidTestImplementation(project(":aws-auth-cognito"))
     androidTestImplementation(project(":core-kotlin"))
 }
