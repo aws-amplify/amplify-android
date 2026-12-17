@@ -27,13 +27,18 @@ import aws.smithy.kotlin.runtime.auth.awscredentials.CredentialsProviderChain
 import aws.smithy.kotlin.runtime.auth.awscredentials.CredentialsProviderException
 import aws.smithy.kotlin.runtime.client.endpoints.EndpointProviderException
 import aws.smithy.kotlin.runtime.collections.Attributes
+import aws.smithy.kotlin.runtime.http.Headers
+import aws.smithy.kotlin.runtime.http.HttpBody
 import aws.smithy.kotlin.runtime.http.HttpErrorCode
 import aws.smithy.kotlin.runtime.http.HttpException
+import aws.smithy.kotlin.runtime.http.HttpStatusCode
 import aws.smithy.kotlin.runtime.http.engine.HttpClientEngineClosedException
 import aws.smithy.kotlin.runtime.http.operation.AttemptTimeoutException
 import aws.smithy.kotlin.runtime.http.request.HttpRequest
 import aws.smithy.kotlin.runtime.http.response.HttpResponse
 import aws.smithy.kotlin.runtime.identity.IdentityProviderException
+import aws.smithy.kotlin.runtime.io.SdkSource
+import aws.smithy.kotlin.runtime.io.source
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.storage.s3.client.AmplifyS3AccessDeniedException
@@ -45,9 +50,13 @@ import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3NotFoundException
 import com.amplifyframework.storage.s3.client.AmplifyS3ServiceException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
+import com.amplifyframework.storage.s3.client.internal.transport.UnreadableResponseException
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
+import com.amplifyframework.storage.s3.client.support.DeviceFailures
+import com.amplifyframework.storage.s3.client.support.PeerFailures
 import com.amplifyframework.storage.s3.client.support.S3Call
 import com.amplifyframework.storage.s3.client.support.asThrown
+import com.amplifyframework.storage.s3.client.support.measuredBodyFailures
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.testClient
@@ -1017,4 +1026,119 @@ class S3ErrorMapperTest {
                 )
             )
         }
+
+    @Test
+    fun `the device's and the transport's failures without a response get the texts their causes call for`() =
+        runTest(timeout = 60.seconds) {
+            // Given: the chains spikes J2, J3 and S10 measured (gate 4.8): bodies cut short, h2's length check, a
+            // stale chunked upload and a broken pipe; on ART, a host lookup, refused connections, a connect timeout, a
+            // handshake closed early and a reset; untrusted and expired certificates; and a certificate for another
+            // host, which no device clock can cause, so its suggestion leaves the clock out (gate 4.7); and OkHttp's
+            // other peer failures under a pinner: no pin matched, and an untrusted chain that Android's chain cleaner
+            // wraps in the same SSLPeerUnverifiedException, which is still an untrusted certificate
+            val fixture = Fixture()
+            val network = unknown("A network problem stopped the request. It may not have reached S3.", checkNetwork)
+            val untrusted = unknown(
+                "The server's TLS certificate could not be trusted.",
+                "Check that the device's date and time are correct, and that no proxy or filter intercepts HTTPS, " +
+                    "then retry the operation."
+            )
+            val refusedPeer = unknown(
+                "The server's TLS certificate was not accepted for S3's host.",
+                "Check any endpoint or certificate pinner set in configureClient, and that no proxy or filter " +
+                    "intercepts HTTPS, then retry the operation."
+            )
+            val cases = measuredBodyFailures().map { it to network } +
+                DeviceFailures.network.map { it to network } +
+                listOf(
+                    DeviceFailures.unknownHost to unknown(
+                        "S3's host could not be found.",
+                        "Check the network connection, and the region, the bucket name and any endpoint set in " +
+                            "configureClient."
+                    ),
+                    DeviceFailures.untrusted to untrusted,
+                    DeviceFailures.expired to untrusted,
+                    DeviceFailures.hostnameMismatch to refusedPeer,
+                    PeerFailures.pinMismatch to refusedPeer,
+                    PeerFailures.cleanedUntrusted to untrusted
+                )
+
+            // When / Then: each thrown inside a real call; none carries a status or an S3 code
+            cases.forEach { (thrown, expected) ->
+                withClue(thrown.toString()) {
+                    fixture.answer = { throw thrown }
+                    fixture.failure { S3Call.PUT.send(fixture.own) }.shouldMatch(expected)
+                }
+            }
+        }
+
+    @Test
+    fun `S3's errors in a 200, an empty chunked 404 and an expired request's 403 map by code, then status`() =
+        runTest(timeout = 60.seconds) {
+            // Given: 200s to a CompleteMultipartUpload that carry S3's errors, which the SDK reports as 500s keeping
+            // the code (spike J4 1g); a 404 whose chunked body is empty, which the SDK can't parse (1r); and the 403
+            // S3 gives an expired presigned request, its AccessDenied "Request has expired" (3a)
+            val fixture = Fixture()
+            fun embedded(code: String) = s3Response(200, s3ErrorXml(code, "S3's message for $code"))
+            fun unfinished(code: String) =
+                service("S3 could not complete the request. S3 returned HTTP 500 $code.", retryLater, 500, code)
+            val emptyChunked = HttpResponse(
+                HttpStatusCode.NotFound,
+                Headers { append("x-amz-request-id", "REQHDR") },
+                object : HttpBody.SourceContent() {
+                    override val contentLength: Long? = null
+
+                    override fun readFrom(): SdkSource = ByteArray(0).source()
+                }
+            )
+            val cases = listOf(
+                Triple(S3Call.COMPLETE, embedded("SlowDown"), unfinished("SlowDown")),
+                Triple(S3Call.COMPLETE, embedded("InvalidPart"), unfinished("InvalidPart")),
+                Triple(
+                    S3Call.COMPLETE,
+                    embedded("NoSuchUpload"),
+                    notFound(
+                        "The multipart upload no longer exists. S3 returned HTTP 500 NoSuchUpload.",
+                        "Start the upload again.",
+                        500,
+                        "NoSuchUpload"
+                    )
+                ),
+                Triple(S3Call.COMPLETE, embedded("AccessDenied"), unfinished("AccessDenied")),
+                Triple(S3Call.COMPLETE, emptyChunked, unknown("S3's response could not be read.", retryLater)),
+                Triple(
+                    S3Call.GET,
+                    s3Response(
+                        403,
+                        s3ErrorXml(
+                            "AccessDenied",
+                            "Request has expired",
+                            extra = "<X-Amz-Expires>900</X-Amz-Expires><Expires>2026-12-16T10:15:00Z</Expires>"
+                        )
+                    ),
+                    accessDenied(
+                        "S3 denied access. S3 returned HTTP 403 AccessDenied.",
+                        accessDenied,
+                        403,
+                        "AccessDenied"
+                    )
+                )
+            )
+
+            // When / Then
+            cases.forEach { (call, response, expected) -> fixture.failure(call, response).shouldMatch(expected) }
+        }
+
+    @Test
+    fun `a 2xx the transport couldn't read is the unreadable-response error`() {
+        // Given: the transport's own failure for a CompleteMultipartUpload 200 without its ETag (spike J4 1o)
+        val unreadable = UnreadableResponseException("CompleteMultipartUpload", "ETag")
+
+        // When
+        val error = S3ErrorMapper.map(unreadable, S3Action.COMPLETE_MULTIPART)
+
+        // Then
+        error.shouldMatch(unknown("S3's response could not be read.", retryLater))
+        (error.cause as RedactedCause).className shouldBe UnreadableResponseException::class.java.name
+    }
 }

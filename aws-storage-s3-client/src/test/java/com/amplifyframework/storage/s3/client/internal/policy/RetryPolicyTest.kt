@@ -118,19 +118,20 @@ class RetryPolicyTest {
     }
 
     @Test
-    fun `clock skew is retried once at once, then fails as access denied`() {
-        // Given: a fresh budget, and S3's 403 RequestTimeTooSkewed, whose skew the SDK learns from the first
+    fun `clock skew is retried twice at once, then fails as access denied`() {
+        // Given: a fresh budget, and S3's 403 RequestTimeTooSkewed, whose skew the SDK learns from each
         val budget = RetryBudget()
         val skewed = failed(s3Failure(403, "RequestTimeTooSkewed"))
 
-        // When: two attempts fail with it
-        val firstDecision = policy.decide(skewed, budget)
-        val secondDecision = policy.decide(skewed, budget)
+        // When: three attempts fail with it
+        val decisions = List(3) { policy.decide(skewed, budget) }
 
-        // Then: the first is retried at once, uncounted; the second fails the request as access denied (D42)
-        firstDecision shouldBe RetryDecision.RetryNow
-        secondDecision.shouldBeInstanceOf<RetryDecision.Fail>().error
+        // Then: the first two are retried at once, uncounted, since a held request's first retry is signed with the
+        // hold the SDK learned (spike J4.3b); the third fails the request as access denied (D42)
+        decisions.take(2) shouldContainExactly listOf(RetryDecision.RetryNow, RetryDecision.RetryNow)
+        decisions[2].shouldBeInstanceOf<RetryDecision.Fail>().error
             .shouldBeInstanceOf<AmplifyS3AccessDeniedException>()
+        budget.clockSkewRetries shouldBe RetryPolicy.CLOCK_SKEW_RETRIES
         budget.transient shouldBe 0
     }
 
@@ -328,7 +329,7 @@ class RetryPolicyTest {
     @Test
     fun `a budget started over by a resume spends from the start`() {
         // Given: a budget whose transient tier and free retries are spent
-        val spent = RetryBudget(transient = 3, throttled = 6, expiredCredentialsRetried = true, clockSkewRetried = true)
+        val spent = RetryBudget(transient = 3, throttled = 6, expiredCredentialsRetried = true, clockSkewRetries = 2)
 
         // When: a resume starts the request's next budget, and a copy is taken, as a machine's deepCopy does, and spent
         val fresh = RetryBudget()

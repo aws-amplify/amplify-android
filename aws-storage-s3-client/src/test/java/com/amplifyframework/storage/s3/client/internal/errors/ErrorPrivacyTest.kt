@@ -22,12 +22,16 @@ import aws.smithy.kotlin.runtime.auth.awscredentials.Credentials
 import aws.smithy.kotlin.runtime.auth.awscredentials.CredentialsProvider
 import aws.smithy.kotlin.runtime.auth.awscredentials.CredentialsProviderException
 import aws.smithy.kotlin.runtime.collections.Attributes
+import aws.smithy.kotlin.runtime.content.ByteStream
 import aws.smithy.kotlin.runtime.http.HttpBody
 import aws.smithy.kotlin.runtime.http.HttpErrorCode
 import aws.smithy.kotlin.runtime.http.HttpException
 import aws.smithy.kotlin.runtime.http.request.HttpRequest
 import aws.smithy.kotlin.runtime.http.response.HttpResponse
 import aws.smithy.kotlin.runtime.identity.IdentityProviderException
+import aws.smithy.kotlin.runtime.io.SdkBuffer
+import aws.smithy.kotlin.runtime.io.SdkSource
+import aws.smithy.kotlin.runtime.io.source
 import aws.smithy.kotlin.runtime.net.url.Url
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.foundation.credentials.AwsCredentials
@@ -66,11 +70,20 @@ import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
+import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
+import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
+import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
+import com.amplifyframework.storage.s3.client.internal.transport.UnreadableResponseException
+import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
+import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
+import com.amplifyframework.storage.s3.client.internal.transport.copyBody
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
+import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
+import com.amplifyframework.storage.s3.client.support.JvmFileInspector
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
 import com.amplifyframework.storage.s3.client.support.S3Call
 import com.amplifyframework.storage.s3.client.support.ScriptedMachine
@@ -109,6 +122,7 @@ import java.nio.file.NoSuchFileException
 import java.security.cert.CertificateException
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
 import kotlin.time.Duration
@@ -442,6 +456,32 @@ class ErrorPrivacyTest {
         val path = S3Path.fromIdentityId { identityId -> build(identityId).also { seen += listOf(identityId, it) } }
         return Source(name, null, cause = Cause.NONE, given = { seen }) { listFailure(path = path) }
     }
+
+    // An upload ID, which S3's NoSuchUpload body names.
+    private val uploadId = "VXBsb2FkIElEIGZvciBlbHZpbmcncyBteS1tb3ZpZS5tMnRzIHVwbG9hZA"
+
+    // A content type that names the identity ID, with a character a header can't carry.
+    private val contentType = "image/$identityId-é"
+
+    // A directory an app might pass as an upload's source, whose path names the identity ID.
+    private val sourceDirectory: File by lazy { Files.createTempDirectory(identityId).toFile() }
+
+    // What [inspect] refuses [file] with.
+    private fun FileInspector.refusalOf(file: File): AmplifyS3Exception =
+        shouldThrow<AmplifyS3Exception> { inspect(file) }
+
+    // A download's sink on a full device, whose writes fail naming the partial file.
+    private fun fullDevice() = object : DownloadSink {
+        override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int): Unit =
+            throw IOException("$localPath/.photo.jpg.part: No space left on device")
+
+        override fun truncate(size: Long) = Unit
+
+        override fun force() = Unit
+    }
+
+    // A download attempt's counter, which posts nowhere.
+    private fun counter() = ProgressCounter(AttemptTag(TransferId.random(), 0, 1), null) {}
 
     private val sources = listOf(
         Source("S3's AccessDenied, whose message names the object's ARN", "not authorized") {
@@ -946,6 +986,129 @@ class ErrorPrivacyTest {
                     TestTransferMachine(engine.log, key = key, stallTimeout = S3StallTimeout.Interval(1.seconds))
                 )
             }
+        },
+        // The SDK transport (PR 19): Android's network messages (spike S10), okio's and OkHttp's (J2, J3), S3's texts
+        // J4 found, an upload ID in S3's body, and the transport's, the inspector's and the header rules' own errors.
+        Source("a host lookup failure on the device, which names an access point's host", "Unable to resolve host") {
+            failure {
+                throw HttpException(
+                    UnknownHostException(
+                        "Unable to resolve host \"$accessPointHost\": No address associated with " +
+                            "hostname"
+                    ),
+                    retryable = true
+                )
+            }
+        },
+        Source("a refused connection on the device, naming the local address and port", "isConnected", false) {
+            failure { throw DeviceFailures.refused }
+        },
+        Source("a certificate for another host, which names the host, the pin, the DN and the SANs", "not verified") {
+            failure {
+                throw HttpException(
+                    SSLPeerUnverifiedException(
+                        "Hostname $accessPointHost not verified: certificate: sha256/0Abc=, " +
+                            "DN: CN=wrong.invalid, subjectAltNames: [wrong.invalid]"
+                    ),
+                    retryable = true
+                )
+            }
+        },
+        Source("okio's end of a chunk line, which can quote the response's bytes", "content=", holdsSecret = false) {
+            val bytes = key.encodeToByteArray().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+            failure { throw HttpException(java.io.EOFException("\\n not found: limit=0 content=$bytes…")) }
+        },
+        Source("a stale connection's end of stream, which names the virtual-hosted host", "end of stream on") {
+            failure {
+                throw HttpException(
+                    IOException("unexpected end of stream on https://$accessPointHost/..."),
+                    HttpErrorCode.CONNECTION_CLOSED,
+                    true
+                )
+            }
+        },
+        Source("S3's 403 for an expired presigned request, its body naming the query's parameters", "Request has") {
+            failure {
+                s3Response(
+                    403,
+                    s3ErrorXml("AccessDenied", "Request has expired", extra = "<X-Amz-Expires>900</X-Amz-Expires>")
+                )
+            }
+        },
+        Source("S3's NoSuchUpload, whose body names the upload ID", uploadId, holdsSecret = false) {
+            failure(S3Call.COMPLETE) {
+                s3Response(
+                    404,
+                    s3ErrorXml(
+                        "NoSuchUpload",
+                        "The specified multipart upload does not exist.",
+                        extra = "<UploadId>$uploadId</UploadId>"
+                    )
+                )
+            }
+        },
+        Source("a 2xx without its result, which the transport can't read", "response had no", holdsSecret = false) {
+            RetryPolicy.mapped(
+                failed(UnreadableResponseException("CompleteMultipartUpload", "ETag")),
+                S3Action.COMPLETE_MULTIPART
+            )
+        },
+        Source("an upload's file gone before the transport read it, named by its path", "No such file") {
+            val gone = File(Files.createTempDirectory(identityId).toFile(), "photo.jpg")
+            val transport = testClient(engine = CapturingHttpEngine()).core.context.transport
+            val target = ObjectTarget(ScopeKey.of("my-app-bucket", "us-east-1"), key, false)
+            val error = shouldThrow<Exception> {
+                transport.putObject(
+                    PutRequest(target, null, emptyMap(), null, 10),
+                    UploadBody.FileRegion(gone, 0, 9),
+                    ProgressCounter(AttemptTag(TransferId.random(), 0, 1), 10) {}
+                )
+            }.asThrown()
+            RetryPolicy.mapped(failed(error), S3Action.UPLOAD)
+        },
+        Source("a downloaded body's write to a partial file on a full device", "No space left") {
+            shouldThrow<AmplifyS3Exception> { copyBody(ByteStream.fromBytes(ByteArray(10)), fullDevice(), counter()) }
+        },
+        Source("a downloaded body's write on a full device, then its close naming the host", "No space left") {
+            val body = object : ByteStream.SourceStream() {
+                override val contentLength: Long = 10
+
+                override fun readFrom(): SdkSource = object : SdkSource {
+                    private val bytes = ByteArray(10).source()
+
+                    override fun read(sink: SdkBuffer, limit: Long): Long = bytes.read(sink, limit)
+
+                    override fun close(): Unit =
+                        throw IOException("unexpected end of stream on https://$accessPointHost/")
+                }
+            }
+            shouldThrow<AmplifyS3Exception> { copyBody(body, fullDevice(), counter()) }
+        },
+        Source("an upload's source missing, as the inspector finds it", "photo.jpg") {
+            JvmFileInspector.refusalOf(File("$localPath/$key"))
+        },
+        Source(
+            "a directory as an upload's source",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(sourceDirectory.path) }
+        ) {
+            JvmFileInspector.refusalOf(sourceDirectory)
+        },
+        Source("a metadata name a header can't hold", null, cause = Cause.NONE, given = { listOf("$key:") }) {
+            checkNotNull(UploadHeaders.failure(mapOf("$key:" to "value"), null))
+        },
+        Source(
+            "metadata names that differ only in case",
+            null,
+            cause = Cause.NONE,
+            given = { listOf("Account-123456789012", "account-123456789012") }
+        ) {
+            val names = mapOf("Account-123456789012" to "a", "account-123456789012" to "b")
+            checkNotNull(UploadHeaders.failure(names, null))
+        },
+        Source("a content type outside printable ASCII", null, cause = Cause.NONE, given = { listOf(contentType) }) {
+            checkNotNull(UploadHeaders.failure(emptyMap(), contentType))
         }
     )
 

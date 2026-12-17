@@ -16,10 +16,13 @@ package com.amplifyframework.storage.s3.client.support
 
 import aws.sdk.kotlin.services.s3.S3Client
 import aws.sdk.kotlin.services.s3.abortMultipartUpload
+import aws.sdk.kotlin.services.s3.completeMultipartUpload
 import aws.sdk.kotlin.services.s3.copyObject
 import aws.sdk.kotlin.services.s3.deleteObject
 import aws.sdk.kotlin.services.s3.headObject
 import aws.sdk.kotlin.services.s3.listObjectsV2
+import aws.sdk.kotlin.services.s3.model.CompletedMultipartUpload
+import aws.sdk.kotlin.services.s3.model.CompletedPart
 import aws.sdk.kotlin.services.s3.model.GetObjectRequest
 import aws.sdk.kotlin.services.s3.putObject
 import aws.smithy.kotlin.runtime.content.ByteStream
@@ -87,6 +90,7 @@ internal enum class S3Call {
     COPY,
     PUT,
     ABORT,
+    COMPLETE,
     DELETE;
 
     /** Sends this call through [client]; it returns only if S3 answered with success. */
@@ -120,6 +124,19 @@ internal enum class S3Call {
                 this.bucket = bucket
                 this.key = key
                 uploadId = "upload-1"
+            }
+            COMPLETE -> client.completeMultipartUpload {
+                this.bucket = bucket
+                this.key = key
+                uploadId = "upload-1"
+                multipartUpload = CompletedMultipartUpload {
+                    parts = listOf(
+                        CompletedPart {
+                            partNumber = 1
+                            eTag = "\"part-1\""
+                        }
+                    )
+                }
             }
             DELETE -> client.deleteObject {
                 this.bucket = bucket

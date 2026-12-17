@@ -71,7 +71,7 @@ class BucketResolverTest {
     private fun resolver(
         settings: ClientSettings = settings(),
         copy: (S3Client, String, Boolean) -> S3Client = { _, _, _ -> mockk(relaxed = true) }
-    ) = ServiceContext(settings, null, SdkClientCache(root, settings.configuration.region, copy)).buckets
+    ) = ServiceContext(settings, null, SdkClientCache(root, settings.configuration.region, copy = copy)).buckets
 
     private fun info(bucketName: String, region: String = "eu-west-1") =
         S3Bucket.fromBucketInfo(S3BucketInfo(bucketName, region))

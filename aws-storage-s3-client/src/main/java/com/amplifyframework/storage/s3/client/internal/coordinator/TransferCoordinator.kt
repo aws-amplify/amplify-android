@@ -435,7 +435,8 @@ internal class TransferCoordinator(
         }
         when (action) {
             is TransferAction.ResolveKey -> launch(entry, EffectRequest.ResolveKey(action.path, entry.context), io)
-            is TransferAction.Inspect -> launch(entry, EffectRequest.Inspect(action.file), blockingIo)
+            is TransferAction.Inspect ->
+                launch(entry, EffectRequest.Inspect(action.file, environment.inspector), blockingIo)
             is TransferAction.CheckDestination ->
                 launch(entry, EffectRequest.CheckDestination(action.destination), blockingIo)
             is TransferAction.CheckFreeSpace -> launch(entry, EffectRequest.FreeSpace(action.directory), blockingIo)

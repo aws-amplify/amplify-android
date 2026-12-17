@@ -58,11 +58,11 @@ data class AmplifyS3ClientOptions internal constructor(
     /**
      * Runs once in the constructor, after the region, credentials and S3 Express session auth (off) are set and before
      * the user-agent interceptor; changing the region or turning on acceleration is a validation error. Its retry
-     * settings apply to the request APIs; transfers retry under the client's own policy. Its interceptors never run for
-     * `getUrl`'s presigned URLs; its credentials and endpoint settings apply to them. A credentials provider set here
-     * is classified by the type of what it throws: the SDK's `CredentialsProviderException` or
-     * `IdentityProviderException` is [AmplifyS3CredentialsException], and its `ConfigurationException`
-     * [AmplifyS3ConfigurationException].
+     * settings, attempt and call timeouts and body logging apply to the request APIs; transfers retry and time out
+     * under the client's own policy, and log no bodies. Its interceptors never run for `getUrl`'s presigned URLs; its
+     * credentials and endpoint settings apply to them. A credentials provider set here is classified by the type of
+     * what it throws: the SDK's `CredentialsProviderException` or `IdentityProviderException` is
+     * [AmplifyS3CredentialsException], and its `ConfigurationException` [AmplifyS3ConfigurationException].
      */
     val configureClient: S3ClientConfigurationProvider?
 ) {
@@ -106,8 +106,9 @@ data class AmplifyS3ClientOptions internal constructor(
         fun configureClient(value: S3ClientConfigurationProvider?) = apply { configureClient = value }
 
         /**
-         * Kotlin DSL for [configureClient]: `configureClient { retryStrategy { maxAttempts = 5 } }`. Its retry settings
-         * apply to the request APIs; transfers retry under the client's own policy.
+         * Kotlin DSL for [configureClient]: `configureClient { retryStrategy { maxAttempts = 5 } }`. Its retry settings,
+         * attempt and call timeouts and body logging apply to the request APIs; transfers retry and time out under the
+         * client's own policy, and log no bodies.
          */
         @JvmSynthetic
         fun configureClient(value: S3Client.Config.Builder.() -> Unit) = apply {

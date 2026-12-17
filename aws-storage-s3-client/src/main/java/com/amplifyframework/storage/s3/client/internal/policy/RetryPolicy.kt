@@ -32,6 +32,7 @@ import com.amplifyframework.storage.s3.client.internal.errors.S3ErrorMapper
 import com.amplifyframework.storage.s3.client.internal.errors.S3ResponseDetails
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.internal.transport.UnreadableResponseException
 import java.io.FileNotFoundException
 import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
@@ -45,7 +46,9 @@ import kotlinx.coroutines.TimeoutCancellationException
  * - transient, and a counted failure with no response: 1 + 3 attempts, below `min(20 s, 0.5 s × 2^(n−1))`;
  * - throttled: 1 + 6 attempts, below `min(20 s, 1 s × 2^(n−1))`, which reaches the cap: 51 s at most in all;
  * - an expired session token: the first retried without a backoff and not counted, then transient;
- * - clock skew: the first retried without a backoff and not counted, then permanent: S3's 403 is access denied;
+ * - clock skew: the first two retried without a backoff and not counted, then permanent: S3's 403 is access denied.
+ *   Two, since a request signed and then held, as in a frozen process, teaches the SDK the hold as skew, so its first
+ *   retry is signed that far off and fails too (spike J4.3b);
  * - with no response from an attempt that wasn't countable (G2): not counted, below `min(30 s, 1 s × 2^(n−1))`;
  * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error.
  * The download and multipart specials are classes their machines decide before asking; [decide] fails them.
@@ -61,10 +64,10 @@ internal class RetryPolicy(private val random: Random) {
         countable: Boolean,
         budget: RetryBudget
     ): RetryDecision = when (classify(failure)) {
-        RetryClass.CLOCK_SKEW -> if (budget.clockSkewRetried) {
+        RetryClass.CLOCK_SKEW -> if (budget.clockSkewRetries >= CLOCK_SKEW_RETRIES) {
             fail(failure, action)
         } else {
-            budget.clockSkewRetried = true
+            budget.clockSkewRetries += 1
             RetryDecision.RetryNow
         }
         RetryClass.EXPIRED_CREDENTIALS -> if (budget.expiredCredentialsRetried) {
@@ -111,6 +114,9 @@ internal class RetryPolicy(private val random: Random) {
 
         /** Retries after throttling: 1 + 6 attempts, whose bounds reach [MAXIMUM_DELAY]. */
         const val THROTTLED_RETRIES = 6
+
+        /** Immediate retries after clock skew, not counted: a held request's hold is learned as skew (J4.3b). */
+        const val CLOCK_SKEW_RETRIES = 2
 
         /** The largest bound of a counted failure's backoff: 20 s. */
         const val MAXIMUM_DELAY = 20_000_000_000L
@@ -209,7 +215,8 @@ internal class RetryPolicy(private val random: Random) {
             }
         }
 
-        // Steps 5, 6, 8 and 9: a file that vanished, a timeout or an I/O failure, the closed engine, and the rest.
+        // Steps 5, 6, 8 and 9: a file that vanished, a timeout or an I/O failure, a response that couldn't be read, the
+        // closed engine, and the rest.
         private fun withoutResponse(error: Throwable): RetryClass {
             val chain = error.causeChain()
             return when {
@@ -217,10 +224,17 @@ internal class RetryPolicy(private val random: Random) {
                 // An attempt or call timeout set in configureClient: the request got no whole response.
                 error is ClientTimeoutException -> RetryClass.NO_RESPONSE
                 chain.any { it is IOException } || error.isNetworkHttpError() -> RetryClass.NO_RESPONSE
+                // A 2xx without its result, or one the SDK couldn't parse (spike J4): counted, since a malformed body
+                // repeats, and after the I/O test, so a parser's I/O failure stays one with no response.
+                error is UnreadableResponseException || error.isDeserializationFailure() -> RetryClass.TRANSIENT
                 error is HttpClientEngineClosedException -> RetryClass.CONFIGURATION
                 else -> RetryClass.UNKNOWN
             }
         }
+
+        // The SDK's deserialization failure, by class name as in the error mapper: it isn't on the compile classpath.
+        private fun Throwable.isDeserializationFailure() = generateSequence<Class<*>>(javaClass) { it.superclass }
+            .any { it.name == S3ErrorMapper.DESERIALIZATION_EXCEPTION }
 
         // At most RedactedCause.MAX_DEPTH throwables of the cause chain, so a cycle ends.
         private fun Throwable.causeChain() = generateSequence(this) { it.cause }.take(RedactedCause.MAX_DEPTH).toList()
@@ -265,7 +279,7 @@ internal enum class RetryClass {
     /** The SDK's configuration, an endpoint rule or a closed HTTP engine: permanent `configuration`. */
     CONFIGURATION,
 
-    /** `RequestTimeTooSkewed`, `RequestExpired`, `RequestInTheFuture`: retried once at once, uncounted, then permanent. */
+    /** `RequestTimeTooSkewed`, `RequestExpired`, `RequestInTheFuture`: two free retries at once, then permanent. */
     CLOCK_SKEW,
 
     /** A 400 `ExpiredToken` or `TokenRefreshRequired`: retried once at once, uncounted, then transient. */
@@ -274,7 +288,10 @@ internal enum class RetryClass {
     /** 429, 503 and the throttling codes: 1 + 6 attempts. */
     THROTTLED,
 
-    /** 500, 502, 504, `RequestTimeout`, `InternalError`, `OperationAborted`, a 200 carrying an error: 1 + 3. */
+    /**
+     * 500, 502, 504, `RequestTimeout`, `InternalError`, `OperationAborted`, a 200 carrying an error, and a 2xx without
+     * its result or that couldn't be parsed: 1 + 3.
+     */
     TRANSIENT,
 
     /** 412: a download machine restarts once without its pin, then fails (§5.14). */
@@ -318,8 +335,8 @@ internal data class RetryBudget(
     var uncounted: Int = 0,
     /** Whether the one free retry after an expired session token is spent. */
     var expiredCredentialsRetried: Boolean = false,
-    /** Whether the one free retry after clock skew is spent. */
-    var clockSkewRetried: Boolean = false
+    /** How many of the two free retries after clock skew are spent. */
+    var clockSkewRetries: Int = 0
 )
 
 /** What to do after a request's attempt failed. */

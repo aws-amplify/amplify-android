@@ -27,8 +27,8 @@ import org.junit.rules.Timeout
 
 /**
  * Lincheck model checking of the counter (§7 rule 4): one input is pending, the pump applies it while the transport
- * adds a byte, and once every pending input is applied the pump has read both bytes, in every interleaving, as in
- * either order of the two run one at a time (G4: none lost).
+ * adds a byte, or starts a pass and adds one, and once every pending input is applied the pump has read the count as
+ * it ended, in every interleaving, as in some order of the two run one at a time (G4: none lost).
  */
 class ProgressCounterLincheckTest {
     @get:Rule
@@ -56,6 +56,10 @@ class ProgressCounterLincheckTest {
     @Operation
     fun add() = counter.add(1)
 
+    /** A resend's new pass, which the transport's interceptor starts. */
+    @Operation
+    fun startPass() = counter.startPass()
+
     /** What the pump last read once it has applied every pending input. */
     @Operation
     fun settled(): Long {
@@ -81,6 +85,16 @@ class ProgressCounterLincheckTest {
                     parallel {
                         thread { actor(ProgressCounterLincheckTest::pump) }
                         thread { actor(ProgressCounterLincheckTest::add) }
+                    }
+                    post { actor(ProgressCounterLincheckTest::settled) }
+                }
+                addCustomScenario {
+                    parallel {
+                        thread { actor(ProgressCounterLincheckTest::pump) }
+                        thread {
+                            actor(ProgressCounterLincheckTest::startPass)
+                            actor(ProgressCounterLincheckTest::add)
+                        }
                     }
                     post { actor(ProgressCounterLincheckTest::settled) }
                 }

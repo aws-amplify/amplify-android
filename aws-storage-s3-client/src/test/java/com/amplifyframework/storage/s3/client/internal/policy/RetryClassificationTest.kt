@@ -36,8 +36,11 @@ import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
 import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
+import com.amplifyframework.storage.s3.client.internal.errors.S3ErrorMapper
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
+import com.amplifyframework.storage.s3.client.internal.transport.UnreadableResponseException
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
+import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.S3Call
 import com.amplifyframework.storage.s3.client.support.asThrown
 import com.amplifyframework.storage.s3.client.support.connectTimeout
@@ -46,6 +49,7 @@ import com.amplifyframework.storage.s3.client.support.droppedConnection
 import com.amplifyframework.storage.s3.client.support.failed
 import com.amplifyframework.storage.s3.client.support.fixedRandom
 import com.amplifyframework.storage.s3.client.support.gate
+import com.amplifyframework.storage.s3.client.support.measuredBodyFailures
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.s3Response
@@ -231,6 +235,59 @@ class RetryClassificationTest {
             }
         }
     }
+
+    @Test
+    fun `the measured failures with no response are no response, whatever their leaf, a hostname mismatch included`() =
+        runTest(timeout = 100.seconds) {
+            // Given: the chains spikes J2, J3 and S10 measured (gate 4.8), each thrown inside a real call: bodies cut
+            // short as OkHttp and okio report them, a reset, h2's bare length check, a stale chunked upload and a
+            // broken pipe; on ART, a host lookup over a GaiException, refused connections over an ErrnoException and a
+            // ConnectException, a connect timeout, a handshake closed early, whose EOFException isn't a cut body,
+            // untrusted and expired certificates, and a certificate for another host
+            val fixture = Fixture()
+            val rows = measuredBodyFailures() + DeviceFailures.network + listOf(
+                DeviceFailures.unknownHost,
+                DeviceFailures.untrusted,
+                DeviceFailures.expired,
+                DeviceFailures.hostnameMismatch
+            )
+
+            // When / Then: the same instance, and no response, counted only when its attempt was countable (G2)
+            rows.forEach { thrown ->
+                withClue(thrown.toString()) {
+                    fixture.answer = { throw thrown }
+                    val failure = fixture.failure { S3Call.PUT.send(fixture.own) }
+                    failure.error shouldBeSameInstanceAs thrown
+                    RetryPolicy.classify(failure) shouldBe RetryClass.NO_RESPONSE
+                }
+            }
+        }
+
+    @Test
+    fun `a 2xx without its result, or one the SDK can't parse, is transient, and so counted`() =
+        runTest(timeout = 100.seconds) {
+            // Given: the transport's own failure for a 2xx without its result, and the SDK's DeserializationException
+            // for a CompleteMultipartUpload 200 holding only the XML declaration, with no I/O failure behind it (spike
+            // J4 1n)
+            val fixture = Fixture()
+            val unparsable = fixture.failure(S3Call.COMPLETE, s3Response(200, "<?xml version=\"1.0\"?>\n\n"))
+            val unreadable = failed(UnreadableResponseException("CompleteMultipartUpload", "ETag"))
+
+            // When / Then: transient, so 1 + 3 attempts whatever the attempt's countability, then the unreadable
+            // response's unknown error (gate 4.12)
+            unparsable.error.javaClass.name shouldBe S3ErrorMapper.DESERIALIZATION_EXCEPTION
+            listOf(unparsable, unreadable).forEach { failure ->
+                withClue(failure.error.javaClass.name) {
+                    RetryPolicy.classify(failure) shouldBe RetryClass.TRANSIENT
+                    val policy = RetryPolicy(fixedRandom(0.5))
+                    val budget = RetryBudget()
+                    val decisions = List(4) { policy.decide(failure, S3Action.COMPLETE_MULTIPART, false, budget) }
+                    decisions.take(3).all { it is RetryDecision.RetryAfter && it.counted } shouldBe true
+                    decisions[3].shouldBeInstanceOf<RetryDecision.Fail>().error.message shouldBe
+                        "S3's response could not be read."
+                }
+            }
+        }
 
     @Test
     fun `a timeout set in configureClient, endpoint rules and a closed engine are classified by type`() =

@@ -18,6 +18,7 @@ import aws.sdk.kotlin.services.s3.S3Client
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeSameInstanceAs
+import io.kotest.matchers.types.shouldNotBeSameInstanceAs
 import io.mockk.mockk
 import io.mockk.verify
 import java.util.Collections
@@ -61,6 +62,40 @@ class SdkClientCacheTest {
             Triple(root, "eu-west-1", false),
             Triple(root, "eu-west-1", true)
         )
+    }
+
+    @Test
+    fun `transfer clients are copies of the root of their own, one per pair, the default pair's included`() {
+        // Given: a cache whose transfer copies and request copies are recorded apart
+        val transferCopies = Collections.synchronizedList(mutableListOf<Triple<S3Client, String, Boolean>>())
+        val requestCopies = Collections.synchronizedList(mutableListOf<Triple<S3Client, String, Boolean>>())
+        val cache = SdkClientCache(
+            root,
+            "us-east-1",
+            transferCopy = { from, region, accelerate ->
+                transferCopies += Triple(from, region, accelerate)
+                mockk(relaxed = true)
+            }
+        ) { from, region, accelerate ->
+            requestCopies += Triple(from, region, accelerate)
+            mockk(relaxed = true)
+        }
+
+        // When: the transfer clients of two pairs, each looked up twice, and the default pair's request client
+        val first = listOf(cache.transferClient("us-east-1", false), cache.transferClient("eu-west-1", true))
+        val second = listOf(cache.transferClient("us-east-1", false), cache.transferClient("eu-west-1", true))
+        val request = cache.client("us-east-1", accelerate = false)
+
+        // Then: each pair's transfer client was copied from the root once, even the default pair's, which isn't the
+        // root; the request client is still the root, and no request copy was made (D41)
+        first.zip(second).forEach { (made, found) -> found shouldBeSameInstanceAs made }
+        first.forEach { it shouldNotBeSameInstanceAs root }
+        request shouldBeSameInstanceAs root
+        transferCopies shouldContainExactlyInAnyOrder listOf(
+            Triple(root, "us-east-1", false),
+            Triple(root, "eu-west-1", true)
+        )
+        requestCopies shouldBe emptyList()
     }
 
     @Test

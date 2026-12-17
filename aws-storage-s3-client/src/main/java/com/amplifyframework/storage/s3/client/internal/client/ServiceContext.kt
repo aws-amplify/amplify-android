@@ -15,11 +15,13 @@
 package com.amplifyframework.storage.s3.client.internal.client
 
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
+import com.amplifyframework.storage.s3.client.internal.transport.SdkTransport
+import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
 
 /**
- * What one client's operations and transfers work with: its settings, its identity ID provider, its SDK clients and
- * its bucket resolver. A transfer keeps the context of the client that started it; the close PR adds the context's
- * closed state.
+ * What one client's operations and transfers work with: its settings, its identity ID provider, its SDK clients, its
+ * bucket resolver and its transfers' transport. A transfer keeps the context of the client that started it; the close
+ * PR adds the context's closed state.
  */
 internal class ServiceContext(
     val settings: ClientSettings,
@@ -28,4 +30,7 @@ internal class ServiceContext(
 ) {
     /** Resolves an operation's bucket to its scope, and gives the SDK client for a scope; its operations share it. */
     val buckets = BucketResolver(settings, clients)
+
+    /** Sends its transfers' requests on [clients]' transfer clients, which it makes on first use (D41). */
+    val transport: TransferTransport = SdkTransport(clients)
 }

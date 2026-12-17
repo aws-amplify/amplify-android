@@ -27,12 +27,15 @@ import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
+import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.ListPartsRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
+import com.amplifyframework.storage.s3.client.internal.transport.OffsetSink
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
 import java.io.File
 import java.io.IOException
+import java.util.TreeMap
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -50,8 +53,8 @@ internal sealed interface EffectRequest {
     /** Resolves [path] with [context]'s identity ID provider, which is app code (T10). */
     data class ResolveKey(val path: S3Path, val context: ServiceContext) : EffectRequest
 
-    /** Inspects an upload's source. */
-    data class Inspect(val file: File) : EffectRequest
+    /** Inspects an upload's source with [inspector], opening nothing. */
+    data class Inspect(val file: File, val inspector: FileInspector) : EffectRequest
 
     /** Checks a download's destination before its first request. */
     data class CheckDestination(val destination: File) : EffectRequest
@@ -145,8 +148,9 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
             EffectOutcome.Deleted
         }
         is EffectRequest.Abort -> abort(request)
-        // Filled by the PRs that first ask for them: the SDK transport's inspector, downloadFile and uploadData.
-        is EffectRequest.Inspect -> EffectOutcome.Failed(notYetImplemented("Inspecting an upload's file"))
+        // Its refusals are local-file errors, which name no path.
+        is EffectRequest.Inspect -> EffectOutcome.Inspected(request.inspector.inspect(request.file))
+        // Filled by the PRs that first ask for them: downloadFile and uploadData.
         is EffectRequest.CheckDestination ->
             EffectOutcome.Failed(notYetImplemented("Checking a download's destination"))
         is EffectRequest.FreeSpace -> EffectOutcome.Failed(notYetImplemented("Checking free space"))
@@ -177,9 +181,11 @@ private suspend fun send(effect: EffectRequest.Attempt): AttemptOutcome {
         is AttemptRequest.UploadPart ->
             AttemptOutcome.UploadPart(transport.uploadPart(request.request, request.body, effect.counter))
         is AttemptRequest.Get -> {
-            // An attempt keeps only the bytes counted before it, so a stray chunk of an earlier one goes (§5.13, G10).
+            // An attempt keeps only the bytes counted before it, so a stray chunk of an earlier one goes (§5.13, G10),
+            // and writes its own from there.
             sinkIo { request.sink.truncate(request.from) }
-            AttemptOutcome.Get(transport.getObject(request.request, request.sink, effect.counter))
+            val sink = OffsetSink(request.sink, request.from)
+            AttemptOutcome.Get(transport.getObject(request.request, sink, effect.counter))
         }
         is AttemptRequest.Create -> AttemptOutcome.Created(transport.createMultipartUpload(request.request))
         is AttemptRequest.Complete -> AttemptOutcome.Completed(transport.completeMultipartUpload(request.request))
@@ -206,20 +212,21 @@ private suspend fun abort(effect: EffectRequest.Abort): EffectOutcome = try {
 /** The most ListParts pages one listing asks for: one per part at worst. */
 internal const val MAXIMUM_PART_PAGES = 10_000
 
-// Every page, until one is the last, repeats a marker an earlier page gave, or MAXIMUM_PART_PAGES have come.
+// Every page, until one is the last, gives a marker that doesn't pass the one it was asked after, which a repeated or
+// backwards marker of an endpoint other than S3 would (spike J4), or MAXIMUM_PART_PAGES have come. Each part number
+// once, its first listing, in number order.
 private suspend fun everyPart(transport: TransferTransport, request: ListPartsRequest): List<ListedPart> {
-    val parts = mutableListOf<ListedPart>()
-    val markers = HashSet<Int>()
+    val parts = TreeMap<Int, ListedPart>()
     var marker: Int? = null
     repeat(MAXIMUM_PART_PAGES) {
         currentCoroutineContext().ensureActive()
         val page = transport.listParts(request, marker)
-        parts += page.parts
-        val next = page.nextMarker ?: return parts
-        if (!markers.add(next)) return parts
+        page.parts.forEach { parts.putIfAbsent(it.number, it) }
+        val next = page.nextMarker ?: return parts.values.toList()
+        if (marker?.let { next <= it } == true) return parts.values.toList()
         marker = next
     }
-    return parts
+    return parts.values.toList()
 }
 
 private suspend fun rethrowIfOwnCancellation(error: Throwable) {

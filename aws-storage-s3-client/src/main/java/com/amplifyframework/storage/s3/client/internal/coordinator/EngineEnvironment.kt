@@ -29,8 +29,9 @@ import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
+import com.amplifyframework.storage.s3.client.internal.transport.AndroidFileInspector
+import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
-import com.amplifyframework.storage.s3.client.internal.transport.UnavailableTransport
 import java.io.File
 import kotlin.random.Random
 import kotlinx.coroutines.CoroutineDispatcher
@@ -66,8 +67,10 @@ internal class EngineEnvironment(
      * only effects make one. The default, for test engines that stage and sweep nothing, has no files.
      */
     val locations: (ScopeKey) -> TransferStoreLocation = { error("This engine keeps no files.") },
-    /** The transport a client context's transfers send through. */
-    val transports: (ServiceContext) -> TransferTransport = { UnavailableTransport },
+    /** The transport a client context's transfers send through: the context's own, over its transfer clients. */
+    val transports: (ServiceContext) -> TransferTransport = { it.transport },
+    /** Reads an upload source's identity, on the blocking-I/O lane: `Os.stat` unless a test passes its own. */
+    val inspector: FileInspector = AndroidFileInspector(),
     /** A coordinator's own release queue, since a poll drains every release. */
     val releaseQueues: () -> ReleaseQueue = ::GcReleaseQueue,
     /** Runs an effect's body: a test seam, so a test can answer an effect whose body a later PR writes. */

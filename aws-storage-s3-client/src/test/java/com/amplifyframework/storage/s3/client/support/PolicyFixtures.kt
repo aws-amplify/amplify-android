@@ -27,9 +27,15 @@ import com.amplifyframework.storage.s3.client.internal.policy.RunGate
 import java.io.EOFException
 import java.io.IOException
 import java.net.ConnectException
+import java.net.ProtocolException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertificateException
+import java.security.cert.CertificateExpiredException
 import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.random.Random
 
 /** An attempt that failed with [error], the credentials provider having thrown [providerFailure] in it, if anything. */
@@ -105,6 +111,139 @@ internal fun connectTimeout() = okHttpFailure(SocketTimeoutException("connect ti
 
 /** A TLS handshake that failed: `TLS_NEGOTIATION_ERROR`. */
 internal fun tlsFailure() = okHttpFailure(SSLHandshakeException("Remote host terminated the handshake"))
+
+/** A leaf below an `IOException`, as Android's `GaiException` is: a `RuntimeException`, never an I/O error. */
+internal class GaiStandIn(message: String) : RuntimeException(message)
+
+/** A failure's leaf below an `IOException`, as Android's `ErrnoException` is: an `Exception`, never an I/O error. */
+internal class ErrnoStandIn(message: String) : Exception(message)
+
+/**
+ * The failures with no response spike J3 measured in the copy loop, and J2 for uploads, on the JVM over HTTP/1.1:
+ * OkHttp's end of a body cut short, okio's at a chunk line, a reset, h2's bare length check, a stale pooled connection
+ * under a chunked upload, and a broken pipe mid-body.
+ */
+internal fun measuredBodyFailures(): List<Throwable> = listOf(
+    HttpException(ProtocolException("unexpected end of stream"), retryable = true),
+    HttpException(EOFException("\\n not found: limit=0 content=0d0a…"), retryable = true),
+    HttpException(SocketException("Connection reset"), retryable = true),
+    aws.smithy.kotlin.runtime.io.EOFException(
+        "Expected 300000 bytes but received 150001 bytes. The connection may have been closed prematurely."
+    ),
+    HttpException(
+        IOException("unexpected end of stream on http://localhost:52695/...", EOFException("\\n not found: limit=0")),
+        HttpErrorCode.CONNECTION_CLOSED,
+        true
+    ),
+    HttpException(SocketException("Broken pipe"), retryable = true)
+)
+
+/** Spike S10's chains on ART (API 24-36), with stand-ins for the platform's leaves that aren't I/O errors. */
+internal object DeviceFailures {
+    val unknownHost = HttpException(
+        UnknownHostException(
+            "Unable to resolve host \"my-app-bucket.s3.us-east-1.amazonaws.com\": No address " +
+                "associated with hostname"
+        ).apply {
+            initCause(GaiStandIn("android_getaddrinfo failed: EAI_NODATA (No address associated with hostname)"))
+        },
+        retryable = true
+    )
+
+    val refused = HttpException(
+        ConnectException(
+            "failed to connect to /10.0.2.2 (port 18498) from /10.0.2.16 (port 51284) after 2000ms: " +
+                "isConnected failed: ECONNREFUSED (Connection refused)"
+        ).apply {
+            initCause(ErrnoStandIn("isConnected failed: ECONNREFUSED (Connection refused)"))
+        },
+        retryable = true
+    )
+
+    val refusedOnApi24 = HttpException(
+        ConnectException("Failed to connect to /127.0.0.1:18499").apply {
+            initCause(ConnectException("Connection refused"))
+        },
+        retryable = true
+    )
+
+    val connectTimeout = HttpException(
+        SocketTimeoutException("failed to connect to /10.0.2.2 (port 18498) from /10.0.2.16 (port 39192) after 2000ms"),
+        HttpErrorCode.CONNECT_TIMEOUT,
+        true
+    )
+
+    val untrusted = HttpException(
+        SSLHandshakeException("Trust anchor for certification path not found.").apply {
+            initCause(
+                CertificateException("Trust anchor for certification path not found.").apply {
+                    initCause(CertPathValidatorException("Trust anchor for certification path not found."))
+                }
+            )
+        },
+        HttpErrorCode.TLS_NEGOTIATION_ERROR,
+        true
+    )
+
+    val expired = HttpException(
+        SSLHandshakeException("Chain validation failed").apply {
+            initCause(
+                CertificateException("Chain validation failed").apply {
+                    // Its one-argument constructor sets a null cause, which initCause can't replace.
+                    initCause(
+                        CertPathValidatorException(
+                            "timestamp check failed",
+                            CertificateExpiredException("Certificate expired at Mon Jan 01 2024")
+                        )
+                    )
+                }
+            )
+        },
+        HttpErrorCode.TLS_NEGOTIATION_ERROR,
+        true
+    )
+
+    val handshakeClosed = HttpException(
+        SSLHandshakeException("connection closed").apply { initCause(EOFException("connection closed")) },
+        HttpErrorCode.TLS_NEGOTIATION_ERROR,
+        true
+    )
+
+    val reset = HttpException(SocketException("Connection reset"), retryable = true)
+
+    val hostnameMismatch = HttpException(
+        SSLPeerUnverifiedException(
+            "Hostname 10.0.2.2 not verified: certificate: sha256/0Abc=, DN: CN=wrong.invalid, " +
+                "subjectAltNames: [wrong.invalid]"
+        ),
+        retryable = true
+    )
+
+    /** Every chain but the host lookup, the hostname mismatch and the untrusted chains, which get texts of their own. */
+    val network = listOf(refused, refusedOnApi24, connectTimeout, handshakeClosed, reset)
+}
+
+/**
+ * OkHttp 5.5.1's other peer failures, from its sources, for a certificate pinner set in configureClient: no pin
+ * matched (`CertificatePinner.check`), and an untrusted chain, which Android's `AndroidCertificateChainCleaner` wraps.
+ */
+internal object PeerFailures {
+    val pinMismatch = HttpException(
+        SSLPeerUnverifiedException(
+            "Certificate pinning failure!\n  Peer certificate chain:\n" +
+                "    sha256/0Abc=: CN=my-app-bucket.s3.amazonaws.com\n" +
+                "  Pinned certificates for my-app-bucket.s3.amazonaws.com:\n    sha256/9Xyz="
+        ),
+        retryable = true
+    )
+
+    val cleanedUntrusted = HttpException(
+        SSLPeerUnverifiedException("Trust anchor for certification path not found.").apply {
+            initCause(CertificateException("Trust anchor for certification path not found."))
+        },
+        retryable = true
+    )
+}
 
 /** A random source whose every double is [value], for exact jitter. */
 internal fun fixedRandom(value: Double): Random = object : Random() {

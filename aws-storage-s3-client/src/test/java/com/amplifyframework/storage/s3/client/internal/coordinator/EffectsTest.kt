@@ -29,9 +29,11 @@ import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ContentRange
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
+import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.ListPartsRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
@@ -40,6 +42,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PartsPage
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
+import com.amplifyframework.storage.s3.client.internal.transport.UploadSourceErrors
 import com.amplifyframework.storage.s3.client.support.Answer
 import com.amplifyframework.storage.s3.client.support.FakeTransport
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
@@ -172,36 +175,38 @@ class EffectsTest {
         }
 
     @Test
-    fun `a download attempt cuts its sink to the bytes it keeps before it sends`() = runTest(timeout = 10.seconds) {
-        // Given: a sink that records its cuts and writes, and a transport whose GetObject records the cuts made so far
-        val calls = mutableListOf<String>()
-        val sink = object : DownloadSink {
-            override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) {
-                calls += "write $position"
+    fun `a download attempt cuts its sink to the bytes it keeps before it sends, then writes on from there`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a sink that records its cuts and writes, and a transport whose GetObject records the cuts made so
+            // far and writes its body's 60 bytes at its sink's position 0, as the SDK transport does
+            val calls = mutableListOf<String>()
+            val sink = object : DownloadSink {
+                override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) {
+                    calls += "write $position"
+                }
+
+                override fun truncate(size: Long) {
+                    calls += "truncate $size"
+                }
+
+                override fun force() = Unit
+            }
+            val response = ObjectResponse(206, "\"pin\"", null, 60, ContentRange(40, 99, 100), null, null, emptyMap())
+            val transport = FakeTransport().apply {
+                script(GET, {
+                    calls += "get"
+                    checkNotNull(this.sink).write(0, ByteArray(60), 0, 60)
+                    GetOutcome(response, 60)
+                })
             }
 
-            override fun truncate(size: Long) {
-                calls += "truncate $size"
-            }
+            // When: an attempt resumes with 40 bytes kept
+            val outcome = perform(attempt(testGet(sink = sink, from = 40), transport))
 
-            override fun force() = Unit
+            // Then: the sink was cut to 40 bytes before the request, and the body's first byte went at byte 40
+            calls shouldBe listOf("truncate 40", "get", "write 40")
+            outcome shouldBe EffectOutcome.Attempted(AttemptOutcome.Get(GetOutcome(response, 60)))
         }
-        val response = ObjectResponse(206, "\"pin\"", null, 60, ContentRange(40, 99, 100), null, null, emptyMap())
-        val transport = FakeTransport().apply {
-            script(GET, {
-                calls += "get"
-                checkNotNull(this.sink).write(40, ByteArray(60), 0, 60)
-                GetOutcome(response, 60)
-            })
-        }
-
-        // When: an attempt resumes with 40 bytes kept
-        val outcome = perform(attempt(testGet(sink = sink, from = 40), transport))
-
-        // Then: the sink was cut to 40 bytes before the request, and the body went on from there
-        calls shouldBe listOf("truncate 40", "get", "write 40")
-        outcome shouldBe EffectOutcome.Attempted(AttemptOutcome.Get(GetOutcome(response, 60)))
-    }
 
     @Test
     fun `a download sink that can't be cut or forced fails as a local file, never the network`() =
@@ -285,10 +290,10 @@ class EffectsTest {
         }
 
     @Test
-    fun `ListParts pages until the last page, a marker given before, or 10,000 pages`() =
+    fun `ListParts pages until the last page, a marker that doesn't pass the last one, or 10,000 pages`() =
         runTest(timeout = 10.seconds) {
             // Given: three transports: one whose second page is the last, one whose third page gives the first page's
-            // marker again, and one whose pages never end
+            // marker again, which doesn't pass the second page's, and one whose pages never end
             val request = AttemptRequest.ListParts(ListPartsRequest(target, "upload-1"))
             val ending = FakeTransport().apply {
                 script(
@@ -324,6 +329,33 @@ class EffectsTest {
         }
 
     @Test
+    fun `ListParts keeps each part number once, in number order, and stops at a marker that goes back`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an endpoint other than S3 whose pages list parts out of order, list part 2 twice, and whose second
+            // page's marker, 1, goes back past the first page's, 2 (spike J4's BACKWARDS shape)
+            val request = AttemptRequest.ListParts(ListPartsRequest(target, "upload-1"))
+            val twice = ListedPart(2, 1_024, "\"again\"")
+            val backwards = FakeTransport().apply {
+                script(
+                    LIST_PARTS,
+                    returning(PartsPage(listOf(part(2), part(1)), 2)),
+                    returning(PartsPage(listOf(part(4), twice, part(3)), 1)),
+                    returning(PartsPage(listOf(part(5)), null))
+                )
+            }
+
+            // When
+            val listed = perform(attempt(request, backwards))
+
+            // Then: two pages read, the third never asked for; each part once, its first listing, in number order, as
+            // PartsListed promises
+            listed shouldBe EffectOutcome.Attempted(
+                AttemptOutcome.PartsListed(listOf(part(1), part(2), part(3), part(4)))
+            )
+            backwards.calls.map { it.marker } shouldBe listOf(null, 2)
+        }
+
+    @Test
     fun `a checkpoint forces its sink, a delete deletes its file, and an abort's failure is the transport's`() =
         runTest(timeout = 10.seconds) {
             // Given: a sink that counts its forces, a file, and a transport whose abort fails
@@ -355,10 +387,29 @@ class EffectsTest {
         }
 
     @Test
+    fun `an inspection gives its inspector's identity, and its refusal as it is`() = runTest(timeout = 10.seconds) {
+        // Given: an inspector that identifies one file and refuses another as missing
+        val identity = SourceIdentity(size = 7, mtimeNs = 1, ctimeNs = 2, inode = 3, device = 65_056, mode = 0x81A4)
+        val missing = UploadSourceErrors.missing()
+        val inspector = object : FileInspector {
+            override fun inspect(file: File): SourceIdentity = if (file.name == "a.txt") identity else throw missing
+
+            override fun isSameFile(stored: SourceIdentity, now: SourceIdentity, file: File) = stored == now
+        }
+
+        // When
+        val inspected = perform(EffectRequest.Inspect(File("/data/a.txt"), inspector))
+        val refused = perform(EffectRequest.Inspect(File("/data/b.txt"), inspector))
+
+        // Then: the identity, and the inspector's own local-file error
+        inspected shouldBe EffectOutcome.Inspected(identity)
+        refused.shouldBeInstanceOf<EffectOutcome.Failed>().error shouldBeSameInstanceAs missing
+    }
+
+    @Test
     fun `the effects later PRs fill fail as not implemented yet`() = runTest(timeout = 10.seconds) {
-        // Given: the effects whose bodies the SDK transport, downloadFile and uploadData PRs write
+        // Given: the effects whose bodies the downloadFile and uploadData PRs write
         val unfilled = mapOf(
-            EffectRequest.Inspect(File("/data/a.txt")) to "Inspecting an upload's file",
             EffectRequest.CheckDestination(File("/data/a.txt")) to "Checking a download's destination",
             EffectRequest.FreeSpace(File("/data")) to "Checking free space",
             EffectRequest.Stage(ByteArray(4)) { File("/data") } to "Staging uploadData's bytes",

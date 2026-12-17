@@ -18,6 +18,7 @@ import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
+import com.amplifyframework.storage.s3.client.S3Item
 import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.S3TransferState.CANCELLED
@@ -32,11 +33,14 @@ import com.amplifyframework.storage.s3.client.internal.TransferHandle
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
+import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ContentRange
+import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
@@ -829,5 +833,38 @@ class TransferCoordinatorTest {
         // Then: the first's pause was applied; the second's, queued behind it, never was
         engine.log.lines(first.id) shouldBe listOf("start", "pause")
         engine.log.lines(second.id) shouldBe listOf("start")
+    }
+
+    @Test
+    fun `an Inspect action runs the engine's own inspector, and its machine gets the identity`() {
+        // Given: an engine whose inspector records what it was asked about, and a machine that inspects its source
+        val asked = ConcurrentLinkedQueue<File>()
+        val identity = SourceIdentity(size = 7, mtimeNs = 1, ctimeNs = 2, inode = 3, device = 65_056, mode = 0x81A4)
+        val inspector = object : FileInspector {
+            override fun inspect(file: File): SourceIdentity = identity.also { asked += file }
+
+            override fun isSameFile(stored: SourceIdentity, now: SourceIdentity, file: File) = stored == now
+        }
+        engineTest(inspector = inspector) { engine ->
+            val id = TransferId.random()
+            val source = File("/data/user/0/com.example/files/a.jpg")
+            val uploaded = TransferValue.Upload(S3UploadResult(S3Item("a.jpg")))
+            val machine = ScriptedMachine(id) { event ->
+                when (event) {
+                    TransferEvent.Start -> listOf(TransferAction.Inspect(source))
+                    is TransferEvent.Inspected -> listOf(TransferAction.Finish(Result.Success(uploaded)))
+                    else -> emptyList()
+                }
+            }
+
+            // When
+            val upload = engine.submit(machine, id)
+            advanceUntilIdle()
+
+            // Then: the environment's inspector ran for the source, and the machine got its identity
+            asked.toList() shouldBe listOf(source)
+            machine.events shouldContain TransferEvent.Inspected(identity)
+            upload.handle.state shouldBe COMPLETED
+        }
     }
 }

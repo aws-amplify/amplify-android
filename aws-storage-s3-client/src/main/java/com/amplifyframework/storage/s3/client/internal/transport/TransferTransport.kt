@@ -16,15 +16,19 @@ package com.amplifyframework.storage.s3.client.internal.transport
 
 import com.amplifyframework.storage.s3.client.S3ByteRange
 import com.amplifyframework.storage.s3.client.S3ServerSideEncryption
-import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import java.io.File
 
 /**
- * The transfer engine's S3 requests, one SDK call per attempt and nothing retried below it: one per client context.
- * A request's failure is thrown as it is, for the retry policy to classify, but an `IOException` from
- * [DownloadSink.write] is the local file's, so [getObject] throws it as an `AmplifyS3LocalFileException`, as the
- * effect does for the sink's cut and force (§5.7 step 7). Cancelling the calling coroutine cancels the call.
+ * The transfer engine's S3 requests, one SDK call per attempt: one per client context. Below a call only OkHttp sends
+ * a request again, a bodiless or replayable one on a new connection when a pooled one fails (spike J2). Before sending,
+ * a call refuses what it can't send: headers it can't carry (`AmplifyS3ValidationException`), acceleration for a bucket
+ * that can't have it (`AmplifyS3ConfigurationException`, D33), and a content length that isn't its body's
+ * (`IllegalArgumentException`, a machine's bug). Any other failure is thrown as it is, for the retry policy to
+ * classify, with two exceptions: an `IOException` from [DownloadSink.write] is the local file's, so [getObject] throws
+ * it as an `AmplifyS3LocalFileException`, as the effect does for the sink's cut and force (§5.7 step 7); and a 2xx
+ * without what its call exists for, such as an upload ID or an ETag, is the transport's own
+ * `UnreadableResponseException` (spike J4). Cancelling the calling coroutine cancels the call.
  */
 internal interface TransferTransport {
     /** One PutObject of [body], counting the bytes sent into [counter]; S3's ETag and version ID. */
@@ -33,7 +37,10 @@ internal interface TransferTransport {
     /** One UploadPart of [body], counting the bytes sent into [counter]; the part's ETag. */
     suspend fun uploadPart(request: PartRequest, body: UploadBody, counter: ProgressCounter): String
 
-    /** One GetObject into [sink], reporting the response to [counter] before its body, then the bytes it wrote. */
+    /**
+     * One GetObject into [sink], reporting the response to [counter] before its body, then the bytes it wrote; the
+     * attempt's first byte goes at [sink]'s position 0, so the effect gives it the sink from where the attempt resumes.
+     */
     suspend fun getObject(request: GetRequest, sink: DownloadSink, counter: ProgressCounter): GetOutcome
 
     /** One CreateMultipartUpload; S3's upload ID. */
@@ -172,7 +179,10 @@ internal sealed interface UploadBody {
  * `IOException` from any of them is the local file's failure, never the network's (§5.7 step 7).
  */
 internal interface DownloadSink {
-    /** Writes [length] bytes of [buffer] from [offset] at [position], counted from the transfer's first byte. */
+    /**
+     * Writes [length] bytes of [buffer] from [offset] at [position], counted from this sink's first byte: the
+     * transfer's for a partial file or array, the attempt's for the [OffsetSink] the transport is given.
+     */
     fun write(position: Long, buffer: ByteArray, offset: Int, length: Int)
 
     /** Cuts the sink to [size] bytes, before an attempt that resumes from there. */
@@ -182,23 +192,15 @@ internal interface DownloadSink {
     fun force()
 }
 
-/** The transport until the SDK one: every call fails, which no API reaches before the first transfer API. */
-internal object UnavailableTransport : TransferTransport {
-    override suspend fun putObject(request: PutRequest, body: UploadBody, counter: ProgressCounter) = unavailable()
+/**
+ * [sink] from its byte [base] on: a write at position p goes to [base] + p, so an attempt that resumes after [base]
+ * bytes writes its body's bytes at their place in the transfer (§5.13, G10).
+ */
+internal class OffsetSink(private val sink: DownloadSink, private val base: Long) : DownloadSink {
+    override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) =
+        sink.write(base + position, buffer, offset, length)
 
-    override suspend fun uploadPart(request: PartRequest, body: UploadBody, counter: ProgressCounter) = unavailable()
+    override fun truncate(size: Long) = sink.truncate(base + size)
 
-    override suspend fun getObject(request: GetRequest, sink: DownloadSink, counter: ProgressCounter) = unavailable()
-
-    override suspend fun createMultipartUpload(request: CreateRequest) = unavailable()
-
-    override suspend fun completeMultipartUpload(request: CompleteRequest) = unavailable()
-
-    override suspend fun abortMultipartUpload(request: AbortRequest) = unavailable()
-
-    override suspend fun listParts(request: ListPartsRequest, marker: Int?) = unavailable()
-
-    override suspend fun headObject(request: HeadRequest) = unavailable()
-
-    private fun unavailable(): Nothing = throw notYetImplemented("Transfer requests")
+    override fun force() = sink.force()
 }

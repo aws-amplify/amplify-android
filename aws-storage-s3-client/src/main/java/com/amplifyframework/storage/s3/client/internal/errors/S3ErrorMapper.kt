@@ -30,11 +30,13 @@ import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3NotFoundException
 import com.amplifyframework.storage.s3.client.AmplifyS3ServiceException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
+import com.amplifyframework.storage.s3.client.internal.transport.UnreadableResponseException
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.UnknownHostException
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -277,7 +279,7 @@ internal object S3ErrorMapper {
                     "uses it.",
                 RedactedCause(error)
             )
-            error.isUnreadableResponse() ->
+            error.isUnreadableResponse() || error is UnreadableResponseException ->
                 AmplifyS3UnknownException(Text.UNREADABLE_RESPONSE, Text.RETRY_LATER, RedactedCause(error))
             related.any { it is UnknownHostException } -> AmplifyS3UnknownException(
                 "S3's host could not be found.",
@@ -285,10 +287,18 @@ internal object S3ErrorMapper {
                     "configureClient.",
                 RedactedCause(error)
             )
+            // Before the peer row: Android's chain cleaner wraps an untrusted chain in SSLPeerUnverifiedException.
             related.any { it is CertificateException || it is CertPathValidatorException } -> AmplifyS3UnknownException(
                 "The server's TLS certificate could not be trusted.",
                 "Check that the device's date and time are correct, and that no proxy or filter intercepts HTTPS, " +
                     "then retry the operation.",
+                RedactedCause(error)
+            )
+            // OkHttp's peer checks: a certificate for another host (spike S10), or no match for a pinner's pins.
+            related.any { it is SSLPeerUnverifiedException } -> AmplifyS3UnknownException(
+                "The server's TLS certificate was not accepted for S3's host.",
+                "Check any endpoint or certificate pinner set in configureClient, and that no proxy or filter " +
+                    "intercepts HTTPS, then retry the operation.",
                 RedactedCause(error)
             )
             chain.any { it is IOException } || error.isNetworkHttpError() -> AmplifyS3UnknownException(

@@ -55,6 +55,8 @@ dependencies {
     testImplementation(libs.test.lincheck)
     testImplementation(libs.androidx.sqlite.bundled.jvm)
     testImplementation(libs.androidx.sqlite.jvm)
+    // The transport's wire tests: the SDK's own OkHttp engine against a server on 127.0.0.1.
+    testImplementation(libs.test.mockwebserver)
     testImplementation(project(":testutils"))
 
     // androidTestImplementation: device tests only, so the published module never depends on :core.
