@@ -51,6 +51,7 @@ dependencies {
     testImplementation(libs.bundles.test.unit)
     testImplementation(libs.bundles.test.unit.android)
     testImplementation(libs.test.kotlin.reflection)
+    testImplementation(libs.test.lincheck)
     testImplementation(project(":testutils"))
 
     // androidTestImplementation: device tests only, so the published module never depends on :core.
