@@ -15,11 +15,13 @@
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
 import com.amplifyframework.foundation.result.Result
+import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.S3Item
 import com.amplifyframework.storage.s3.client.S3TransferState.CANCELLED
 import com.amplifyframework.storage.s3.client.S3TransferState.COMPLETED
 import com.amplifyframework.storage.s3.client.S3TransferState.FAILED
 import com.amplifyframework.storage.s3.client.S3TransferState.PAUSED
+import com.amplifyframework.storage.s3.client.S3TransferState.WAITING
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferId
@@ -501,62 +503,115 @@ class TransferSlotsTest {
     }
 
     @Test
-    fun `a grant its machine doesn't use lapses, and the slot goes to the next want`() = engineTest { engine ->
-        // Given: a machine that wants a slot and then ignores its grant, and an upload that wants one after it
+    fun `a grant its machine doesn't use lapses, and granting stops until the next input`() = engineTest { engine ->
+        // Given: four uploads holding every slot; then a machine that wants a slot and ignores its grant, and an upload
+        // submitted after it, both waiting for one
+        val holders = List(4) { CompletableDeferred<Unit>() }
+        engine.transport.script(PUT, *holders.map { waitsFor(it, putSucceeds()) }.toTypedArray(), putSucceeds())
+        repeat(4) { engine.submit(engine.machine()) }
         val id = TransferId.random()
         val idle = ScriptedMachine(id) { event ->
             if (event == TransferEvent.Start) listOf(TransferAction.WantSlot(AttemptTag(id, 0, 1))) else emptyList()
         }
-        engine.transport.script(PUT, putSucceeds())
-
-        // When
         engine.submit(idle, id)
         val upload = engine.submit(engine.machine())
-        advanceUntilIdle()
+        runCurrent()
 
-        // Then: the idle machine heard its grant, held nothing after it, and the upload completed
+        // When: a slot frees, an input with none after it
+        holders[0].complete(Unit)
+        runCurrent()
+
+        // Then: the idle machine heard its grant and took no slot, with a debug line, and having no other want it
+        // stopped that settle's granting, as Swift's does: the upload after it got none
         idle.events shouldContain TransferEvent.SlotGranted(AttemptTag(id, 0, 1))
-        upload.handle.state shouldBe COMPLETED
-        engine.coordinator.snapshot().slotsHeld[id] shouldBe 0
         engine.logger.messages.map { it.second } shouldContain
             "Transfer coordinator ${engine.coordinator.hash16}: transfer ${id.value} took no slot it was granted."
+        engine.transport.calls.size shouldBe 4
+        upload.handle.state shouldBe WAITING
+
+        // When: the next input comes, a barrier
+        engine.coordinator.quiesce()
+        advanceUntilIdle()
+
+        // Then: its settle gave the upload the slot, the upload completed, and the idle machine holds none
+        engine.transport.calls.size shouldBe 5
+        upload.handle.state shouldBe COMPLETED
+        engine.coordinator.snapshot().slotsHeld[id] shouldBe 0
     }
 
     @Test
-    fun `a grant that lapses with no new want leaves the transfer's other wants in line`() = engineTest { engine ->
-        // Given: a machine with two wants, the first of which it no longer needs by its grant, as a multipart upload's
-        // part whose stopped attempt has returned its ETag, and which then wants nothing more
+    fun `a grant that lapses with no new want goes to the transfer's next want in the same settle`() =
+        engineTest { engine ->
+            // Given: a machine with two wants, the first of which it no longer needs by its grant, as a multipart
+            // upload's part whose stopped attempt has returned its ETag, and which then wants nothing more
+            val id = TransferId.random()
+            val stale = AttemptTag(id, 1, 2)
+            val live = AttemptTag(id, 2, 2)
+            val machine = ScriptedMachine(id) { event ->
+                when (event) {
+                    TransferEvent.Start -> listOf(TransferAction.WantSlot(stale), TransferAction.WantSlot(live))
+                    TransferEvent.SlotGranted(live) -> listOf(TransferAction.StartAttempt(live, testPut()))
+                    else -> emptyList()
+                }
+            }
+            engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()))
+
+            // When: it is submitted, and no other input follows
+            engine.submit(machine, id)
+            runCurrent()
+
+            // Then: the first grant lapsed, and the transfer, still first in line, had the slot for its second want in
+            // the same settle and sent its request, as a Swift upload given a slot starts the part it has (D45)
+            machine.events.filterIsInstance<TransferEvent.SlotGranted>() shouldBe
+                listOf(TransferEvent.SlotGranted(stale), TransferEvent.SlotGranted(live))
+            engine.transport.calls.size shouldBe 1
+            engine.slotsInUse() shouldBe 1
+        }
+
+    @Test
+    fun `a transfer that finishes in its grant's step doesn't stop the granting`() = engineTest { engine ->
+        // Given: four uploads holding every slot; then a transfer that fails when it is granted a slot, as a machine
+        // that finds its source changed then would, and an upload submitted after it, both waiting for one
+        val holders = List(4) { CompletableDeferred<Unit>() }
+        engine.transport.script(PUT, *holders.map { waitsFor(it, putSucceeds()) }.toTypedArray(), putSucceeds())
+        repeat(4) { engine.submit(engine.machine()) }
         val id = TransferId.random()
-        val stale = AttemptTag(id, 1, 2)
-        val live = AttemptTag(id, 2, 2)
-        val machine = ScriptedMachine(id) { event ->
+        val tag = AttemptTag(id, 0, 1)
+        val changed = AmplifyS3TransferException("The source changed.", "Retry the upload.")
+        val failing = ScriptedMachine(id) { event ->
             when (event) {
-                TransferEvent.Start -> listOf(TransferAction.WantSlot(stale), TransferAction.WantSlot(live))
-                TransferEvent.SlotGranted(live) -> listOf(TransferAction.StartAttempt(live, testPut()))
+                TransferEvent.Start -> listOf(TransferAction.WantSlot(tag))
+                TransferEvent.SlotGranted(tag) -> listOf(TransferAction.Finish(Result.Failure(changed)))
                 else -> emptyList()
             }
         }
-        engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()))
-
-        // When: it is submitted, and no other input follows
-        engine.submit(machine, id)
+        val failed = engine.submit(failing, id)
+        val next = engine.submit(engine.machine())
         runCurrent()
 
-        // Then: the first grant lapsed, and the second want had the next slot in the same settle and sent its request
-        machine.events.filterIsInstance<TransferEvent.SlotGranted>() shouldBe
-            listOf(TransferEvent.SlotGranted(stale), TransferEvent.SlotGranted(live))
-        engine.transport.calls.size shouldBe 1
-        engine.slotsInUse() shouldBe 1
+        // When: a slot frees
+        holders[0].complete(Unit)
+        runCurrent()
+
+        // Then: the transfer that failed in its grant's step took nothing, and the granting went on in the same
+        // settle, as Swift's does: the upload after it got the slot with no other input, and completed
+        failed.handle.state shouldBe FAILED
+        engine.transport.calls.size shouldBe 5
+        next.handle.state shouldBe COMPLETED
+        engine.logger.messages.none { "took no slot" in it.second } shouldBe true
     }
 
     @Test
     fun `a machine that wants a slot again at every grant can't hold the pump`() = engineTest { engine ->
-        // Given: a machine that answers each grant by wanting the slot again, never starting an attempt
+        // Given: a machine that answers each grant by wanting the slot again, never starting an attempt, and that ends
+        // at a cancel
         val id = TransferId.random()
         val tag = AttemptTag(id, 0, 1)
         val greedy = ScriptedMachine(id) { event ->
             when (event) {
                 TransferEvent.Start, TransferEvent.SlotGranted(tag) -> listOf(TransferAction.WantSlot(tag))
+                TransferEvent.Command(TransferCommand.CANCEL) ->
+                    listOf(TransferAction.Finish(Result.Failure(TestTransferMachine.cancelled)))
                 else -> emptyList()
             }
         }
@@ -576,9 +631,15 @@ class TransferSlotsTest {
         afterSubmit shouldBe 1
         perInput shouldBe listOf(1, 1, 1)
 
-        // And: an upload submitted after it completes, and every grant the greedy machine had lapsed
+        // And: while it keeps wanting, an upload submitted after it gets no slot, since each grant goes to the greedy
+        // machine first and lapses, as in Swift; once the greedy transfer is cancelled, the upload gets its slot and
+        // completes, and every grant the greedy machine had lapsed
         engine.transport.script(PUT, putSucceeds())
         val upload = engine.submit(engine.machine())
+        advanceUntilIdle()
+        engine.transport.calls.shouldBeEmpty()
+        upload.handle.state shouldBe WAITING
+        engine.coordinator.control.send(id, TransferCommand.CANCEL)
         advanceUntilIdle()
         upload.handle.state shouldBe COMPLETED
         grants() shouldBe engine.logger.messages.count { "took no slot" in it.second }

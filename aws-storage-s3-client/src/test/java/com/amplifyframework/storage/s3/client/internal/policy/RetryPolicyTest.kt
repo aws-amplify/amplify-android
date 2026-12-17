@@ -30,11 +30,11 @@ import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
-import com.amplifyframework.storage.s3.client.support.connectionRefused
 import com.amplifyframework.storage.s3.client.support.failed
 import com.amplifyframework.storage.s3.client.support.fixedRandom
 import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.socketTimeout
+import com.amplifyframework.storage.s3.client.support.unknownHost
 import io.kotest.assertions.withClue
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.doubles.shouldBeLessThan
@@ -46,6 +46,7 @@ import io.kotest.matchers.types.shouldBeSameInstanceAs
 import java.io.IOException
 import java.net.UnknownHostException
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.math.abs
 import kotlin.random.Random
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
@@ -68,20 +69,39 @@ class RetryPolicyTest {
         val budget = RetryBudget()
         val failures = listOf(
             failed(socketTimeout()),
-            failed(s3Failure(503, "InternalError")),
-            failed(connectionRefused()),
+            failed(s3Failure(503)),
+            failed(s3Failure(408)),
             failed(s3Failure(500))
         )
 
-        // When: four attempts fail, with a timeout, a 503 InternalError, a refused connection and a 500, all counted
+        // When: four attempts fail, with a timeout, a 503 and a 408 with no code, and a 500, all counted
         val decisions = failures.map { policy.decide(it, budget) }
 
-        // Then: the first three are retried after 0.25 s, 0.5 s and 1 s, and the fourth fails with the 500's error
+        // Then: the first three are retried after 0.25 s, 0.5 s and 1 s, and the fourth fails with the 500's error; a
+        // bare 503 and a 408 are transient, as Swift's are, not throttling or permanent
         decisions.take(3).map { it.delay() } shouldContainExactly listOf(second / 4, second / 2, second)
         decisions.take(3).forEach { (it as RetryDecision.RetryAfter).counted shouldBe true }
         val error = decisions[3].shouldBeInstanceOf<RetryDecision.Fail>().error
         error.shouldBeInstanceOf<AmplifyS3ServiceException>().statusCode shouldBe 500
         budget.transient shouldBe 4
+        budget.throttled shouldBe 0
+    }
+
+    @Test
+    fun `a 408 spends the transient tier and fails with the mapper's service error`() {
+        // Given: a fresh budget, and a 408 Request Timeout with no code, which S3 or a proxy before it can send
+        val budget = RetryBudget()
+        val timedOut = failed(s3Failure(408))
+
+        // When: four attempts get it
+        val decisions = List(4) { policy.decide(timedOut, budget) }
+
+        // Then: three are retried, counted, and the fourth fails as the service error the mapper calls temporary
+        decisions.take(3).map { it.delay() } shouldContainExactly listOf(second / 4, second / 2, second)
+        val error = decisions[3].shouldBeInstanceOf<RetryDecision.Fail>().error
+        error.shouldBeInstanceOf<AmplifyS3ServiceException>().statusCode shouldBe 408
+        error.message shouldBe "S3 could not complete the request. S3 returned HTTP 408 with no error code."
+        error.recoverySuggestion shouldBe "This is usually temporary. Retry the operation later."
     }
 
     @Test
@@ -135,43 +155,91 @@ class RetryPolicyTest {
     }
 
     @Test
-    fun `throttling has one plus six attempts, whose bounds reach the 20 s cap`() {
-        // Given: an RNG that returns nearly 1, and S3's 503 SlowDown
-        val nearlyOne = 1 - Math.ulp(1.0)
-        val greedy = RetryPolicy(fixedRandom(nearlyOne))
+    fun `the other skew codes fail after their free retry with the error the mapper gives their status`() {
+        // Given: S3's 400 RequestExpired and 403 RequestInTheFuture, which no credentials code covers, so the error
+        // mapper maps them by status, as Swift's does (S3ErrorMapper.swift:200-212, :236-243); a fresh budget for each
+        val expired = failed(s3Failure(400, "RequestExpired"))
+        val future = failed(s3Failure(403, "RequestInTheFuture"))
+        val expiredBudget = RetryBudget()
+        val futureBudget = RetryBudget()
+
+        // When: two attempts fail with each
+        val expiredDecisions = List(2) { policy.decide(expired, expiredBudget) }
+        val futureDecisions = List(2) { policy.decide(future, futureBudget) }
+
+        // Then: each is retried once at once, uncounted, and then fails: the 400 with the mapper's service error, the
+        // 403 as access denied
+        expiredDecisions[0] shouldBe RetryDecision.RetryNow
+        futureDecisions[0] shouldBe RetryDecision.RetryNow
+        val refused = expiredDecisions[1].shouldBeInstanceOf<RetryDecision.Fail>().error
+            .shouldBeInstanceOf<AmplifyS3ServiceException>()
+        refused.message shouldBe "S3 refused the request. S3 returned HTTP 400 RequestExpired."
+        refused.statusCode shouldBe 400
+        val denied = futureDecisions[1].shouldBeInstanceOf<RetryDecision.Fail>().error
+            .shouldBeInstanceOf<AmplifyS3AccessDeniedException>()
+        denied.message shouldBe "S3 denied access. S3 returned HTTP 403 RequestInTheFuture."
+        expiredBudget.transient shouldBe 0
+        futureBudget.transient shouldBe 0
+    }
+
+    @Test
+    fun `throttling has eight attempts and backs off to the cap`() {
+        // Given: a jitter of one half and a fresh budget; and an RNG that returns nearly 1, with a budget of its own
+        val slowDown = failed(s3Failure(503, "SlowDown"))
         val budget = RetryBudget()
+        val nearlyOne = RetryPolicy(fixedRandom(1 - Math.ulp(1.0)))
+        val other = RetryBudget()
 
-        // When: seven attempts are throttled
-        val decisions = List(7) { greedy.decide(failed(s3Failure(503, "SlowDown")), budget) }
+        // When: eight attempts in a row fail with S3's 503 SlowDown, and seven do under the other RNG
+        val decisions = List(8) { policy.decide(slowDown, budget) }
+        val greatest = List(7) { nearlyOne.decide(slowDown, other).delay()!! }
 
-        // Then: six retries, each just under its bound, 1, 2, 4, 8, 16 and 20 s, 51 s at most in all, and the seventh
-        // fails; the transient tier is untouched (MC 17 RetryPolicy.swift:37)
-        val bounds = listOf(1L, 2, 4, 8, 16, 20).map { it * second }
-        (1..6).map(RetryPolicy::throttledBound) shouldContainExactly bounds
-        decisions.take(6).zip(bounds).forEach { (decision, bound) ->
-            val delay = decision.delay()!!
+        // Then: the first seven are retried after 0.25, 0.5, 1, 2, 4, 8 and 10 s, below bounds that double from 0.5 s
+        // to the 20 s cap, 51.5 s at most in all, and the eighth fails with its error; all eight count as throttling,
+        // none as another failure (MC 17 RetryPolicy.swift:37)
+        val bounds = listOf(0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 20.0).map { (it * second).toLong() }
+        decisions.take(7).map { it.delay() } shouldContainExactly bounds.map { it / 2 }
+        (1..7).map(RetryPolicy::backoffBound) shouldContainExactly bounds
+        greatest.zip(bounds).forEach { (delay, bound) ->
             delay shouldBeLessThan bound
             delay shouldBeGreaterThanOrEqual (bound * 0.99).toLong()
         }
-        bounds.sum() shouldBe 51 * second
-        decisions[6].shouldBeInstanceOf<RetryDecision.Fail>().error.s3ErrorCode shouldBe "SlowDown"
-        budget.throttled shouldBe 7
+        bounds.sum() shouldBe 51 * second + second / 2
+        decisions[7].shouldBeInstanceOf<RetryDecision.Fail>().error.s3ErrorCode shouldBe "SlowDown"
+        budget.throttled shouldBe 8
         budget.transient shouldBe 0
     }
 
     @Test
-    fun `the tiers count apart`() {
-        // Given: a fresh budget
+    fun `throttling and other failures count apart`() {
+        // Given: a jitter of one half and a fresh budget
         val budget = RetryBudget()
+        val timedOut = failed(socketTimeout())
+        val slowDown = failed(s3Failure(503, "SlowDown"))
 
-        // When: three counted transient failures, then six throttled ones, then a fourth transient failure
-        val transient = List(3) { policy.decide(failed(s3Failure(502)), budget) }
-        val throttled = List(6) { policy.decide(failed(s3Failure(429)), budget) }
-        val last = policy.decide(failed(s3Failure(504)), budget)
+        // When: three timeouts and seven throttles fail attempts, interleaved, and then a fourth timeout does
+        val failures = listOf(
+            timedOut,
+            slowDown,
+            failed(s3Failure(429)),
+            timedOut,
+            slowDown,
+            failed(s3Failure(400, "Throttling")),
+            timedOut,
+            slowDown,
+            failed(s3Failure(429)),
+            slowDown
+        )
+        val delays = failures.map { policy.decide(it, budget).delay() }
 
-        // Then: each tier retried its own, and the fourth transient failure spent the transient tier alone
-        (transient + throttled).forEach { it.shouldBeInstanceOf<RetryDecision.RetryAfter>() }
-        last.shouldBeInstanceOf<RetryDecision.Fail>().error.statusCode shouldBe 504
+        // Then: the ten are all retried, the timeouts after 0.25, 0.5 and 1 s and the throttles after 0.25 s up to
+        // 10 s, and the fourth timeout fails the request
+        delays shouldContainExactly
+            listOf(0.25, 0.25, 0.5, 0.5, 1.0, 2.0, 1.0, 4.0, 8.0, 10.0).map { (it * second).toLong() }
+        budget.transient shouldBe 3
+        budget.throttled shouldBe 7
+        policy.decide(timedOut, budget).shouldBeInstanceOf<RetryDecision.Fail>().error
+            .shouldBeInstanceOf<AmplifyS3UnknownException>()
     }
 
     @Test
@@ -184,16 +252,48 @@ class RetryPolicyTest {
         val uncounted = List(50) { policy.decide(timeout, budget, countable = false) }
         val counted = List(4) { policy.decide(timeout, budget, countable = true) }
 
-        // Then: the uncounted ones back off, doubling from 1 s to the 30 s cap, uncounted, and never fail; the counted
-        // ones spend the transient tier, and the fourth fails as unknown (G2, D43)
+        // Then: the uncounted ones back off half to all of bounds that double from 0.5 s to the 20 s cap, three
+        // quarters of each at a jitter of one half, uncounted, and never fail; the counted ones spend the transient
+        // tier, with full jitter, and the fourth fails as unknown (G2, D43)
+        val bounds = listOf(0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 20.0, 20.0).map { (it * second).toLong() }
         uncounted.forEach { (it as RetryDecision.RetryAfter).counted shouldBe false }
-        uncounted.take(7).map { it.delay() } shouldContainExactly
-            listOf(1L, 2, 4, 8, 16, 30, 30).map { it * second / 2 }
-        (1..7).map(RetryPolicy::uncountedBound) shouldContainExactly listOf(1L, 2, 4, 8, 16, 30, 30).map { it * second }
-        RetryPolicy.uncountedBound(1_000) shouldBe 30 * second
+        uncounted.take(8).map { it.delay() } shouldContainExactly bounds.map { it * 3 / 4 }
+        (1..8).map(RetryPolicy::backoffBound) shouldContainExactly bounds
+        RetryPolicy.backoffBound(1_000) shouldBe 20 * second
         budget.uncounted shouldBe 50
+        counted.take(3).map { it.delay() } shouldContainExactly listOf(second / 4, second / 2, second)
         counted.take(3).forEach { (it as RetryDecision.RetryAfter).counted shouldBe true }
         counted[3].shouldBeInstanceOf<RetryDecision.Fail>().error.shouldBeInstanceOf<AmplifyS3UnknownException>()
+    }
+
+    @Test
+    fun `uncounted failures wait half to all of each bound, and never fail`() {
+        // Given: fresh budgets, and RNGs that return 0 and 0.999
+        val offline = failed(unknownHost())
+        val lowest = RetryPolicy(fixedRandom(0.0))
+        val highest = RetryPolicy(fixedRandom(0.999))
+        val leastBudget = RetryBudget()
+        val mostBudget = RetryBudget()
+
+        // When: 50 attempts in a row find no network, none of them countable, against each budget
+        val least = List(50) { lowest.decide(offline, leastBudget, countable = false) }
+        val most = List(50) { highest.decide(offline, mostBudget, countable = false) }
+
+        // Then: with 0 the first nine wait 0.25, 0.5, 1, 2, 4, 8, 10, 10 and 10 s, 45.75 s in all; with 0.999 each
+        // waits just under 0.5, 1, 2, 4, 8, 16, 20, 20 and 20 s; none fails or counts, where Swift's connectivity tier,
+        // whose backoffs these are, fails its tenth (D43)
+        least.take(9).map { it.delay() } shouldContainExactly
+            listOf(0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 10.0, 10.0, 10.0).map { (it * second).toLong() }
+        least.take(9).sumOf { it.delay()!! } shouldBe 45 * second + 3 * second / 4
+        val bounds = listOf(0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 20.0, 20.0, 20.0).map { (it * second).toLong() }
+        most.take(9).zip(bounds).forEach { (decision, bound) ->
+            val delay = decision.delay()!!
+            delay shouldBeLessThan bound
+            abs(delay - bound * 0.9995) shouldBeLessThan 2.0
+        }
+        (least + most).forEach { (it as RetryDecision.RetryAfter).counted shouldBe false }
+        leastBudget shouldBe RetryBudget(uncounted = 50)
+        mostBudget shouldBe RetryBudget(uncounted = 50)
     }
 
     @Test
@@ -328,7 +428,7 @@ class RetryPolicyTest {
     @Test
     fun `a budget started over by a resume spends from the start`() {
         // Given: a budget whose transient tier and free retries are spent
-        val spent = RetryBudget(transient = 3, throttled = 6, expiredCredentialsRetried = true, clockSkewRetried = true)
+        val spent = RetryBudget(transient = 3, throttled = 7, expiredCredentialsRetried = true, clockSkewRetried = true)
 
         // When: a resume starts the request's next budget, and a copy is taken, as a machine's deepCopy does, and spent
         val fresh = RetryBudget()
@@ -348,28 +448,35 @@ class RetryPolicyTest {
     fun `backoffs are full jitter below a doubling bound`() {
         // Given: a seeded RNG
         val seeded = RetryPolicy(Random(0x5eed))
+        val timedOut = failed(socketTimeout())
+        val slowDown = failed(s3Failure(503, "SlowDown"))
         val delays = List(3) { mutableListOf<Long>() }
+        val throttleDelays = List(7) { mutableListOf<Long>() }
 
-        // When: 1,000 requests each time out three times, counted
+        // When: 1,000 requests each time out three times, counted, and are throttled seven times
         repeat(1_000) {
             val budget = RetryBudget()
-            repeat(3) { failure -> delays[failure] += seeded.decide(failed(socketTimeout()), budget).delay()!! }
+            repeat(3) { failure -> delays[failure] += seeded.decide(timedOut, budget).delay()!! }
+            repeat(7) { throttle -> throttleDelays[throttle] += seeded.decide(slowDown, budget).delay()!! }
         }
 
-        // Then: each delay is at least 0 and below its bound, 0.5 s, 1 s and 2 s; the delays spread over their range;
-        // and the transient bound reaches 20 s and stays there
-        listOf(second / 2, second, 2 * second).forEachIndexed { index, bound ->
-            withClue("after ${index + 1} failures") {
-                delays[index].forEach {
-                    it shouldBeGreaterThanOrEqual 0
-                    it shouldBeLessThan bound
+        // Then: each delay is at least 0 and below its bound, 0.5 s, 1 s and 2 s for the timeouts, and up to 20 s for
+        // the throttles, the seventh's; the delays spread over their range; and the bound reaches 20 s and stays there
+        fun List<List<Long>>.spreadBelow(bounds: List<Long>, what: String) =
+            zip(bounds).forEachIndexed { index, (drawn, bound) ->
+                withClue("after ${index + 1} $what") {
+                    drawn.forEach {
+                        it shouldBeGreaterThanOrEqual 0
+                        it shouldBeLessThan bound
+                    }
+                    drawn.min().toDouble() shouldBeLessThan bound * 0.05
+                    (drawn.max().toDouble() > bound * 0.95) shouldBe true
                 }
-                delays[index].min().toDouble() shouldBeLessThan bound * 0.05
-                (delays[index].max().toDouble() > bound * 0.95) shouldBe true
             }
-        }
-        (1..8).map(RetryPolicy::transientBound) shouldContainExactly
-            listOf(0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 20.0, 20.0).map { (it * second).toLong() }
+        val bounds = listOf(0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 20.0, 20.0).map { (it * second).toLong() }
+        delays.spreadBelow(bounds.take(3), "failures")
+        throttleDelays.spreadBelow(bounds.take(7), "throttles")
+        (1..8).map(RetryPolicy::backoffBound) shouldContainExactly bounds
     }
 
     @Test

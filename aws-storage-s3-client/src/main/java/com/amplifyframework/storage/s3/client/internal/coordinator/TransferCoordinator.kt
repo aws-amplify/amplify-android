@@ -82,9 +82,11 @@ import kotlinx.coroutines.selects.select
  *   control request or an abort waits, its transfer shown `WAITING`; one in flight runs on. Each attempt keeps the gate
  *   it started under, so a failure with no response counts only if it ran wholly visible on a usable network (G1, G2).
  * - **Slots (D45).** At most four slots are held across the scope's transfers, one per running data request; a free
- *   slot goes to the transfer that wants one and holds fewest, then to the earliest submitted. A stopped or cancelled
- *   upload gives its slot up at once, though its request may run on until its effect ends (MC 23); a download only once
- *   its effect has ended (G10).
+ *   slot goes to the transfer that wants one and holds fewest, then to the earliest submitted. A grant its machine
+ *   doesn't use is offered to the transfer's next want; one that takes it for none of its wants, or asks again in a
+ *   grant's step, stops the granting until the next input unless it finished in that step, as Swift's per-upload grant
+ *   does. A stopped or cancelled upload gives its slot up at once, though its request may run on until its effect ends
+ *   (MC 23); a download only once its effect has ended (G10).
  * - **The wake (§5.19).** One coroutine sleeps until the earliest deadline, re-armed only when a step moves it
  *   earlier; its tick gives `Due` to every transfer whose deadline has passed, then finds the next with one scan.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
@@ -877,15 +879,13 @@ internal class TransferCoordinator(
     }
 
     // Each free slot to the transfer that wants one and holds fewest, then the earliest submitted (D45). A grant its
-    // machine doesn't start an attempt with lapses, the slot going to the next want. A transfer that asked for a slot
-    // again in that step gets no other grant until the next input, so a machine that wants a slot again at every grant
-    // can't hold the pump; one that didn't keeps its other wants in line, each lapse using one up.
+    // machine doesn't start an attempt with lapses, and the transfer, still first in line, is offered the slot for its
+    // next want. One that takes it for none of its wants, or asks for a slot again in a grant's step, stops the
+    // granting until the next input's settle, unless it finished in that step, as Swift's grantPartSlots returns when
+    // an upload takes no slot: a machine that wants a slot again at every grant can't hold the pump.
     private fun grantSlots() {
-        var lapsed: MutableSet<TransferEntry>? = null
         while (slotHolds.size < SLOT_LIMIT) {
-            val entry = slotWanters.asSequence()
-                .filter { lapsed?.contains(it) != true }
-                .minWithOrNull(compareBy({ it.slotsHeld }, { it.sequence })) ?: return
+            val entry = slotWanters.minWithOrNull(compareBy({ it.slotsHeld }, { it.sequence })) ?: return
             val tag = entry.slotWants.removeFirst()
             if (entry.slotWants.isEmpty()) slotWanters -= entry
             val pending = PendingGrant(entry, tag)
@@ -896,8 +896,12 @@ internal class TransferCoordinator(
             if (grant === pending) {
                 grant = null
                 entry.slotsHeld -= 1
-                if (entry.slotsAsked != asked) (lapsed ?: HashSet<TransferEntry>().also { lapsed = it }) += entry
-                logger.debug { "Transfer coordinator $hash16: transfer ${entry.id.value} took no slot it was granted." }
+                if (entry.outcome == null) {
+                    logger.debug {
+                        "Transfer coordinator $hash16: transfer ${entry.id.value} took no slot it was granted."
+                    }
+                    if (entry.slotsAsked != asked || entry.slotWants.isEmpty()) return
+                }
             }
         }
     }

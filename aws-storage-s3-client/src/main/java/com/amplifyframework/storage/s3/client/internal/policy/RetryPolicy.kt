@@ -39,14 +39,16 @@ import kotlin.random.Random
 import kotlinx.coroutines.TimeoutCancellationException
 
 /**
- * How a transfer request whose attempt failed is retried (§5.7, D42, D43). Each request, a single-part upload, a part,
- * a download, a Create, a Complete, a ListParts, a HeadObject or an Abort, has its own [RetryBudget], which a resume
- * resets. Every backoff is full jitter, a random time below its bound, drawn from [random]:
- * - transient, and a counted failure with no response: 1 + 3 attempts, below `min(20 s, 0.5 s × 2^(n−1))`;
- * - throttled: 1 + 6 attempts, below `min(20 s, 1 s × 2^(n−1))`, which reaches the cap: 51 s at most in all;
+ * How a transfer request whose attempt failed is retried (§5.7, D42, D43), with Swift's tiers and bound. Each request,
+ * a single-part upload, a part, a download, a Create, a Complete, a ListParts, a HeadObject or an Abort, has its own
+ * [RetryBudget], which a resume resets. A backoff after a tier's nth failure is drawn from [random] below
+ * [backoffBound], `min(20 s, 0.5 s × 2^(n−1))`, which every tier shares:
+ * - transient, and a counted failure with no response: 1 + 3 attempts, full jitter, a random time below the bound;
+ * - throttled: 1 + 7 attempts, full jitter, whose bounds reach the cap: 51.5 s at most in all;
  * - an expired session token: the first retried without a backoff and not counted, then transient;
  * - clock skew: the first retried without a backoff and not counted, then permanent: S3's 403 is access denied;
- * - with no response from an attempt that wasn't countable (G2): not counted, below `min(30 s, 1 s × 2^(n−1))`;
+ * - with no response from an attempt that wasn't countable (G2): not counted and never failing, equal jitter, half to
+ *   all of the bound, as Swift's connectivity tier draws it;
  * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error.
  * The download and multipart specials are classes their machines decide before asking; [decide] fails them.
  */
@@ -78,7 +80,7 @@ internal class RetryPolicy(private val random: Random) {
             if (budget.throttled > THROTTLED_RETRIES) {
                 fail(failure, action)
             } else {
-                RetryDecision.RetryAfter(jitter(throttledBound(budget.throttled)), counted = true)
+                RetryDecision.RetryAfter(jitter(backoffBound(budget.throttled)), counted = true)
             }
         }
         // A deterministic defect spends a budget instead of retrying for 7 days (§5.5).
@@ -87,7 +89,7 @@ internal class RetryPolicy(private val random: Random) {
             transient(failure, action, budget)
         } else {
             budget.uncounted += 1
-            RetryDecision.RetryAfter(jitter(uncountedBound(budget.uncounted)), counted = false)
+            RetryDecision.RetryAfter(equalJitter(backoffBound(budget.uncounted)), counted = false)
         }
         RetryClass.CREDENTIALS, RetryClass.CONFIGURATION, RetryClass.PRECONDITION_FAILED,
         RetryClass.RANGE_NOT_SATISFIABLE, RetryClass.NO_SUCH_UPLOAD, RetryClass.INVALID_PART, RetryClass.REFUSED,
@@ -97,11 +99,14 @@ internal class RetryPolicy(private val random: Random) {
     private fun transient(failure: AttemptOutcome.Failed, action: S3Action, budget: RetryBudget): RetryDecision {
         budget.transient += 1
         if (budget.transient > TRANSIENT_RETRIES) return fail(failure, action)
-        return RetryDecision.RetryAfter(jitter(transientBound(budget.transient)), counted = true)
+        return RetryDecision.RetryAfter(jitter(backoffBound(budget.transient)), counted = true)
     }
 
     // Full jitter: a random time from 0 up to, not including, the bound.
     private fun jitter(bound: Long): Long = (random.nextDouble() * bound).toLong()
+
+    // Equal jitter: half the bound, then a random time up to, not including, the other half.
+    private fun equalJitter(bound: Long): Long = bound / 2 + jitter(bound / 2)
 
     private fun fail(failure: AttemptOutcome.Failed, action: S3Action) = RetryDecision.Fail(mapped(failure, action))
 
@@ -109,34 +114,25 @@ internal class RetryPolicy(private val random: Random) {
         /** Retries after counted transient failures: 1 + 3 attempts. */
         const val TRANSIENT_RETRIES = 3
 
-        /** Retries after throttling: 1 + 6 attempts, whose bounds reach [MAXIMUM_DELAY]. */
-        const val THROTTLED_RETRIES = 6
+        /** Retries after throttling: 1 + 7 attempts, enough doublings to reach [MAXIMUM_DELAY]. */
+        const val THROTTLED_RETRIES = 7
 
-        /** The largest bound of a counted failure's backoff: 20 s. */
+        /** The largest bound of a backoff: 20 s. */
         const val MAXIMUM_DELAY = 20_000_000_000L
 
-        /** The largest bound of an uncounted failure's backoff: 30 s. */
-        const val MAXIMUM_UNCOUNTED_DELAY = 30_000_000_000L
+        // The bound of a tier's first backoff, 0.5 s; each later one doubles it.
+        private const val BASE_DELAY = 500_000_000L
 
-        private const val TRANSIENT_BASE = 500_000_000L
-        private const val THROTTLED_BASE = 1_000_000_000L
-        private const val UNCOUNTED_BASE = 1_000_000_000L
-
-        // Past this many doublings every base is over its cap, and the shift could overflow.
+        // Past this many doublings the base is over the cap, and the shift could overflow.
         private const val MAXIMUM_DOUBLINGS = 30
 
-        /** The bound, in nanoseconds, of the backoff after [failures] counted transient failures. */
-        fun transientBound(failures: Int): Long = bound(TRANSIENT_BASE, MAXIMUM_DELAY, failures)
-
-        /** The bound, in nanoseconds, of the backoff after [failures] throttled ones. */
-        fun throttledBound(failures: Int): Long = bound(THROTTLED_BASE, MAXIMUM_DELAY, failures)
-
-        /** The bound, in nanoseconds, of the backoff after [failures] uncounted ones. */
-        fun uncountedBound(failures: Int): Long = bound(UNCOUNTED_BASE, MAXIMUM_UNCOUNTED_DELAY, failures)
-
-        private fun bound(base: Long, cap: Long, failures: Int): Long {
+        /**
+         * The bound, in nanoseconds, a backoff is drawn below after [failures] failures of its tier, every tier's:
+         * `min(20 s, 0.5 s × 2^(n−1))`, as Swift's `backoffBound(afterFailures:)`.
+         */
+        fun backoffBound(failures: Int): Long {
             val doublings = (failures - 1).coerceAtLeast(0)
-            return if (doublings > MAXIMUM_DOUBLINGS) cap else minOf(cap, base shl doublings)
+            return if (doublings > MAXIMUM_DOUBLINGS) MAXIMUM_DELAY else minOf(MAXIMUM_DELAY, BASE_DELAY shl doublings)
         }
 
         /**
@@ -189,19 +185,20 @@ internal class RetryPolicy(private val random: Random) {
             else -> RetryClass.UNKNOWN
         }
 
-        // By S3's code, then by its status (§5.7 step 4).
+        // By S3's code, then by its status (§5.7 step 4); throttling, a 429 or its codes, before the transient codes, as
+        // Swift's policy checks them.
         private fun response(details: S3ResponseDetails): RetryClass {
             val code = details.errorCode
+            val status = details.statusCode
             return when {
                 code in clockSkewCodes -> RetryClass.CLOCK_SKEW
-                code in expiredCredentialsCodes && details.statusCode == 400 -> RetryClass.EXPIRED_CREDENTIALS
-                code in throttlingCodes -> RetryClass.THROTTLED
+                code in expiredCredentialsCodes && status == 400 -> RetryClass.EXPIRED_CREDENTIALS
+                status == 429 || code in throttlingCodes -> RetryClass.THROTTLED
                 code in transientCodes -> RetryClass.TRANSIENT
                 code == "NoSuchUpload" -> RetryClass.NO_SUCH_UPLOAD
                 code == "InvalidPart" -> RetryClass.INVALID_PART
-                else -> when (details.statusCode) {
-                    429, 503 -> RetryClass.THROTTLED
-                    500, 502, 504 -> RetryClass.TRANSIENT
+                else -> when (status) {
+                    in transientStatuses -> RetryClass.TRANSIENT
                     412 -> RetryClass.PRECONDITION_FAILED
                     416 -> RetryClass.RANGE_NOT_SATISFIABLE
                     else -> RetryClass.REFUSED
@@ -236,18 +233,18 @@ internal class RetryPolicy(private val random: Random) {
         /** S3's codes, with 400, for a session token that expired before the request was signed. */
         private val expiredCredentialsCodes = setOf("ExpiredToken", "TokenRefreshRequired")
 
-        /** S3's and AWS's throttling codes. */
-        private val throttlingCodes = setOf(
-            "SlowDown",
-            "ServiceUnavailable",
-            "Throttling",
-            "ThrottlingException",
-            "RequestLimitExceeded",
-            "TooManyRequestsException"
-        )
+        /** S3's codes for throttling, whatever the status, as Swift's policy has them; a 429 is throttling too. */
+        private val throttlingCodes = setOf("SlowDown", "Throttling")
 
-        /** S3's codes for a failure a later attempt may not hit. */
-        private val transientCodes = setOf("RequestTimeout", "InternalError", "OperationAborted")
+        /** S3's codes for a failure a later attempt may not hit, the error mapper's other transient codes. */
+        private val transientCodes = setOf("RequestTimeout", "InternalError", "ServiceUnavailable", "OperationAborted")
+
+        /**
+         * The statuses S3, or a proxy before it, answers with when it may take the request later, as Swift's policy has
+         * them, and the error mapper does but for its 429, which is throttling; a 503 with another code or none is
+         * transient.
+         */
+        private val transientStatuses = setOf(408, 500, 502, 503, 504)
     }
 }
 
@@ -271,10 +268,13 @@ internal enum class RetryClass {
     /** A 400 `ExpiredToken` or `TokenRefreshRequired`: retried once at once, uncounted, then transient. */
     EXPIRED_CREDENTIALS,
 
-    /** 429, 503 and the throttling codes: 1 + 6 attempts. */
+    /** A 429, or the code `SlowDown` or `Throttling`, whatever the status: 1 + 7 attempts. */
     THROTTLED,
 
-    /** 500, 502, 504, `RequestTimeout`, `InternalError`, `OperationAborted`, a 200 carrying an error: 1 + 3. */
+    /**
+     * 408, 500, 502, 503 and 504, `RequestTimeout`, `InternalError`, `ServiceUnavailable`, `OperationAborted`, and a 200
+     * carrying an error: 1 + 3 attempts.
+     */
     TRANSIENT,
 
     /** 412: a download machine restarts once without its pin, then fails (§5.14). */
