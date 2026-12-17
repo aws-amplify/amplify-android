@@ -61,6 +61,7 @@ import java.io.IOException
 import java.net.UnknownHostException
 import java.nio.file.NoSuchFileException
 import java.security.cert.CertificateException
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -220,6 +221,26 @@ class ErrorPrivacyTest {
         )
         return client.list(path, options).shouldBeFailure().error
     }
+
+    // listAll's failure for the private prefix, on a client with an identity ID provider and no SDK retries, whose
+    // engine answers its requests in turn with [answers].
+    private suspend fun listAllFailure(vararg answers: HttpResponse): AmplifyS3Exception {
+        val calls = AtomicInteger()
+        val client = testClient(
+            engine = CapturingHttpEngine { answers[calls.getAndIncrement()] },
+            options = AmplifyS3ClientOptions {
+                identityIdProvider = IdentityIdProvider { identityId }
+                configureClient { retryStrategy { maxAttempts = 1 } }
+            }
+        )
+        return client.listAll(S3Path.fromString("private/$identityId/")).shouldBeFailure().error
+    }
+
+    // A list page marked truncated, whose token is [token].
+    private fun truncatedPage(token: String) = s3Response(
+        200,
+        listBody("<IsTruncated>true</IsTruncated><NextContinuationToken>$token</NextContinuationToken>")
+    )
 
     // A list of a prefix that [build] makes from the identity ID; the error must show neither the ID nor the prefix.
     private fun identityPrefix(name: String, build: (identityId: String) -> String): Source {
@@ -454,6 +475,21 @@ class ErrorPrivacyTest {
                     s3ErrorXml("NoSuchBucket", "The bucket is gone, so private/$identityId/ cannot be listed")
                 )
             }
+        },
+        // listAll: its repeated-token check, and a later page's failure; its other checks are list's.
+        Source(
+            "a listAll page that repeats an earlier page's token, which holds a key, as a server may build it",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(listedKey) }
+        ) {
+            listAllFailure(truncatedPage(listedKey), truncatedPage(listedKey))
+        },
+        Source("a listAll page's SlowDown after an earlier page, whose message names the prefix", "request rate") {
+            listAllFailure(
+                truncatedPage("token-2"),
+                s3Response(503, s3ErrorXml("SlowDown", "Please reduce your request rate for private/$identityId/"))
+            )
         },
         // Bucket resolution: the client's own errors, with nothing underneath.
         bucketReference("a fromOutputs name that buckets doesn't have", S3Bucket.fromOutputs("videos")),
