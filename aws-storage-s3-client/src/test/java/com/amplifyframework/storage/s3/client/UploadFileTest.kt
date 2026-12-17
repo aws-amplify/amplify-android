@@ -82,9 +82,9 @@ import org.robolectric.RobolectricTestRunner
 /**
  * uploadFile through a client, on the engine's coordinator with a fake transport and virtual time (§5.15, §4.7): the
  * request, the value, the checks before it returns and their order after, routing at the threshold, pause, resume and
- * cancel, retries, the watchdog, the file checked again before each later attempt, and the hold that keeps the process
- * for it (§5.9). Swift's UploadFileTests and UploadFileFailureTests ported by name where they port. Robolectric, since
- * a client builds an SDK client.
+ * cancel, retries, the watchdog and how the run gate moves it (§5.8, gate 0c), the file checked again before each later
+ * attempt, and the hold that keeps the process for it (§5.9). Swift's UploadFileTests and UploadFileFailureTests
+ * ported by name where they port. Robolectric, since a client builds an SDK client.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -98,7 +98,12 @@ class UploadFileTest {
     private val bucketScope = ScopeKey.of(testConfiguration.bucket, testConfiguration.region)
     private val path = S3Path.fromString(KEY)
     private val sixty = S3StallTimeout.Interval(60.seconds)
+    private val twenty = S3StallTimeout.Interval(20.seconds)
     private val verdicts = VerdictInspector()
+    private val usable = NetworkState(available = true, validated = true, blocked = false, epoch = 0)
+
+    // A hidden process whose hold run is attached, so the gate is open (§5.8).
+    private val underHold = RunGate(GrantState(visible = false, holdAttached = true, epoch = 0), usable)
 
     // The JVM's inspections, recorded, with an identity rule that answers [same], recording what it is asked.
     private class VerdictInspector(var same: Boolean = true) : FileInspector {
@@ -887,6 +892,138 @@ class UploadFileTest {
         second.result().shouldBeSuccess().data.item.eTag shouldBe "\"resent\""
         currentTime shouldBe 51_200
     }
+
+    // MARK: The run gate (gate 0c)
+
+    @Test
+    fun `a block a second before a quiet upload's window ends holds its watchdog, so the cut, not a stall, ends it`() =
+        engineTest(gate = { underHold }, inspector = verdicts, random = fixedRandom(0.5)) { engine ->
+            // Given: a background upload under a hold run, with a 20 s stall timeout, whose PutObject moves no byte, so
+            // its watchdog's window, open from 10 s, ends at 20 s
+            engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()), putSucceeds("\"fresh\""))
+            val coordinator = engine.runtime.registry.coordinator(bucketScope)
+            val options = S3UploadFileOptions { progressStallTimeout = twenty }
+            val operation = engine.client().uploadFile(path, file(100), options)
+            runCurrent()
+
+            // When: at 19 s Data Saver blocks the network, and WorkManager stops the hold run 6 ms later, as on the 34
+            // image (spike S6)
+            advanceTo(19.0)
+            coordinator.network(usable.copy(blocked = true, epoch = 1))
+            advanceTo(19.006)
+            coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 1))
+
+            // Then: the closed gate held the watchdog, so the window's end at 20 s, which would fail the upload with
+            // the stall error, stalled nothing
+            advanceTo(20.999)
+            operation.state shouldBe S3TransferState.IN_PROGRESS
+            engine.transport.calls.single().cancelled.shouldBeFalse()
+
+            // When: the block reaches 2 s
+            advanceTo(21.0)
+
+            // Then: the cut stopped the PutObject, uncounted, and the upload inspected its file again at once; it waits
+            // for the gate, sending nothing for a minute
+            engine.transport.calls.single().cancelled.shouldBeTrue()
+            operation.state shouldBe S3TransferState.WAITING
+            verdicts.inspected shouldHaveSize 2
+            advanceTo(81.0)
+            engine.transport.calls shouldHaveSize 1
+
+            // When: Data Saver is turned off, and the hold run starts again
+            coordinator.network(usable.copy(epoch = 1))
+            coordinator.grant(GrantState(visible = false, holdAttached = true, epoch = 1))
+
+            // Then: a fresh PutObject completed the upload
+            operation.result().shouldBeSuccess().data.item.eTag shouldBe "\"fresh\""
+            engine.transport.calls shouldHaveSize 2
+        }
+
+    @Test
+    fun `a dead connection after a thaw stalls as an uncounted interruption, and the upload sends its file again`() =
+        engineTest(random = fixedRandom(0.5)) { engine ->
+            // Given: a visible upload of a 100-byte file with a 20 s stall timeout, whose PutObject sends 10 bytes at
+            // 1 s
+            engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()), putSucceeds("\"fresh\""))
+            val coordinator = engine.runtime.registry.coordinator(bucketScope)
+            val options = S3UploadFileOptions { progressStallTimeout = twenty }
+            val operation = engine.client().uploadFile(path, file(100), options)
+            runCurrent()
+            val counter = checkNotNull(engine.transport.calls.single().counter)
+            advanceTo(1.0)
+            counter.add(10)
+            runCurrent()
+
+            // When: at 2 s the app goes HOME with no hold run, which closes the gate but, on Android 14, blocks no
+            // network, so the PutObject runs on; it sends 10 more bytes at 5 s, and the process is frozen until 100 s
+            advanceTo(2.0)
+            coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 1))
+            advanceTo(5.0)
+            counter.add(10)
+            advanceTo(100.0)
+
+            // Then: though nothing moved for 95 s, nothing stalled behind the closed gate, which held the watchdog
+            engine.transport.calls.single().cancelled.shouldBeFalse()
+            operation.state shouldBe S3TransferState.IN_PROGRESS
+
+            // When: at the thaw the PutObject pushes 50 bytes, still below the payload, into a connection that died
+            // meanwhile, and 16 ms later a hold run attaches, which opens the gate; then nothing more moves, as in
+            // s6-api34-datasaver-plan's fourth stall
+            counter.add(50)
+            runCurrent()
+            advanceTo(100.016)
+            coordinator.grant(GrantState(visible = false, holdAttached = true, epoch = 1))
+            runCurrent()
+
+            // Then: the reopening armed a full interval, so nothing stalls before 120.016 s
+            advanceTo(120.015)
+            operation.state shouldBe S3TransferState.IN_PROGRESS
+
+            // When: that interval passes with the gate open
+            advanceTo(120.016)
+
+            // Then: the stall, of an attempt the gate had closed on, was an uncounted interruption, not the stall
+            // error: its PutObject was cancelled, and the upload waits out an uncounted backoff
+            engine.transport.calls.single().cancelled.shouldBeTrue()
+            operation.state shouldBe S3TransferState.WAITING
+
+            // And: once that backoff's 0.375 s are over, not a counted one's 0.25 s, the file is inspected again and a
+            // fresh PutObject completes the upload
+            advanceTo(120.390)
+            engine.transport.calls shouldHaveSize 1
+            advanceTo(120.391)
+            engine.transport.calls shouldHaveSize 2
+            operation.result().shouldBeSuccess().data.item.eTag shouldBe "\"fresh\""
+        }
+
+    @Test
+    fun `a body sent before the gate closes leaves the wait for S3's answer unwatched, through the reopening too`() =
+        engineTest { engine ->
+            // Given: a visible upload of a 100-byte file with a 20 s stall timeout, whose PutObject sends its whole
+            // body at once, then waits for S3's answer
+            val answer = CompletableDeferred<Unit>()
+            engine.transport.script(PUT, moves(100, then = waitsFor(answer, putSucceeds("\"etag-1\""))))
+            val coordinator = engine.runtime.registry.coordinator(bucketScope)
+            val options = S3UploadFileOptions { progressStallTimeout = twenty }
+            val operation = engine.client().uploadFile(path, file(100), options)
+            runCurrent()
+
+            // When: the app goes HOME at 2 s with no hold run, which closes the gate, and a hold run attaches at 30 s,
+            // which opens it again; the clock then reaches 200 s
+            advanceTo(2.0)
+            coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 1))
+            advanceTo(30.0)
+            coordinator.grant(GrantState(visible = false, holdAttached = true, epoch = 1))
+            advanceTo(200.0)
+
+            // Then: the watchdog, disarmed at the payload, stayed so through both changes: nothing stalled and no wake
+            // is armed, as the engine's socket timeouts bound the wait for S3's answer (§5.19); its 2xx completes it
+            operation.state shouldBe S3TransferState.IN_PROGRESS
+            coordinator.snapshot().wakeDeadline shouldBe null
+            engine.transport.calls.single().cancelled.shouldBeFalse()
+            answer.complete(Unit)
+            operation.result().shouldBeSuccess().data.item.eTag shouldBe "\"etag-1\""
+        }
 
     // MARK: The hold (PR 20)
 

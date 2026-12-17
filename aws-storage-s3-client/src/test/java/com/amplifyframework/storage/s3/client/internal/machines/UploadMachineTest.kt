@@ -33,6 +33,7 @@ import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
+import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.policy.StallWatchdog
 import com.amplifyframework.storage.s3.client.internal.store.StoredError
@@ -69,8 +70,8 @@ import org.junit.Test
 
 /**
  * The single-part upload machine on its own (§5.14, §5.15): Swift's UploadMachineTests ported by name where the logic
- * ports, a task read as an attempt and a presign as a slot's grant, plus Android's own slot and identity rules. Every
- * call runs in a pump task, as a coordinator runs machine code (§7 rule 4).
+ * ports, a task read as an attempt and a presign as a slot's grant, plus Android's own slot, identity and run-gate
+ * rules. Every call runs in a pump task, as a coordinator runs machine code (§7 rule 4).
  */
 class UploadMachineTest {
     private val id = TransferId("upload-1")
@@ -666,6 +667,173 @@ class UploadMachineTest {
         stalled.error().shouldBeInstanceOf<AmplifyS3TransferException>()
     }
 
+    // MARK: The run gate (gate 0c)
+
+    @Test
+    fun `the closed gate holds the PutObject's watchdog, and a reopening or a new network arms a full interval`() =
+        pumpTest {
+            // Given: a machine with a 60 s stall timeout whose attempt runs from 0 s, watched until 50 s
+            val machine = runningMachine(machine(watchdog = StallWatchdog.of(sixty)))
+
+            // When / Then: the gate closes under its PutObject at 10 s, which holds the watchdog, with no deadline, so
+            // 40 bytes at 20 s arm none
+            machine.describe(TransferEvent.GateChanged(GateChange.CLOSED), at(10.0)).shouldBeEmpty()
+            machine.deadline.shouldBeNull()
+            machine.transition(progress(1, 40), at(20.0))
+            machine.deadline.shouldBeNull()
+
+            // And: the gate opens again at 30 s, which arms a full interval, waiting until 80 s; the network's epoch
+            // grows at 40 s, which arms another, until 90 s; the grant's grows at 45 s, which leaves it running
+            machine.describe(TransferEvent.GateChanged(GateChange.OPENED), at(30.0)).shouldBeEmpty()
+            machine.deadline shouldBe nanos(80.0)
+            machine.describe(TransferEvent.GateChanged(GateChange.NETWORK_CHANGED), at(40.0)).shouldBeEmpty()
+            machine.deadline shouldBe nanos(90.0)
+            machine.describe(TransferEvent.GateChanged(GateChange.GRANT_CHANGED), at(45.0)).shouldBeEmpty()
+            machine.deadline shouldBe nanos(90.0)
+
+            // And: the attempt ran on throughout, and 60 bytes at 50 s re-arm the watchdog, until 100 s
+            machine.progress shouldBe S3TransferProgress(40, 100, S3TransferState.IN_PROGRESS)
+            machine.transition(progress(1, 60), at(50.0))
+            machine.deadline shouldBe nanos(100.0)
+        }
+
+    @Test
+    fun `a stall after the gate changed under an attempt cancels it, backs off uncounted, and the next starts clean`() =
+        pumpTest {
+            // Given: a machine with a 60 s stall timeout whose attempt runs from 0 s; the gate closes under it at 10 s
+            // and opens again at 20 s, which arms its watchdog until 70 s
+            val machine = runningMachine(machine(watchdog = StallWatchdog.of(sixty)))
+            machine.transition(TransferEvent.GateChanged(GateChange.CLOSED), at(10.0))
+            machine.transition(TransferEvent.GateChanged(GateChange.OPENED), at(20.0))
+
+            // When: no progress comes, so the window opens at 70 s and ends at 80 s
+            machine.describe(TransferEvent.Due, at(70.0)).shouldBeEmpty()
+            val stalled = machine.describe(TransferEvent.Due, at(80.0))
+
+            // Then: the stall, of an attempt the gate changed under, is an uncounted interruption, not a failure
+            // (§5.19): the attempt is cancelled, nothing is saved, and the upload waits out an uncounted backoff, three
+            // quarters of 0.5 s, not a counted one's half
+            stalled shouldBe listOf("cancel 1")
+            machine.phase shouldBe UploadMachine.Phase.BackingOff(nanos(80.375))
+            machine.progress.state shouldBe S3TransferState.WAITING
+
+            // When: the backoff ends, so the file is inspected again and attempt 2 runs from 80.375 s; its 503 at 90 s
+            machine.retry(2)
+            machine.deadline shouldBe nanos(130.375)
+            machine.transition(ended(2, unavailable()), at(90.0))
+
+            // Then: the 503 backs off by 0.25 s, a first counted failure's: the stall spent nothing of the budget
+            machine.deadline shouldBe nanos(90.25)
+
+            // When: attempt 3 runs from 90.25 s with no change of the gate, and makes no progress for 60 s
+            machine.retry(3)
+            machine.describe(TransferEvent.Due, at(140.25)).shouldBeEmpty()
+            val failed = machine.transition(TransferEvent.Due, at(150.25))
+
+            // Then: it started clean, so its stall fails the upload with transfer
+            describe(failed) shouldBe listOf("cancel 3", "save failed for TERMINAL", "finish failed")
+            failed.error().shouldBeInstanceOf<AmplifyS3TransferException>()
+        }
+
+    @Test
+    fun `once the body is sent a gate change arms nothing, a body sent behind the closed gate's hold included`() =
+        pumpTest {
+            // Given: two machines with a 60 s stall timeout whose attempts run from 0 s: one sent its 100 bytes at
+            // 10 s; the other's gate closed at 10 s, and it sent them at 20 s, its watchdog held
+            val sent = runningMachine(machine(watchdog = StallWatchdog.of(sixty)))
+            sent.transition(progress(1, 100), at(10.0))
+            val sentBehind = runningMachine(machine(watchdog = StallWatchdog.of(sixty)))
+            sentBehind.transition(TransferEvent.GateChanged(GateChange.CLOSED), at(10.0))
+            sentBehind.transition(progress(1, 100), at(20.0))
+
+            // When: at 30 s the gate closes, opens again, and the network's and the grant's epochs grow
+            val changed = listOf(sent, sentBehind).map { machine ->
+                GateChange.entries.flatMap { machine.transition(TransferEvent.GateChanged(it), at(30.0)) } to
+                    machine.deadline
+            }
+
+            // Then: neither asked or armed anything: once an attempt's count reaches the payload, the engine's socket
+            // timeouts, not the watchdog, bound the wait for S3's answer (§5.19). A Due at 200 s asks nothing, and S3's
+            // 2xx at 300 s completes each
+            changed shouldBe List(2) { emptyList<TransferAction>() to null }
+            listOf(sent, sentBehind).forEach { machine ->
+                machine.describe(TransferEvent.Due, at(200.0)).shouldBeEmpty()
+                machine.describe(ended(1, uploaded()), at(300.0)) shouldBe
+                    listOf("save completed for TERMINAL", "finish completed")
+            }
+
+            // And: an empty file's attempt, whose body reports no progress, follows the gate until it ends: a closure
+            // at 10 s holds its watchdog, and the reopening at 20 s arms a full interval, until 70 s
+            val empty = runningMachine(machine(watchdog = StallWatchdog.of(sixty)), size = 0)
+            empty.transition(TransferEvent.GateChanged(GateChange.CLOSED), at(10.0))
+            empty.deadline.shouldBeNull()
+            empty.transition(TransferEvent.GateChanged(GateChange.OPENED), at(20.0))
+            empty.deadline shouldBe nanos(70.0)
+        }
+
+    @Test
+    fun `a gate change while no attempt runs asks for nothing and moves no deadline`() = pumpTest {
+        // Given: machines with a 60 s stall timeout waiting for a slot, backing off after S3's 503 until 1.25 s,
+        // inspecting the file again once that backoff ended, and paused, their attempt stopped
+        val waiting = machine(watchdog = StallWatchdog.of(sixty))
+        waiting.transition(TransferEvent.Start, context)
+        waiting.transition(TransferEvent.Inspected(identity(100)), context)
+        waiting.transition(TransferEvent.Resolved(KEY), context)
+        val backingOff = runningMachine(machine(watchdog = StallWatchdog.of(sixty)))
+        backingOff.transition(ended(1, unavailable()), at(1.0))
+        val verifying = runningMachine(machine(watchdog = StallWatchdog.of(sixty)))
+        verifying.transition(ended(1, unavailable()), at(1.0))
+        verifying.transition(TransferEvent.Due, at(1.25))
+        val paused = runningMachine(machine(watchdog = StallWatchdog.of(sixty)))
+        paused.transition(command(TransferCommand.PAUSE), at(1.0))
+        val machines = listOf(waiting, backingOff, verifying, paused)
+        val before = machines.map { it.phase to it.deadline }
+
+        // When: the gate changes in every way at 2 s
+        val actions = machines.flatMap { machine ->
+            GateChange.entries.flatMap { machine.transition(TransferEvent.GateChanged(it), at(2.0)) }
+        }
+
+        // Then: none asks for anything, or moves its phase or deadline: only a running PutObject's watchdog follows the
+        // gate
+        actions.shouldBeEmpty()
+        machines.map { it.phase to it.deadline } shouldBe before
+        before.map { it.second } shouldBe listOf(null, nanos(1.25), null, null)
+    }
+
+    @Test
+    fun `a block's cut starts the request again at once, inspecting the file first, and spends no budget`() = pumpTest {
+        // Given: a machine whose first three attempts ended with 503s, three of the 1 + 3 attempts its budget counts,
+        // and whose fourth runs
+        val machine = runningMachine()
+        (1..3).forEach { attempt ->
+            machine.transition(ended(attempt, unavailable()), at(attempt.toDouble()))
+            machine.retry(attempt + 1)
+        }
+
+        // When: the coordinator cuts its next five attempts short, the network having been blocked for 2 s, each
+        // ending failed with the cut's interruption, not countable (§5.8 rule 2)
+        val cut = AttemptOutcome.Failed(AttemptInterruption.blocked())
+        val retried = (4..8).map { attempt ->
+            val asked = machine.describe(ended(attempt, cut, countable = false), at(10.0))
+            val deadline = machine.deadline
+            val wanted = machine.describe(TransferEvent.Inspected(identity(100)), at(10.0))
+            machine.transition(TransferEvent.SlotGranted(tag(attempt + 1)), at(10.0))
+            Triple(asked, deadline, wanted)
+        }
+
+        // Then: each inspected the file again at once, with no backoff, then wanted its slot, for the closed gate to
+        // hold
+        retried shouldBe (5..9).map { Triple(listOf("inspect"), null, listOf("want $it")) }
+
+        // When: attempt 9 ends with S3's 503
+        val last = machine.transition(ended(9, unavailable()), at(11.0))
+
+        // Then: it is the budget's fourth counted failure, which fails the upload, as it would have with no cut
+        describe(last) shouldBe listOf("save failed for TERMINAL", "finish failed")
+        last.error().shouldBeInstanceOf<AmplifyS3ServiceException>().statusCode shouldBe 503
+    }
+
     // MARK: Attempts and retries
 
     @Test
@@ -1198,6 +1366,7 @@ class UploadMachineTest {
             TransferEvent.MoveFailed(UploadSourceErrors.missing()),
             TransferEvent.PartialDeleted(local),
             TransferEvent.Saved(WriteReason.UPLOAD_ID),
+            TransferEvent.GateChanged(GateChange.OPENED),
             TransferEvent.Due,
             TransferEvent.Fail(AmplifyS3ServiceException("No.", "No."))
         )
