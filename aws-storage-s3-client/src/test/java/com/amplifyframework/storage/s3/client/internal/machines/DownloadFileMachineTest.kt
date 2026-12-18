@@ -851,13 +851,15 @@ class DownloadFileMachineTest {
 
     @Test
     fun `a cancel during the move's fsync waits for the move, and ends cancelled only if nothing can be moved`() {
-        // Given: three downloads whose bodies are in, their last checkpoints, the move's fsync, running
-        val drivers = List(3) { Driver().running(wholeObject(100), 100) }
+        // Given: four downloads whose bodies are in, their last checkpoints, the move's fsync, running
+        val drivers = List(4) { Driver().running(wholeObject(100), 100) }
         drivers.forEach { it.step(TransferEvent.AttemptEnded(it.tag(1), get(wholeObject(100), 100), true)) }
-        val (moves, cut, notDurable) = drivers
+        val (moves, cut, notDurable, unopenable) = drivers
+        val ending = listOf(cut, notDurable, unopenable)
 
         // When: each is paused, which changes nothing (T7), then cancelled; then the first's fsync holds every byte and
-        // its rename is made, the second's holds fewer, as when something cut the partial, and the third's fails
+        // its rename is made, the second's holds fewer, as when something cut the partial, the third's fails, and the
+        // fourth's finds the partial no longer the app's to open (spike S13, 2b)
         val paused = drivers.map { it.step(pause) }
         val cancelled = drivers.map { it.step(cancel) }
         val durable = moves.step(TransferEvent.Checkpointed(moves.tag(1), 100))
@@ -867,7 +869,8 @@ class DownloadFileMachineTest {
         val failed = notDurable.step(
             TransferEvent.CheckpointFailed(notDurable.tag(1), CoordinatorErrors.sinkFailed(IOException("EIO")))
         )
-        val deleted = listOf(cut, notDurable).map { it.step(TransferEvent.PartialDeleted(it.partial)) }
+        val refused = unopenable.step(TransferEvent.Checkpointed(unopenable.tag(1), 0, unopenable = true))
+        val deleted = ending.map { it.step(TransferEvent.PartialDeleted(it.partial)) }
 
         // Then: from the body's end the move decides (§5.13, §5.15): neither command asks for anything; the first is
         // saved as moving, renamed and completed; the others, with nothing to move, save the cancelled record, delete
@@ -877,7 +880,7 @@ class DownloadFileMachineTest {
         saved shouldBe listOf(TransferAction.Move(moves.partial, local))
         moved.finish().outcome.shouldBeInstanceOf<Result.Success<*>>()
         moves.progress.state shouldBe COMPLETED
-        listOf(short to cut, failed to notDurable).forEach { (actions, driver) ->
+        listOf(short to cut, failed to notDurable, refused to unopenable).forEach { (actions, driver) ->
             actions.persisted().map { it.reason to it.record.status } shouldBe
                 listOf(WriteReason.TERMINAL to TransferStatus.CANCELLED)
             actions.last() shouldBe TransferAction.DeletePartial(driver.partial)
@@ -887,7 +890,7 @@ class DownloadFileMachineTest {
             actions.finish().outcome.shouldBeInstanceOf<Result.Failure<*>>().error
                 .shouldBeInstanceOf<AmplifyS3CancelledException>()
         }
-        listOf(cut, notDurable).forEach { it.progress.state shouldBe CANCELLED }
+        ending.forEach { it.progress.state shouldBe CANCELLED }
     }
 
     @Test
@@ -1319,6 +1322,85 @@ class DownloadFileMachineTest {
         durable shouldBe listOf(TransferAction.WantSlot(driver.tag(2)))
         next.range shouldBe S3ByteRange.From(700)
         next.ifMatch shouldBe ETAG_1
+    }
+
+    @Test
+    fun `a final fsync that finds the partial unopenable goes on under the next name, an empty object's partial too`() {
+        // Given: rebuilt downloads pinned with every byte checkpointed, 1,000 of 1,000 and an empty object's 0 of 0, as
+        // a pause after its 200 leaves it, each bound and its local file checked, so the move's fsync is the first to
+        // open its partial
+        val drivers = listOf(1_000L, 0L).map { size ->
+            rebuild(record(TransferStatus.IN_PROGRESS, bytes = size, pin = ETAG_1, total = size)).apply {
+                step(TransferEvent.Bound(testContext()))
+                step(TransferEvent.DestinationChecked)
+            }
+        }
+        val (whole, empty) = drivers
+
+        // When: each fsync finds its partial there but no longer the app's to open (spike S13, 2b), and the record
+        // naming the next partial is saved; the first's next attempt is granted; the empty object's next partial is
+        // made durable, saved as moving and renamed
+        val found = drivers.map { it.step(TransferEvent.Checkpointed(it.tag(1), 0, unopenable = true)) }
+        val saved = drivers.map { it.step(TransferEvent.Saved(WriteReason.RESTARTED)) }
+        val next = whole.grant(2)
+        val durable = empty.step(TransferEvent.Checkpointed(empty.tag(2), 0))
+        val moving = empty.step(TransferEvent.Saved(WriteReason.MOVING))
+        val moved = empty.step(TransferEvent.Moved(0))
+
+        // Then: neither is saved as moving, the empty one's 0 bytes not taken for every byte: each deletes the old
+        // partial and names the next, confirmed, waiting, with no bytes and still pinned; then the first asks for the
+        // whole object from byte 0 with If-Match, and the empty object's next partial, made by its fsync, is moved onto
+        // the local file with no request
+        val nextPartial = File(local.parentFile, DownloadDestination.partialName(local, TransferId("rebuilt"), 1))
+        found.forEach { actions ->
+            actions.first() shouldBe TransferAction.DeletePartial(rebuiltPartial)
+            val write = actions.persisted().single()
+            write.reason shouldBe WriteReason.RESTARTED
+            write.confirm shouldBe true
+            write.record.status shouldBe TransferStatus.WAITING
+            write.record.partialName shouldBe nextPartial.name
+            write.record.bytesTransferred shouldBe 0
+            write.record.pinnedETag shouldBe ETAG_1
+        }
+        saved[0] shouldBe listOf(TransferAction.WantSlot(whole.tag(2)))
+        next.range.shouldBeNull()
+        next.ifMatch shouldBe ETAG_1
+        whole.started?.from shouldBe 0
+        val checkpoint = saved[1].single().shouldBeInstanceOf<TransferAction.Checkpoint>()
+        checkpoint.bytes shouldBe 0
+        checkpoint.sink.shouldBeInstanceOf<PartialFileSink>().file shouldBe nextPartial
+        durable.persisted().single().reason shouldBe WriteReason.MOVING
+        moving shouldBe listOf(TransferAction.Move(nextPartial, local))
+        moved.finish().outcome.shouldBeInstanceOf<Result.Success<*>>()
+        empty.progress shouldBe S3TransferProgress(0, 0, COMPLETED)
+    }
+
+    @Test
+    fun `a checkpoint that finds the partial unopenable before the move saves nothing, and an end waiting goes on`() {
+        // Given: a download paused at 600 bytes, its pause's checkpoint running; and one cancelled while its 8 MiB
+        // checkpoint runs, its stopped attempt already reported
+        val mib = 1024L * 1024
+        val paused = Driver().running(wholeObject(1_000), 600)
+        paused.step(pause)
+        paused.step(TransferEvent.AttemptEnded(paused.tag(1), AttemptOutcome.Interrupted, false))
+        val ending = Driver().running(wholeObject(20 * mib), 8 * mib)
+        ending.step(cancel)
+        ending.step(TransferEvent.AttemptEnded(ending.tag(1), AttemptOutcome.Interrupted, false))
+
+        // When: each checkpoint finds its partial no longer the app's to open; the first is resumed
+        val whilePaused = paused.step(TransferEvent.Checkpointed(paused.tag(2), 0, unopenable = true))
+        paused.step(resume)
+        val next = paused.grant(3)
+        val whileEnding = ending.step(TransferEvent.Checkpointed(ending.tag(2), 0, unopenable = true))
+
+        // Then: as a checkpoint that made nothing more durable, the paused one saves nothing and keeps its partial's
+        // name and its 600 bytes, which its next attempt asks after, as it finds the partial unopenable before it
+        // sends anything; the end, which waited for that checkpoint, deletes the partial
+        whilePaused.shouldBeEmpty()
+        next.range shouldBe S3ByteRange.From(600)
+        next.ifMatch shouldBe ETAG_1
+        checkNotNull(paused.started).sink.shouldBeInstanceOf<PartialFileSink>().file shouldBe paused.partial
+        whileEnding shouldBe listOf(TransferAction.DeletePartial(ending.partial))
     }
 
     @Test

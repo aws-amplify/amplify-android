@@ -86,7 +86,10 @@ internal sealed interface EffectRequest {
         val counter: ProgressCounter
     ) : EffectRequest
 
-    /** Makes [sink] durable up to [bytes], and comes back with how many of them it holds. */
+    /**
+     * Makes [sink] durable up to [bytes], and comes back with how many of them it holds, or with a partial file there
+     * that the app may no longer open.
+     */
     data class Checkpoint(val tag: AttemptTag, val sink: DownloadSink, val bytes: Long) : EffectRequest {
         override val endsWithTransfer: Boolean
             get() = false
@@ -136,7 +139,11 @@ internal sealed interface EffectOutcome {
 
     data class Attempted(val outcome: AttemptOutcome) : EffectOutcome
 
-    data class Checkpointed(val bytes: Long) : EffectOutcome
+    /**
+     * The sink holds [bytes] of those asked durable, or none, as [unopenable], for a partial file there that the app
+     * may no longer open.
+     */
+    data class Checkpointed(val bytes: Long, val unopenable: Boolean = false) : EffectOutcome
 
     data class Moved(val size: Long) : EffectOutcome
 
@@ -161,7 +168,7 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
     when (request) {
         is EffectRequest.ResolveKey -> EffectOutcome.Resolved(request.context.pathResolver().key(request.path))
         is EffectRequest.Attempt -> EffectOutcome.Attempted(attempt(request))
-        is EffectRequest.Checkpoint -> EffectOutcome.Checkpointed(checkpoint(request))
+        is EffectRequest.Checkpoint -> checkpoint(request)
         is EffectRequest.DeleteFile -> {
             request.file.delete()
             EffectOutcome.Deleted
@@ -291,16 +298,17 @@ private fun outOfMemory(request: AttemptRequest, error: Throwable): AmplifyS3Exc
     return DataSink.outOfMemoryDuring(sink.held, outOfMemory)
 }
 
-// The bytes the sink holds once durable: fewer than asked for a partial something cut or deleted, and none for one the
-// app may no longer open, which the machine goes on from as from a partial found short, so its next attempt finds it
-// and goes on under the next partial name (spike S13, 2b).
-private fun checkpoint(request: EffectRequest.Checkpoint): Long = try {
-    sinkIo {
+// The bytes the sink holds once durable, fewer than asked for a partial something cut or deleted; or, as unopenable, a
+// partial there that the app may no longer open, the fsync the first to open it, as for a rebuilt download that holds
+// every byte (spike S13, 2b). That is told apart from 0 bytes, which are every byte of an empty object.
+private fun checkpoint(request: EffectRequest.Checkpoint): EffectOutcome.Checkpointed = try {
+    val held = sinkIo {
         request.sink.force()
         request.sink.holding(request.bytes)
     }
+    EffectOutcome.Checkpointed(held)
 } catch (e: PartialFileUnopenable) {
-    0
+    EffectOutcome.Checkpointed(0, unopenable = true)
 }
 
 // A sink's own I/O, which no transport runs: its IOException is the local file's, never the network's (§5.7 step 7).

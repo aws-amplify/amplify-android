@@ -74,8 +74,8 @@ import org.robolectric.RobolectricTestRunner
  * it writes and its item, a range, acceleration, another bucket, the local file's checks before any request and at the
  * move, its check order, an empty object, the free space, and a released operation; and, on the engine harness alone,
  * a partial its folder refuses and a rebuilt download whose partial the app may no longer open, at an attempt or at the
- * move's fsync (spike S13), their opens failing with the platform's `ErrnoException`. Building the client reads
- * `android.os.Build`, hence Robolectric.
+ * move's fsync, an empty object's too (spike S13), their opens failing with the platform's `ErrnoException`. Building
+ * the client reads `android.os.Build`, hence Robolectric.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -464,9 +464,9 @@ class DownloadFileTest {
             val result = engine.resubmitDownload(record, partials = partials).operation.result().shouldBeSuccess().data
             advanceUntilIdle()
 
-            // Then: the fsync's refused open held none of the bytes, so no moving write named the old partial; its
-            // next attempt found it unopenable and sent nothing, and the record named the next partial with no bytes
-            // before the one GetObject, from byte 0 with If-Match, moved onto the local file
+            // Then: the fsync's refused open found the old partial unopenable, so no moving write named it, and the
+            // record named the next partial with no bytes before the one GetObject, from byte 0 with If-Match, moved
+            // onto the local file
             val next = DownloadDestination.partialName(local, record.id, 1)
             engine.store.writes shouldBe listOf(
                 "upsert rebuilt 5 waiting",
@@ -479,6 +479,46 @@ class DownloadFileTest {
                 listOf(old.name to 1_000L, next to 0L, next to 1_000L, next to 1_000L)
             engine.transport.gets.map { it.range to it.ifMatch } shouldBe listOf(null to ETAG_1)
             local.readBytes().contentEquals(bytes).shouldBeTrue()
+            result.localFile shouldBe local
+            directory.names() shouldBe listOf("video.mp4")
+        }
+
+    @Test
+    fun `a rebuilt empty download whose partial the app may no longer open moves a next partial, not that one`() =
+        engineTest { engine ->
+            // Given: a record an earlier process saved of an empty object, pinned at 0 of 0 bytes, every byte, as a
+            // pause after its 200 leaves it, its empty partial there but no longer the app's to open, whose open fails
+            // with EACCES, as after a device crash in a shared folder (spike S13, 2b), so the move's fsync is the first
+            // to open it; a transport with nothing scripted
+            val directory = folder.newFolder()
+            val local = File(directory, "video.mp4")
+            val record = rebuiltRecord(local).copy(bytesTransferred = 0, totalBytes = 0)
+            val old = File(directory, checkNotNull(record.partialName)).apply { writeBytes(ByteArray(0)) }
+            engine.store.seed(record)
+            val partials = { file: File ->
+                PartialFileSink(file) { if (it == old) throw refusal(it, EACCES) else RandomAccessFile(it, "rw") }
+            }
+
+            // When
+            val result = engine.resubmitDownload(record, partials = partials).operation.result().shouldBeSuccess().data
+            advanceUntilIdle()
+
+            // Then: the fsync found the old partial unopenable, which its 0 bytes alone couldn't tell, so no moving
+            // write named it; the record named the next partial, whose fsync made it, then saved it as moving and
+            // renamed it onto the local file, empty, with no request; the old partial was deleted, as it can be here
+            val next = DownloadDestination.partialName(local, record.id, 1)
+            engine.store.writes shouldBe listOf(
+                "upsert rebuilt 5 waiting",
+                "upsert rebuilt 6 waiting",
+                "upsert rebuilt 7 moving",
+                "upsert rebuilt 8 completed",
+                "delete rebuilt"
+            )
+            engine.store.upserted.map { it.partialName to it.bytesTransferred } shouldBe
+                listOf(old.name to 0L, next to 0L, next to 0L, next to 0L)
+            engine.transport.calls.shouldBeEmpty()
+            local.isFile.shouldBeTrue()
+            local.length() shouldBe 0
             result.localFile shouldBe local
             directory.names() shouldBe listOf("video.mp4")
         }

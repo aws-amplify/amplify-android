@@ -69,10 +69,10 @@ import kotlin.time.Instant
  *   the pin, where n is the bytes kept, which a pause, a stop and a failure all keep (MC 19). With no pin, nothing kept
  *   can be checked, so it asks for the range again; with every byte kept that the pinned response gives, when that
  *   response holds the transfer's bytes as a paused attempt's 2xx must, it asks for nothing, and the data is finished.
- * - The sink holds at most its ceiling, the device's for one download (gate S15): an array whose peak, with the one it
- *   copies from, would pass it fails downloadData with [AmplifyS3ValidationException] before it is allocated, as does
- *   an `OutOfMemoryError` in an attempt while the sink has an array, the copy's, the SDK's or the credentials
- *   provider's; neither is retried.
+ * - downloadData's sink holds at most its ceiling, the device's for one download (gate S15): an array whose peak, with
+ *   the one it copies from, would pass it fails downloadData with [AmplifyS3ValidationException] before it is
+ *   allocated, as does an `OutOfMemoryError` in an attempt while the sink has an array, the copy's, the SDK's or the
+ *   credentials provider's; neither is retried. A file download's partial has no ceiling.
  * - A 2xx is taken only where [placement] puts it, and its body only if it is as long as the response says, as Swift's
  *   checks go: a whole object's running first attempt takes any 2xx and body, and a 206 without `Content-Range` any
  *   body. A resumed attempt's that isn't the transfer's bytes from where it asked, or would run past its range by its
@@ -96,14 +96,15 @@ import kotlin.time.Instant
  *   write of the bytes it made durable, comes at most once per 8 MiB, at a pause, and at a stop of the hold run, for
  *   any bytes past the last ([holdStopped]). Once every byte is in, the move puts it in place: an fsync, the record
  *   saved as `moving`, then one rename. A pause then is a no-op, and a cancel waits for the move: a rename that
- *   succeeds completes the download, and one that fails, or a partial found short or not durable, ends it cancelled.
- *   Any other end waits for the attempt and checkpoint that may still write the partial, deletes the partial, then
- *   writes the terminal record; a cancel writes that record first, so no rebuild resumes it. A partial found shorter
- *   than the bytes kept, as when something cut or deleted it, goes on from what it holds; one the app may no longer
- *   open goes on from 0 under the next partial name, which a confirmed record names before any attempt makes the file,
- *   the old file deleted if it can be (spike S13). A rebuilt download, from its record ([rebuilt]), waits for its
- *   client's context; then it goes on from its checkpoint, a partial without a pin from 0, and a `moving` one, whose
- *   repair is part of its move, completes if its rename was made, else moves.
+ *   succeeds completes the download, and one that fails, or a partial found short, unopenable or not durable, ends it
+ *   cancelled. Any other end waits for the attempt and checkpoint that may still write the partial, deletes the
+ *   partial, then writes the terminal record; a cancel writes that record first, so no rebuild resumes it. A partial
+ *   found shorter than the bytes kept, as when something cut or deleted it, goes on from what it holds; one the app may
+ *   no longer open, found by an attempt or by the move's fsync, an empty object's too, goes on from 0 under the next
+ *   partial name, which a confirmed record names before any attempt makes the file, the old file deleted if it can be
+ *   (spike S13). A rebuilt download, from its record ([rebuilt]), waits for its client's context; then it goes on from
+ *   its checkpoint, a partial without a pin from 0, and a `moving` one, whose repair is part of its move, completes if
+ *   its rename was made, else moves.
  * - Two departures from [TransferMachine]'s rules: the sink is the transfer's, which a copy shares, and downloadData's
  *   finish reads it, once its checkpoint is in and no effect writes it.
  */
@@ -210,7 +211,8 @@ internal class DownloadMachine private constructor(
             is TransferEvent.AttemptStarted -> responded(event.tag, event.response)
             is TransferEvent.Progress -> progressed(event.tag, event.bytes)
             is TransferEvent.AttemptEnded -> ended(event.tag, event.outcome, event.countable, context)
-            is TransferEvent.Checkpointed -> checkpointed(event.tag, event.bytes)
+            is TransferEvent.Checkpointed ->
+                if (event.unopenable) checkpointUnopenable(event.tag) else checkpointed(event.tag, event.bytes)
             is TransferEvent.CheckpointFailed -> checkpointFailed(event.tag, event.error)
             TransferEvent.Due -> due(context)
             is TransferEvent.Fail -> fail(event.error)
@@ -638,11 +640,11 @@ internal class DownloadMachine private constructor(
         return beginAttempt()
     }
 
-    // The partial is there, but its attempt found that the app may no longer open it, as a device crash leaves a shared
-    // folder's (spike S13, 2b): as one holding nothing, the download goes on from 0, uncounted and still pinned, but
-    // under the next partial name, which a confirmed record names before any attempt makes the file; the old file is
-    // deleted if it can be, and only an end waits for that. Its next attempt waits for that record, [paused] or not; a
-    // checkpoint in flight, of the old file, no longer counts.
+    // The partial is there, but its attempt, or the move's fsync, found that the app may no longer open it, as a device
+    // crash leaves a shared folder's (spike S13, 2b): as one holding nothing, the download goes on from 0, uncounted
+    // and still pinned, but under the next partial name, which a confirmed record names before any attempt makes the
+    // file; the old file is deleted if it can be, and only an end waits for that. Its next attempt waits for that
+    // record, [paused] or not; a checkpoint in flight, of the old file, no longer counts.
     private fun unopenable(paused: Boolean): List<TransferAction> {
         val state = fileState
         val old = checkNotNull(localFile)
@@ -738,6 +740,19 @@ internal class DownloadMachine private constructor(
                 saved + again
             }
         }
+    }
+
+    // The fsync, the first to open the partial, found it there but no longer the app's to open (spike S13, 2b): none of
+    // its bytes are durable, an empty object's none included. At the move, the download goes on from 0 under the next
+    // partial name, as when an attempt finds it so, or ends cancelled if a cancel came meanwhile; anywhere else it is a
+    // checkpoint that made nothing more durable, and the next attempt finds the same.
+    private fun checkpointUnopenable(tag: AttemptTag): List<TransferAction> {
+        // Only a partial file's open is refused.
+        val state = file ?: return NONE
+        if (phase !is Phase.Finishing) return checkpointed(tag, 0)
+        if (state.checkpointing != tag) return NONE
+        state.checkpointing = null
+        return if (state.cancelledWhileMoving) ending(DownloadErrors.cancelled()) else unopenable(paused = false)
     }
 
     private fun checkpointFailed(tag: AttemptTag, error: AmplifyS3Exception): List<TransferAction> {
