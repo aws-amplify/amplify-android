@@ -607,29 +607,55 @@ class MultipartUploadFailureTest {
     // MARK: The abort's own budget (§5.6, D41)
 
     @Test
-    fun `a failed abort warns with its upload ID`() = engineTest { engine ->
-        // Given: an upload whose part S3 refuses with 403, and whose abort S3 refuses too, its message naming the
-        // principal, the account and the key, as a same-account AccessDenied does
+    fun `a failed abort warns with its upload ID`() = engineTest(random = fixedRandom(0.5)) { engine ->
+        // Given: an upload whose part S3 refuses with 403, and whose abort S3 answers with 503 SlowDown each time, as
+        // Swift's test does: a failure a later try may get past
+        engine.transport.script(CREATE, created())
+        engine.transport.script(UPLOAD_PART, throwing(s3Failure(403, "AccessDenied")))
+        engine.transport.script(ABORT, *Array(8) { throwing(s3Failure(503, "SlowDown")) })
+
+        // When: it fails, and a minute passes
+        engine.client().uploadFile(path, file(101)).result().shouldBeFailure()
+        advanceTo(60.0)
+
+        // Then: throttling's 1 + 7 aborts went (§5.7); the one line logged above debug is the warning, which names the
+        // upload ID, neither a key nor a path, and says a later launch aborts the upload, if its record was saved, for
+        // at most 7 days, or the lifecycle rule removes the parts; no failure reaches a log (D25)
+        engine.transport.callsOf(ABORT).size shouldBe 8
+        engine.logger.messages.filter { (level, _) -> level >= LogLevel.Info }.map { it.second } shouldBe listOf(
+            "Transfer coordinator ${engine.bucketCoordinator.hash16} could not abort multipart upload mpu-1, whose " +
+                "parts S3 keeps until a later launch aborts it, if its record was saved, for at most 7 days, or the " +
+                "bucket's lifecycle rule removes them."
+        )
+        engine.logger.causes.filterNotNull().shouldBeEmpty()
+    }
+
+    @Test
+    fun `an abort S3 refuses warns once that the credentials need the permission to abort`() = engineTest { engine ->
+        // Given: an upload whose part S3 refuses with 403, and whose abort S3 refuses with 403 AccessDenied, as without
+        // s3:AbortMultipartUpload, its message naming the principal, the account and the key, as a same-account
+        // AccessDenied does
         val refusal = "User: arn:aws:sts::123456789012:assumed-role/authRole/CognitoIdentityCredentials is not " +
             "authorized to perform: s3:AbortMultipartUpload on resource: \"arn:aws:s3:::my-app-bucket/$KEY\""
         engine.transport.script(CREATE, created())
         engine.transport.script(UPLOAD_PART, throwing(s3Failure(403, "AccessDenied")))
         engine.transport.script(ABORT, throwing(s3Failure(403, "AccessDenied", refusal)))
 
-        // When: it fails, and a minute passes
+        // When: it fails, its result taken, and a minute passes
         engine.client().uploadFile(path, file(101)).result().shouldBeFailure()
         advanceTo(60.0)
 
-        // Then: a refusal is permanent, so the abort went once (§5.7); the one line logged above debug is the warning,
-        // which names the upload ID, neither a key nor a path, and says who removes the parts; neither S3's message
-        // nor the failure reaches a log (D25)
+        // Then: a refusal is permanent, so the abort went once (§5.7); the one line logged above debug is Swift's
+        // refusal warning, which names the upload ID, neither a key nor a path, and the permission the credentials
+        // need; neither S3's message nor the failure reaches a log (D25); and, as it says, no record keeps the upload
         engine.transport.callsOf(ABORT).size shouldBe 1
         engine.logger.messages.filter { (level, _) -> level >= LogLevel.Info }.map { it.second } shouldBe listOf(
-            "Transfer coordinator ${engine.bucketCoordinator.hash16} could not abort multipart upload mpu-1, whose " +
-                "parts S3 keeps until a later launch aborts it, if its record was saved, or the bucket's lifecycle " +
-                "rule removes them."
+            "Transfer coordinator ${engine.bucketCoordinator.hash16} was refused the abort of multipart upload " +
+                "mpu-1 (AccessDenied): the credentials need s3:AbortMultipartUpload. No record keeps the upload; its " +
+                "parts stay until the bucket's lifecycle rule removes them."
         )
         engine.logger.causes.filterNotNull().shouldBeEmpty()
+        engine.store.stored.shouldBeEmpty()
     }
 
     @Test

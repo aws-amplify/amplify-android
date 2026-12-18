@@ -18,7 +18,6 @@ import androidx.work.ExistingWorkPolicy
 import com.amplifyframework.foundation.logging.Logger
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
-import com.amplifyframework.storage.s3.client.AmplifyS3NotFoundException
 import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferControl
@@ -106,9 +105,10 @@ import kotlinx.coroutines.selects.select
  *   over, then finds the next with one scan.
  * - **Aborts (T4).** At most one per upload ID at a time, its retries included, each on its own budget, as any request
  *   (D41). A failed or cancelled multipart upload's record keeps its upload ID until the abort of its own upload ends:
- *   S3's not found clears it, as an abort does; a failure the policy gives up on leaves it for startup cleanup. A
- *   cancel withdraws the Create its transfer parked, and a control request the transfer sends after its cancel isn't
- *   held for the gate: either ends interrupted, unsent.
+ *   S3's not found clears it, as an abort does, and so does its `AccessDenied`, which a later try would meet too; any
+ *   other failure the policy gives up on leaves it for startup cleanup. A cancel withdraws the Create its transfer
+ *   parked, and a control request the transfer sends after its cancel isn't held for the gate: either ends
+ *   interrupted, unsent.
  * - **The hold (§5.9).** While a persisted transfer is runnable, or one that isn't while the process is known not to
  *   be visible, its hold machine keeps the scope's hold work enqueued, and each run attached here holds the process
  *   until nothing has been runnable for 5 s; from API 31 a run grants only while job-backed (§5.8). At a stop of one,
@@ -1042,9 +1042,9 @@ internal class TransferCoordinator(
     }
 
     // Swift's closeRecord, at delivery, taking (D35) and the abort's end: a pending abort keeps the upload ID, marked
-    // delivered once taken; a cleared one deletes a taken record and drops an untaken one's ID; a failed one keeps the
-    // ID for startup cleanup, marked delivered once taken; with none, a taken record goes unless it owes an abort,
-    // which keeps it marked delivered. The listTransfers PR settles its hand-outs here too.
+    // delivered once taken; a cleared or refused one deletes a taken record and drops an untaken one's ID; a failed one
+    // keeps the ID for startup cleanup, marked delivered once taken; with none, a taken record goes unless it owes an
+    // abort, which keeps it marked delivered. The listTransfers PR settles its hand-outs here too.
     private fun closeRecord(entry: TransferEntry) {
         if (!entry.deliveredToHandle) return
         val taken = entry.handle.taken
@@ -1116,26 +1116,32 @@ internal class TransferCoordinator(
     }
 
     // S3's not found (NoSuchUpload, NoSuchBucket, a bare 404) clears it too, as in Swift. Another failure is sent again
-    // as the policy decides, on the abort's own budget (§5.6, D41); one it fails warns with the upload ID, neither a
-    // key nor a path, and isn't sent again in this process.
+    // as the policy decides, on the abort's own budget (§5.6, D41); once the policy fails it, Swift's AbortAnswer
+    // reads it (d643a9a9e): S3's AccessDenied, which a later try would meet too, clears it, and any other failure
+    // leaves the upload ID for a later launch's cleanup. Either warns once with the upload ID, neither a key nor a
+    // path.
     private fun abortEnded(request: AbortRequest, outcome: EffectOutcome) {
         val run = aborts[request.uploadId]
         val failure = (outcome as? EffectOutcome.AbortFailed)?.error
-        val cleared = outcome == EffectOutcome.Aborted || failure != null && isNotFound(failure)
-        if (!cleared && run != null && failure != null && retried(run, failure)) return
+        val answer = AbortAnswer.of(outcome)
+        if (answer != AbortAnswer.CLEARED && run != null && failure != null && retried(run, failure)) return
         aborts -= request.uploadId
-        if (cleared) {
-            logger.debug { "Transfer coordinator $hash16 aborted a multipart upload." }
-        } else {
-            logger.warn {
+        when (answer) {
+            AbortAnswer.CLEARED -> logger.debug { "Transfer coordinator $hash16 aborted a multipart upload." }
+            AbortAnswer.REFUSED -> logger.warn {
+                "Transfer coordinator $hash16 was refused the abort of multipart upload ${request.uploadId} " +
+                    "(AccessDenied): the credentials need s3:AbortMultipartUpload. No record keeps the upload; its " +
+                    "parts stay until the bucket's lifecycle rule removes them."
+            }
+            AbortAnswer.FAILED -> logger.warn {
                 "Transfer coordinator $hash16 could not abort multipart upload ${request.uploadId}, whose parts S3 " +
-                    "keeps until a later launch aborts it, if its record was saved, or the bucket's lifecycle rule " +
-                    "removes them."
+                    "keeps until a later launch aborts it, if its record was saved, for at most $STALE_DAYS days, or " +
+                    "the bucket's lifecycle rule removes them."
             }
         }
         val waiting = entries.values.filter { it.abort == AbortState.Pending(request.uploadId) }
         waiting.forEach { entry ->
-            entry.abort = if (cleared) AbortState.Cleared else AbortState.Failed
+            entry.abort = if (answer == AbortAnswer.FAILED) AbortState.Failed else AbortState.Cleared
             guarded(entry) { closeRecord(entry) }
         }
     }
@@ -1152,10 +1158,6 @@ internal class TransferCoordinator(
         }
         return true
     }
-
-    // The error mapper's not found, read from S3's codes before anything is redacted.
-    private fun isNotFound(failure: Throwable): Boolean =
-        RetryPolicy.mapped(AttemptOutcome.Failed(failure), S3Action.ABORT_MULTIPART) is AmplifyS3NotFoundException
 
     // A need for the store: the first persisted submit, a warm start or a hold run, which start the gate's monitors
     // too. One load at a time; one that couldn't reach the store is asked again at the next need, when the store
@@ -1578,6 +1580,10 @@ internal class TransferCoordinator(
         const val IMPORTANCE_POLL_INTERVAL = 30_000_000_000L
 
         private const val STOPPED = "The coordinator has stopped."
+
+        // How long startup cleanup sends a failed abort again, from its record's last write (§5.18, D51): Swift's
+        // staleDays.
+        private const val STALE_DAYS = 7
 
         // The failures with no response the uncounted log is for, a request timeout among them (D43, spike S8).
         private val loggedUncountedClasses =

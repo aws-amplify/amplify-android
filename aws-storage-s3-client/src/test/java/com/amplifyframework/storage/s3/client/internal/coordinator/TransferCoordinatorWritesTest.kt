@@ -346,17 +346,18 @@ class TransferCoordinatorWritesTest {
     }
 
     @Test
-    fun `an abort S3 answers with not found clears it, and any other failure keeps the upload ID`() =
+    fun `an abort S3 answers with not found or AccessDenied clears it, and any other failure keeps the upload ID`() =
         engineTest { engine ->
-            // Given: three persisted multipart uploads that fail with their upload IDs and abort them, S3 answering the
-            // aborts with NoSuchBucket, a 404 without a code and 403 AccessDenied
+            // Given: four persisted multipart uploads that fail with their upload IDs and abort them, S3 answering the
+            // aborts with NoSuchBucket, a 404 without a code, 403 AccessDenied and 403 InvalidAccessKeyId
             engine.transport.script(
                 ABORT,
                 throwing(s3Failure(404, "NoSuchBucket")),
                 throwing(s3Failure(404)),
-                throwing(s3Failure(403, "AccessDenied"))
+                throwing(s3Failure(403, "AccessDenied")),
+                throwing(s3Failure(403, "InvalidAccessKeyId"))
             )
-            val ids = listOf("upload-1", "upload-2", "upload-3").map { uploadId ->
+            val ids = listOf("upload-1", "upload-2", "upload-3", "upload-4").map { uploadId ->
                 val id = TransferId.random()
                 val abort = AbortRequest(ObjectTarget(photos, "public/test.txt", accelerate = false), uploadId)
                 val machine = ScriptedMachine(id) { event ->
@@ -380,11 +381,12 @@ class TransferCoordinatorWritesTest {
             // When: the aborts end, and nothing takes the results
             advanceUntilIdle()
 
-            // Then: S3's not found, as Swift's abort reads it, clears the first two, whose untaken records lose their
-            // upload IDs; the refused one keeps its own, for startup cleanup; each stays for listTransfers
+            // Then: S3's not found, and its AccessDenied, which a later try would meet too, as Swift's AbortAnswer
+            // reads them, clear the first three, whose untaken records lose their upload IDs; the last, which new
+            // credentials may get past, keeps its own, for startup cleanup; each stays for listTransfers
             val stored = engine.store.stored.associate { it.record.id to it.record }
-            ids.map { stored.getValue(it).uploadId } shouldBe listOf(null, null, "upload-3")
-            ids.map { stored.getValue(it).delivered } shouldBe listOf(false, false, false)
+            ids.map { stored.getValue(it).uploadId } shouldBe listOf(null, null, null, "upload-4")
+            ids.map { stored.getValue(it).delivered } shouldBe listOf(false, false, false, false)
             engine.coordinator.snapshot().transfers shouldBe ids
         }
 

@@ -67,8 +67,8 @@ import org.robolectric.RobolectricTestRunner
 
 /**
  * What a multipart upload saves in its bucket's transfer store (§5.11): the upload ID and each part's ETag as they
- * arrive, and a failed or cancelled upload's record, upload ID and all, until the abort of its upload clears, which
- * the policy sends again as any request (T4, D35, D41), in rewrites that date nothing. Swift's
+ * arrive, and a failed or cancelled upload's record, upload ID and all, until the abort of its upload clears or S3
+ * refuses it, which the policy sends again as any request (T4, D35, D41), in rewrites that date nothing. Swift's
  * MultipartUploadPersistenceTests ported by name; a result counts as delivered once a result() call returned it.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
@@ -205,8 +205,9 @@ class MultipartUploadPersistenceTest {
 
     @Test
     fun `a record whose abort fails keeps its upload ID`() = engineTest { engine ->
-        // Given: an upload of two parts whose calls run, and whose abort S3 refuses with 403 AccessDenied
-        val operation = engine.runningUpload(throwing(s3Failure(403, "AccessDenied")))
+        // Given: an upload of two parts whose calls run, and whose abort S3 fails with 403 InvalidAccessKeyId, which
+        // the policy doesn't retry and new credentials may get past, so it isn't a refusal of the abort
+        val operation = engine.runningUpload(throwing(s3Failure(403, "InvalidAccessKeyId")))
         val id = operation.transferId
         runCurrent()
 
@@ -231,6 +232,26 @@ class MultipartUploadPersistenceTest {
             owesAbort shouldBe true
         }
         engine.runtime.registry.coordinator(bucketScope).snapshot().transfers.shouldBeEmpty()
+    }
+
+    @Test
+    fun `a record whose abort S3 refuses goes`() = engineTest { engine ->
+        // Given: an upload of two parts whose calls run, and whose abort S3 refuses with 403 AccessDenied, as without
+        // s3:AbortMultipartUpload, so a later try would be refused too
+        val operation = engine.runningUpload(throwing(s3Failure(403, "AccessDenied")))
+        val id = operation.transferId
+        runCurrent()
+
+        // When: it is cancelled, and its result taken
+        operation.cancel()
+        operation.result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
+        engine.quiet()
+
+        // Then: S3 got one abort; the record lets go of the upload as after a cleared abort, so the last write is its
+        // delete, and the store holds nothing for a later launch's cleanup to abort again
+        engine.transport.abortedUploads shouldBe listOf("mpu-1")
+        engine.store.writes.last() shouldBe "delete $id"
+        engine.store.stored.shouldBeEmpty()
     }
 
     @Test
@@ -346,12 +367,12 @@ class MultipartUploadPersistenceTest {
     @Test
     fun `an abort that clears settles only the record of its own upload`() = engineTest { engine ->
         // Given: uploads A and B of two parts each, whose parts run until stopped, and whose aborts wait at gates of
-        // their own: A's to be taken, B's to be refused with 403
+        // their own: A's to be taken, B's to fail with 403 InvalidAccessKeyId, a failure that isn't a refusal
         val gates = mapOf("mpu-a" to CompletableDeferred<Unit>(), "mpu-b" to CompletableDeferred<Unit>())
         val abort: Answer = {
             val uploadId = (request as AbortRequest).uploadId
             gates.getValue(uploadId).await()
-            if (uploadId == "mpu-b") throw s3Failure(403, "AccessDenied")
+            if (uploadId == "mpu-b") throw s3Failure(403, "InvalidAccessKeyId")
             Unit
         }
         engine.transport.script(CREATE, created("mpu-a"), created("mpu-b"))
@@ -364,7 +385,7 @@ class MultipartUploadPersistenceTest {
             ).also { runCurrent() }
         }
 
-        // When: both are cancelled and their results taken; then A's abort is taken, then B's refused
+        // When: both are cancelled and their results taken; then A's abort is taken, then B's fails
         uploads.forEach { it.cancel() }
         uploads.forEach { it.result().shouldBeFailure() }
         runCurrent()
