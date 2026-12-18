@@ -39,6 +39,7 @@ import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.foundation.credentials.AwsCredentials
 import com.amplifyframework.foundation.credentials.AwsCredentialsProvider
 import com.amplifyframework.foundation.result.Result
+import com.amplifyframework.storage.s3.client.AmplifyS3Client
 import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
@@ -52,9 +53,12 @@ import com.amplifyframework.storage.s3.client.S3DownloadDataResult
 import com.amplifyframework.storage.s3.client.S3GetUrlOptions
 import com.amplifyframework.storage.s3.client.S3Item
 import com.amplifyframework.storage.s3.client.S3ListOptions
+import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.S3StallTimeout
 import com.amplifyframework.storage.s3.client.S3SubpathStrategy
+import com.amplifyframework.storage.s3.client.S3UploadFileOptions
+import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
 import com.amplifyframework.storage.s3.client.internal.coordinator.CoordinatorErrors
@@ -68,6 +72,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellat
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
+import com.amplifyframework.storage.s3.client.internal.machines.UploadMachine
 import com.amplifyframework.storage.s3.client.internal.policy.RetryBudget
 import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
@@ -90,6 +95,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
 import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
 import com.amplifyframework.storage.s3.client.internal.transport.copyBody
+import com.amplifyframework.storage.s3.client.support.Answer
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.DownloadSubmitted
@@ -126,6 +132,7 @@ import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.storage.s3.client.support.testCredentials
 import com.amplifyframework.storage.s3.client.support.testGet
 import com.amplifyframework.storage.s3.client.support.testRecord
+import com.amplifyframework.storage.s3.client.support.throwing
 import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.storage.s3.client.support.wholeObject
 import com.amplifyframework.testutils.assertions.shouldBeFailure
@@ -1353,6 +1360,67 @@ class ErrorPrivacyTest {
                 engine.submitDownloadFile(File(sourceDirectory, "photo.jpg"), path = S3Path.fromString(key))
                     .also { it.operation.cancel() }
             }
+        },
+        // uploadFile (PR 23): its own checks before and after its call returns, a file changed before a later attempt,
+        // the multipart route not implemented yet, a cancel, S3's refusal of its PutObject, and another request's
+        // answer.
+        Source("an upload of a relative file named as the key", null, cause = Cause.NONE, given = { listOf(key) }) {
+            uploadFailure { client, _ -> client.uploadFile(S3Path.fromString(key), File(key)) }
+        },
+        Source("an upload's own stall timeout that isn't valid", null, cause = Cause.NONE, given = { listOf(key) }) {
+            uploadFailure { client, _ ->
+                val options = S3UploadFileOptions { progressStallTimeout = S3StallTimeout.Interval((-1).seconds) }
+                client.uploadFile(S3Path.fromString(key), uploadSource("invalid-stall.jpg"), options)
+            }
+        },
+        Source(
+            "an upload whose file changed before its resume, under a path naming the identity ID",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(File(sourceDirectory, "changed.jpg").path, key) }
+        ) {
+            uploadFailure(waitsFor(CompletableDeferred(), putSucceeds())) { client, scheduler ->
+                val local = uploadSource("changed.jpg")
+                client.uploadFile(S3Path.fromString(key), local).also { operation ->
+                    scheduler.advanceUntilIdle()
+                    operation.pause()
+                    scheduler.advanceUntilIdle()
+                    local.writeBytes(ByteArray(100) { 1 })
+                    local.setLastModified(local.lastModified() + 10_000)
+                    operation.resume()
+                }
+            }
+        },
+        Source(
+            "an upload of a file over the threshold, a multipart upload not implemented yet",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(File(sourceDirectory, "large.jpg").path, key) }
+        ) {
+            val threshold = AmplifyS3ClientOptions { multipartUploadThreshold = 10 }
+            uploadFailure(options = threshold) { client, _ ->
+                client.uploadFile(S3Path.fromString(key), uploadSource("large.jpg"))
+            }
+        },
+        Source("a cancelled upload", null, cause = Cause.NONE, given = { listOf(key) }) {
+            uploadFailure(waitsFor(CompletableDeferred(), putSucceeds())) { client, scheduler ->
+                client.uploadFile(S3Path.fromString(key), uploadSource("cancelled.jpg")).also { operation ->
+                    scheduler.advanceUntilIdle()
+                    operation.cancel()
+                }
+            }
+        },
+        Source("an upload's PutObject that S3 refuses, naming the principal and the object's ARN", "not authorized") {
+            val refused = sdkFailure(s3Response(403, s3ErrorXml("AccessDenied", accessDeniedMessage)))
+            uploadFailure(throwing(refused)) { client, _ ->
+                client.uploadFile(S3Path.fromIdentityId { "private/$it/photo.jpg" }, uploadSource("refused.jpg"))
+            }
+        },
+        // Built directly: only a coordinator's bug answers an upload's attempt with another request's result.
+        Source("an upload's attempt answered with another request's result", null, cause = Cause.NONE, given = {
+            listOf(key)
+        }) {
+            UploadMachine.otherAnswer()
         }
     )
 
@@ -1404,6 +1472,33 @@ class ErrorPrivacyTest {
         engine.checkEnd()
         return error
     }
+
+    // An upload's failure on a client of a test engine of its own: [start] starts it, advancing the engine's
+    // [scheduler] between its steps as it needs; the PutObjects answer as [answers] say. The engine stops afterwards,
+    // and its end is checked.
+    private suspend fun uploadFailure(
+        vararg answers: Answer,
+        options: AmplifyS3ClientOptions = AmplifyS3ClientOptions {
+            identityIdProvider =
+                IdentityIdProvider { identityId }
+        },
+        start: (client: AmplifyS3Client, scheduler: TestCoroutineScheduler) -> S3Operation<S3UploadResult>
+    ): AmplifyS3Exception {
+        val scheduler = TestCoroutineScheduler()
+        val engine = EngineHarness(scheduler)
+        if (answers.isNotEmpty()) engine.transport.script(PUT, *answers)
+        val operation = start(testClient(options = options, runtime = engine.runtime), scheduler)
+        scheduler.advanceUntilIdle()
+        val error = operation.result().shouldBeFailure().error
+        CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
+        scheduler.advanceUntilIdle()
+        engine.checkEnd()
+        return error
+    }
+
+    // A file of [size] bytes an app might upload, whose path names the identity ID.
+    private fun uploadSource(name: String, size: Int = 100): File =
+        File(sourceDirectory, name).apply { writeBytes(ByteArray(size)) }
 
     // What the retry policy fails a transfer's request for [action] with once [failure], each attempt's, counted, has
     // spent the request's budget.
