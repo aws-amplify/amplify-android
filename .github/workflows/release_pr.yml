@@ -11,7 +11,7 @@ on:
           - ApolloExtensions
           - AppSyncEvents
       release_tag:
-        description: 'Previous Release Tag'
+        description: 'Previous release version override (e.g. 2.43.0). Leave empty to use VERSION_NAME from the component properties file.'
         required: false
         type: string
 env:
@@ -62,7 +62,7 @@ jobs:
         COMPONENT: ${{ github.event.inputs.component }}
       run: |
         cd scripts
-        bundle exec fastlane android create_next_release_pr release_tag:"$RELEASE_TAG" base_branch:"$BASE_BRANCH" release_component_target:"$COMPONENT"
+        bundle exec fastlane android create_release_pr release_tag:"$RELEASE_TAG" base_branch:"$BASE_BRANCH" release_component_target:"$COMPONENT"
     - name: Check modified file content
       run: |
         cat gradle.properties

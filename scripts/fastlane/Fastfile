@@ -47,4 +47,43 @@ platform :android do |options|
       ]
     }
   end
+
+  # Wraps create_next_release_pr, inferring the previous release from the VERSION_NAME in each
+  # component's properties file. A release PR always bumps that value, so on the base branch it
+  # holds the last released version. Without an override, the shared lane falls back to the newest
+  # matching git tag instead. If a release PR has merged but its tag hasn't been pushed yet, that
+  # lookup quietly prepares the same release a second time. Checking that the VERSION_NAME tag
+  # exists fails fast in that case.
+  #
+  # Pass release_tag (a single version, e.g. 2.43.0) to override the inferred value for the
+  # component selected by release_component_target.
+  desc "Create the next release PR, inferring the previous release from the component's properties file"
+  lane :create_release_pr do |options|
+    target = options[:release_component_target]
+    override = options[:release_tag].to_s.strip
+
+    # create_next_release_pr matches comma-separated release_tag entries to releases by position,
+    # so supply a version for every release even though only the target is used.
+    release_versions = build_parameters[:releases].map do |release|
+      targeted = target.nil? || target.empty? || release[:component_name] == target
+      version = targeted && !override.empty? ? override : properties_version(release[:gradle_properties_path])
+      if targeted
+        tag = "#{release[:release_tag_prefix]}#{version}"
+        unless system("git", "rev-parse", "--quiet", "--verify", "refs/tags/#{tag}", out: File::NULL)
+          UI.user_error!("Tag #{tag} for #{release[:component_name]} does not exist. Check VERSION_NAME in " \
+                         "#{release[:gradle_properties_path]} or pass the previous release version explicitly.")
+        end
+        UI.message("#{release[:component_name]}: previous release is #{tag}")
+      end
+      version
+    end
+
+    create_next_release_pr(options.merge(release_tag: release_versions.join(",")))
+  end
+end
+
+def properties_version(path)
+  line = File.readlines(path).find { |l| l.strip.start_with?("VERSION_NAME=") }
+  UI.user_error!("No VERSION_NAME found in #{path}") if line.nil?
+  line.split("=", 2).last.strip
 end
