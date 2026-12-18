@@ -922,8 +922,9 @@ class ReattachListingTest {
      * - When:
      *    - the transfers are listed, and listed again
      * - Then:
-     *    - its result was kept; the first list has it, completed, with its local file, which holds the object, and its
-     *      result names it; the record is then deleted, nothing is kept, and the second list is empty
+     *    - its result was kept; the first list has it, completed at 1,000 of 1,000 bytes, its final snapshot, with its
+     *      local file, which holds the object, and its result names it; the record is then deleted, nothing is kept,
+     *      and the second list is empty
      */
     @Test
     fun `a rebuilt download that finished with no handle is listed once, its new handle finished with its result`() =
@@ -948,6 +949,7 @@ class ReattachListingTest {
             listed.single().localFile shouldBe local
             val operation = listed.single().download()
             operation.state shouldBe COMPLETED
+            operation.progress.last() shouldBe S3TransferProgress(1_000, 1_000, COMPLETED)
             operation.result().shouldBeSuccess().data.localFile shouldBe local
             local.readBytes().contentEquals(BYTES).shouldBeTrue()
             engine.store.writes.last() shouldBe "delete download-1"
@@ -968,7 +970,9 @@ class ReattachListingTest {
      *   no handle
      * - When:
      *    - a call is made, and its caller is cancelled once its reply is built, before it resumes: a barrier queued
-     *      after the call is released after the reply completes and before the caller runs again; then a second call
+     *      after the call is released after the reply completes and before the caller runs again, so select's prompt
+     *      cancellation ends the call (TransferListingTest pins the check for a reply select has at once); then a
+     *      second call
      * - Then:
      *    - the first caller ended cancelled, without its list, and nothing was written or stays offered: the loaded
      *      result is still kept, and the rebuilt one, given its handle, still untaken; the second call lists both, and

@@ -83,7 +83,6 @@ import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -153,9 +152,10 @@ import kotlinx.coroutines.selects.select
  *   one shown paused, and each pause or resume after it, waits for that bind; a cancel goes through at once, drops what
  *   is held and holds nothing after it, so a download it ends takes no context while its partial is deleted. A record
  *   no machine can go on from is saved failed, its upload ID kept for its abort, and an uploadData's staged copy then
- *   deleted; it and each finished record no handle got are kept for listTransfers, up to 1,000, holding no user. A
- *   transfer taken in before the load's records were applied is never rebuilt, and a store out of reach is read again
- *   at the next need.
+ *   deleted; it and each finished record no handle got are kept for listTransfers, but one of a kind this version
+ *   doesn't know, which no list shows, up to the 1,000 this process's untaken results count toward too, holding no
+ *   user. A transfer taken in before the load's records were applied is never rebuilt, and a store out of reach is
+ *   read again at the next need.
  * - **listTransfers (D37, §5.17).** A call binds its client, waits for WorkManager's answer as a persisted submit does,
  *   then for the store's load, and lists each persisted transfer whose key is known, oldest first, with its live
  *   operation or a new one onto its handle, which a rebuilt one gets at its first listing. A finished one whose result
@@ -415,19 +415,8 @@ internal class TransferCoordinator(
         if (!inbox.trySend(CoordinatorInput.ListTransfers(token, context, reply)).isSuccess) {
             return Result.Success(emptyList())
         }
-        var settled = false
-        try {
-            val listed = select<Result<List<S3Transfer>, AmplifyS3Exception>> {
-                reply.onAwait { it }
-                pumpScope.coroutineContext.job.onJoin { Result.Success(emptyList()) }
-            }
-            // A caller cancelled meanwhile hands out nothing: its finally gives the offers back.
-            currentCoroutineContext().ensureActive()
-            inbox.trySend(CoordinatorInput.ListSettled(token, taken = true))
-            settled = true
-            return listed
-        } finally {
-            if (!settled) inbox.trySend(CoordinatorInput.ListSettled(token, taken = false))
+        return awaitAndSettle(reply, pumpScope.coroutineContext.job, Result.Success(emptyList())) { taken ->
+            inbox.trySend(CoordinatorInput.ListSettled(token, taken))
         }
     }
 
@@ -1384,10 +1373,11 @@ internal class TransferCoordinator(
     }
 
     // Swift's keepUndelivered: past UNDELIVERED_LIMIT, a result no result() call can take waits in the store alone;
-    // one whose abort is in flight waits for abortEnded, as Swift's closeRecord returns early for a pending one.
+    // one whose abort is in flight waits for abortEnded, as Swift's closeRecord returns early for a pending one, and
+    // one offered to a call stays for that call's settle.
     private fun capKept(entry: TransferEntry) {
         if (entry.abort is AbortState.Pending) return
-        if (keptForList() >= UNDELIVERED_LIMIT && entry.operation?.get() == null) {
+        if (entry.offeredTo == null && unofferedKept() >= UNDELIVERED_LIMIT && entry.operation?.get() == null) {
             keepInStoreOnly(entry)
             return
         }
@@ -1400,6 +1390,10 @@ internal class TransferCoordinator(
     // The finished results kept for a list, against the one UNDELIVERED_LIMIT: this process's that no call has taken,
     // and those a load kept or reattach failed, as Swift's one undelivered map holds both.
     private fun keptForList(): Int = untaken.size + undelivered.size
+
+    // Those no unsettled call was offered, as Swift's list input frees its results' places at once.
+    private fun unofferedKept(): Int =
+        untaken.count { entries[it]?.offeredTo == null } + undelivered.values.count { it.offeredTo == null }
 
     // Lets a finished entry go with its record left undelivered, for a later process's list.
     private fun keepInStoreOnly(entry: TransferEntry) {
@@ -1496,12 +1490,12 @@ internal class TransferCoordinator(
     }
 
     // A transfer that isn't persisted can't be listed, so once its operation is collected nothing can get its result.
-    // A persisted one's kept result over UNDELIVERED_LIMIT then waits in the store alone; an offered one can't be
-    // collected, as its call's reply holds its operation until the call settles.
+    // A persisted one's kept result over UNDELIVERED_LIMIT then waits in the store alone; a call's offers hold no
+    // place, and a call that returned has settled before its listed operations' releases come.
     private fun released(id: TransferId) {
         val entry = entries[id] ?: return
         if (entry.persisted) {
-            if (id in untaken && keptForList() > UNDELIVERED_LIMIT && entry.operation?.get() == null) {
+            if (id in untaken && unofferedKept() > UNDELIVERED_LIMIT && entry.operation?.get() == null) {
                 keepInStoreOnly(entry)
             }
             return
@@ -2333,9 +2327,9 @@ internal class TransferCoordinator(
 
         /**
          * How many finished results it keeps for listTransfers, those a load kept or reattach failed and this
-         * process's that no call has taken together, before one no result() call can take waits in the store alone,
-         * so an app that never lists them doesn't fill its memory: Swift's `undeliveredLimit`, 1,000 (D35, D37, §5.17
-         * step 3).
+         * process's that no call has taken together, those offered to a call that hasn't settled aside, before one no
+         * result() call can take waits in the store alone, so an app that never lists them doesn't fill its memory:
+         * Swift's `undeliveredLimit`, 1,000 (D35, D37, §5.17 step 3).
          */
         const val UNDELIVERED_LIMIT = 1_000
 

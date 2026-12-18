@@ -262,7 +262,9 @@ class AmplifyS3Client internal constructor(
      * process they keep the closed client's credentials; after a process death, a saved one runs with the credentials
      * and configureClient settings of the first open client to start a transfer in the bucket or list its transfers,
      * or made while they ran, else of the first open one made for the bucket, which may be another user's: to keep one
-     * user's transfers from the next, cancel them before closing the client.
+     * user's transfers from the next, cancel them and await each one's `result()` before closing the client, since a
+     * finished one no `result()` call returned is listed once by the next client of the bucket. Of a result an earlier
+     * launch saved, an error keeps its type, texts, `statusCode` and `s3ErrorCode`, but not its cause.
      */
     suspend fun listTransfers(
         options: S3ListTransfersOptions = S3ListTransfersOptions.defaults()
@@ -276,9 +278,10 @@ class AmplifyS3Client internal constructor(
      * close() doesn't wait for it. From then on, as once the GC collects an unclosed client, no saved transfer takes
      * its credentials, but one that took them before keeps them. Any client of the bucket, whenever it was created,
      * lists the transfers it left and can resume them, with the credentials [listTransfers] describes: at sign-out,
-     * cancel a user's transfers before closing its client. Idempotent, thread-safe, returns at once. Close clients you
-     * are done with: until the GC collects it, an unclosed client's credentials can still resume saved transfers, and
-     * its SDK clients close only after the transfers that outlive it, or never if none does.
+     * cancel a user's transfers and await each one's `result()` before closing its client. Idempotent, thread-safe,
+     * returns at once. Close clients you are done with: until the GC collects it, an unclosed client's credentials can
+     * still resume saved transfers, and its SDK clients close only after the transfers that outlive it, or never if
+     * none does.
      */
     fun close() = closeShell()
 }

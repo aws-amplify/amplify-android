@@ -26,6 +26,7 @@ import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.work.HoldWorkData
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.kotest.matchers.types.shouldNotBeSameInstanceAs
 import java.io.File
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
@@ -107,12 +108,13 @@ class ListTransfersInstrumentationTest : S3DeviceTestBase() {
                 val second = IntegClients.client()
                 val listed = second.listTransfers().valueOrFail()
 
-                // Then: the upload is listed, paused, with its ID, its key and its file; resumed, it uploads the whole
-                // file, which S3 then holds
+                // Then: the upload is listed, paused, with its ID, its key and its file, under a new operation, not the
+                // first engine's; resumed, it uploads the whole file, which S3 then holds
                 val transfer = listed.single { it.transferId == paused.transferId }
                 transfer.path shouldBe key
                 transfer.localFile shouldBe local
                 val operation = transfer.kind.shouldBeInstanceOf<S3Transfer.Kind.Upload>().operation
+                operation shouldNotBeSameInstanceAs paused
                 operation.state shouldBe S3TransferState.PAUSED
                 operation.resume()
                 operation.result().valueOrFail().item.size shouldBe SIZE.toLong()
