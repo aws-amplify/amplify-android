@@ -74,4 +74,16 @@ dependencies {
 // A hung test fails its task after 30 minutes instead of holding a CI runner until the job's own limit.
 tasks.withType<Test>().configureEach {
     timeout.set(Duration.ofMinutes(30))
+    // Files the source and README tests read, the README's link targets included, so that a change to any of them, a
+    // comment's included, runs them again.
+    inputs.dir("src/main").withPropertyName("mainSources").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file("README.md").withPropertyName("readme").withPathSensitivity(PathSensitivity.RELATIVE)
+    // files, not file: a deleted target is fingerprinted as missing, so the link test runs and names it.
+    inputs.files("infra/README.md").withPropertyName("readmeLinkTargets").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file("src/androidTest/java/com/amplifyframework/storage/s3/client/readme/ReadmeSamples.kt")
+        .withPropertyName("readmeSamples")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(rootProject.file("scripts/fastlane/Fastfile"))
+        .withPropertyName("releaseLane")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
 }

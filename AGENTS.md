@@ -60,7 +60,7 @@ dependency declarations in `lint-rules/build.gradle.kts` are load-bearing — th
 - `AwsCredentialsProvider` for credential management
 
 #### 3c. Client Pattern (new modules like `aws-kinesis`)
-- Standalone clients (not category plugins): `AmplifyKinesisClient`, `AmplifyFirehoseClient`
+- Standalone clients (not category plugins): `AmplifyKinesisClient`, `AmplifyFirehoseClient`, `AmplifyS3Client`
 - Suspend-first API returning `Result<T, E>` — no exceptions thrown in normal usage
 - Options via builder pattern with Kotlin DSL + Java builder support (see Builders section)
 
@@ -170,5 +170,6 @@ Key modules:
 - `aws-auth-plugins-core` — Shared auth plugin utilities
 - `aws-api`, `aws-datastore`, `aws-storage-s3`, `aws-analytics-pinpoint`, etc. — Category plugin implementations
 - `aws-kinesis` — Standalone client (new pattern, not a category plugin)
+- `aws-storage-s3-client` — Standalone S3 client, `AmplifyS3Client` (experimental; see its README)
 - `testutils`, `testmodels` — Shared test infrastructure
 - `rxbindings` — RxJava bindings (legacy)

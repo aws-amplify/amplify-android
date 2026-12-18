@@ -20,7 +20,7 @@ platform :android do |options|
         {
           release_tag_prefix: 'release_v',
           gradle_properties_path: "#{project_root}/gradle.properties",
-          doc_files_to_update: ["#{project_root}/README.md", "#{project_root}/rxbindings/README.md"],
+          doc_files_to_update: ["#{project_root}/README.md", "#{project_root}/rxbindings/README.md", "#{project_root}/aws-storage-s3-client/README.md"],
           release_title: 'Amplify Android',
           component_name: "AmplifyAndroid",
           changelog_path: "#{project_root}/CHANGELOG.md",
