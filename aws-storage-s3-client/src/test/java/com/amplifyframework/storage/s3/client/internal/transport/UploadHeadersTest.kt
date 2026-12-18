@@ -213,15 +213,17 @@ class UploadHeadersTest {
     @Test
     fun `the multipart route gives the error Swift's loop meets first, its names sorted as Swift sorts them`() {
         // Given: metadata each of whose errors Swift's headerFailure, run on it, gives: names sorted as Swift compares
-        // strings, by their NFC forms' code points, so a Kelvin sign sorts as "K", a Greek question mark as ";" and a
-        // varia as "`", each between "Camera" and "camera"; U+FF1A before U+1F4F7, whose surrogates String.compareTo
-        // sorts first; "a" and a combining acute, as "á", after "b;"; and an empty name, which Swift's loop passes,
-        // beside the pair and beside each of Swift's later checks failing
+        // strings, by their NFC forms' code points where those differ before either ends, so a Kelvin sign sorts as
+        // "K" and a varia as "`", each between "Camera" and "camera", and a Greek question mark as ";", before both
+        // and before "A;"; U+FF1A before U+1F4F7, whose surrogates String.compareTo sorts first; "a" and a combining
+        // acute, as "á", after "b;"; and an empty name, which Swift's loop passes, beside the pair and beside each of
+        // Swift's later checks failing
         val case = "Two metadata names differ only in case"
         val pair = mapOf("Camera" to "X100", "camera" to "Z9")
         val cases: List<Pair<Triple<Map<String, String>, String?, S3ServerSideEncryption?>, String>> = listOf(
             Triple(pair + ("\u212Aelvin" to "1"), null, null) to "character U+212A",
             Triple(pair + ("\u037Ex" to "1"), null, null) to "character U+037E",
+            Triple(mapOf("A;" to "1", "\u037E" to "2"), null, null) to "character U+037E",
             Triple(pair + ("\u1FEF" to "1"), null, null) to "character U+1FEF",
             Triple(mapOf("\uFF1A" to "1", "\uD83D\uDCF7" to "2"), null, null) to "character U+FF1A",
             Triple(mapOf("Z;" to "1", "\u212A" to "2"), null, null) to "character U+212A",
@@ -246,6 +248,24 @@ class UploadHeadersTest {
         listOf(true, false).forEach { refused ->
             UploadHeaders.failure(mapOf("" to "x"), null, null, refused).shouldNotBeNull().message shouldBe
                 "A metadata name is empty, and metadata is sent as headers, whose names can't be empty."
+        }
+    }
+
+    @Test
+    fun `where one name's NFC form begins another's, the shorter sorts first, as Android's own order`() {
+        // Given: a Kelvin sign, whose NFC form "K" begins "KA", "Ka" and "K;". Once one NFC form ends, Swift's String
+        // compares the names' UTF-8 lengths, which can be cyclic, so no Comparator follows it: Swift's loop meets "KA"
+        // and "Ka" first and reports their case, or "K;" first and reports its semicolon
+        val kelvin = "\u212A"
+        val rows = listOf(mapOf(kelvin to "1", "KA" to "2", "Ka" to "3"), mapOf(kelvin to "1", "K;" to "2"))
+
+        // When / Then: the multipart route meets the Kelvin sign first and reports it, refusing what Swift refuses
+        rows.forEach { metadata ->
+            withClue(metadata.keys) {
+                UploadHeaders.failure(metadata, null, null, refuseCaseDuplicates = true).shouldNotBeNull()
+                    .message shouldBe "A metadata name has the character U+212A, which a header name can't hold, " +
+                    "and metadata is sent as headers."
+            }
         }
     }
 

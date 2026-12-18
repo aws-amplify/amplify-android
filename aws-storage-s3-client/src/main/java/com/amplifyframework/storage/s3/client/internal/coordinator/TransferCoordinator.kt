@@ -91,10 +91,10 @@ import kotlinx.coroutines.selects.select
  *   once the transfer's last write is acknowledged (T3), and a taken result's record is then deleted (D35).
  * - **The run gate (§5.8).** No request starts while the gate is closed: a data request's slot isn't granted, and a
  *   control request or an abort waits, its transfer shown `WAITING`; one in flight runs on, unless the network has
- *   been blocked for 2 s without a break, which cuts every attempt in flight short as an uncounted interruption, its
- *   transfer shown `WAITING` from the cut. Each attempt keeps the gate it started under, so a failure with no response
- *   counts only if it ran wholly visible on a usable network (G1, G2), and its transfer hears how the gate changes
- *   under it, for its watchdog (§5.19).
+ *   been blocked for 2 s without a break, which cuts every attempt in flight but a CreateMultipartUpload short as an
+ *   uncounted interruption, its transfer shown `WAITING` from the cut. Each attempt keeps the gate it started under,
+ *   so a failure with no response counts only if it ran wholly visible on a usable network (G1, G2), and its transfer
+ *   hears how the gate changes under it, for its watchdog (§5.19).
  * - **Slots (D45).** At most four slots are held across the scope's transfers, one per running data request; a free
  *   slot goes to the transfer that wants one and holds fewest, then to the earliest submitted. A grant its machine
  *   doesn't use is offered to the transfer's next want; one that takes it for none of its wants, or asks again in a
@@ -1246,16 +1246,18 @@ internal class TransferCoordinator(
         }
     }
 
-    // Every attempt in flight, once the network has been blocked for 2 s without a break: none moves a byte behind a
-    // block, so each is cancelled as a stop is, its result to follow as an uncounted interruption, which starts its
-    // request again once the gate reopens. Its transfer shows WAITING from the cut, even while an effect ignores the
-    // cancel, rather than IN_PROGRESS until a timeout or a freeze (§5.8 rule 2, spikes S6, S10). Shorter blocks, such
-    // as a job's end, leave them alone.
+    // Every attempt in flight but a Create, once the network has been blocked for 2 s without a break: none moves a
+    // byte behind a block, so each is cancelled as a stop is, its result to follow as an uncounted interruption, which
+    // starts its request again once the gate reopens. Its transfer shows WAITING from the cut, even while an effect
+    // ignores the cancel, rather than IN_PROGRESS until a timeout or a freeze (§5.8 rule 2, spikes S6, S10). Shorter
+    // blocks, such as a job's end, leave them alone. A Create runs on to its answer or its timeout, its transfer
+    // already WAITING: only its answer names an upload S3 may have made, which a cancel meanwhile aborts (T8).
     private fun cutShort() {
-        val touched = entries.values.filter { entry -> entry.attempts.values.any { it.live } }
+        val cuttable = { attempt: AttemptState -> attempt.live && attempt.request !is AttemptRequest.Create }
+        val touched = entries.values.filter { entry -> entry.attempts.values.any(cuttable) }
         var cut = 0
         touched.forEach { entry ->
-            entry.attempts.values.filter { it.live }.forEach { attempt ->
+            entry.attempts.values.filter(cuttable).forEach { attempt ->
                 attempt.interruption = AttemptInterruption.blocked()
                 if (attempt.freesSlotAtStop) releaseSlot(attempt.effect)
                 cancel(attempt.effect)
@@ -1272,7 +1274,7 @@ internal class TransferCoordinator(
         if (cut > 0) {
             logger.debug {
                 "Transfer coordinator $hash16: the network has been blocked for 2 s, so it stopped every attempt in " +
-                    "flight, $cut in all; each starts again, uncounted, once the gate is open."
+                    "flight but a Create, $cut in all; each starts again, uncounted, once the gate is open."
             }
         }
     }

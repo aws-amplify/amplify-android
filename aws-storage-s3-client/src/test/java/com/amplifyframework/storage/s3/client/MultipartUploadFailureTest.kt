@@ -91,8 +91,8 @@ import org.robolectric.RobolectricTestRunner
  * How a multipart upload through a client ends when it fails, is cancelled or is paused at the wrong time, on a fake
  * transport and virtual time: one terminal result, its abort once its parts' attempts end (T4, T6, T8) and on a budget
  * of its own (D41), the Complete's retries and what decides it (§5.7), the file checked before each part and the
- * Complete (D47), a cancel or a pause while the run gate holds a request back, and a block's cut of a Create or a
- * Complete, which leaves an abort in flight alone (gate 0c). Swift's MultipartUploadFailureTests ported by name where
+ * Complete (D47), a cancel or a pause while the run gate holds a request back, and a block's cut of a Complete, which
+ * leaves a Create and an abort in flight alone (gate 0c, T8). Swift's MultipartUploadFailureTests ported by name where
  * they port; presigns and copies don't (D41, D47). Robolectric, since a client builds an SDK client.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
@@ -491,40 +491,74 @@ class MultipartUploadFailureTest {
         }
 
     @Test
-    fun `a Create the block cut goes again behind the gate, where a cancel withdraws it, leaving nothing to abort`() =
+    fun `a block doesn't cut a Create in flight, so the parts go to the upload its late 200 names`() =
         engineTest { engine ->
-            // Given: an upload whose Create is in flight when Data Saver blocks the network at 1 s
-            engine.transport.script(CREATE, waitsFor(CompletableDeferred(), created()))
-            val operation = engine.client().uploadFile(path, file(5 * MIB + 1))
+            // Given: an upload of 101 bytes whose Create is in flight when Data Saver blocks the network at 1 s; S3
+            // made mpu-1, its 200 held behind the block
+            val held = CompletableDeferred<Unit>()
+            engine.transport.script(CREATE, waitsFor(held, created()))
+            engine.transport.script(UPLOAD_PART, partUploaded)
+            engine.transport.script(COMPLETE, completed())
+            val operation = engine.client().uploadFile(path, file(101))
             runCurrent()
-            val id = TransferId(operation.transferId)
             advanceTo(1.0)
             engine.bucketCoordinator.network(usable.copy(blocked = true, epoch = 1))
 
-            // When: the block reaches 2 s
-            advanceTo(3.0)
-
-            // Then: the cut stopped the Create, uncounted, and the upload asked for it again at once, which the closed
-            // gate holds, unsent (§5.8 rule 2)
-            engine.transport.callsOf(CREATE).single().cancelled shouldBe true
-            engine.bucketCoordinator.snapshot().parked.getValue(id).size shouldBe 1
-
-            // When: it is cancelled
-            operation.cancel()
-            val error = operation.result().shouldBeFailure().error
-            runCurrent()
-
-            // Then: the cancel withdrew that Create as one the gate held from the first, so the upload ended cancelled
-            // at once, with no upload to abort; once the block ends, nothing more is sent
-            error.shouldBeInstanceOf<AmplifyS3CancelledException>()
-            engine.bucketCoordinator.snapshot().run {
-                parked[id].orEmpty().shouldBeEmpty()
-                parkedAborts shouldBe 0
-            }
+            // When: the block lasts a minute, then ends, and the 200 arrives
+            advanceTo(61.0)
+            val blocked = operation.state
             engine.bucketCoordinator.network(usable.copy(epoch = 1))
+            held.complete(Unit)
+
+            // Then: the cut left the Create running, the upload waiting meanwhile; mpu-1 took the part and the
+            // Complete, with one Create sent and nothing aborted, where a Create sent again would leave mpu-1 behind
+            operation.result().shouldBeSuccess()
+            blocked shouldBe S3TransferState.WAITING
+            engine.transport.callsOf(CREATE).single().cancelled shouldBe false
+            engine.transport.callsOf(UPLOAD_PART).single().part.uploadId shouldBe "mpu-1"
+            engine.transport.callsOf(COMPLETE).single().complete.uploadId shouldBe "mpu-1"
+            engine.transport.callsOf(ABORT).shouldBeEmpty()
+        }
+
+    @Test
+    fun `a block doesn't cut a Create in flight, so a cancel during the block aborts the upload its late 200 names`() =
+        engineTest { engine ->
+            // Given: an upload whose Create is in flight when Data Saver blocks the network at 1 s; S3 made mpu-1, its
+            // 200 held behind the block
+            val held = CompletableDeferred<Unit>()
+            engine.transport.script(CREATE, waitsFor(held, created()))
+            engine.transport.script(ABORT, aborted)
+            val operation = engine.client().uploadFile(path, file(5 * MIB + 1))
             runCurrent()
-            engine.transport.calls.size shouldBe 1
-            engine.transport.unscripted.shouldBeEmpty()
+            advanceTo(1.0)
+            engine.bucketCoordinator.network(usable.copy(blocked = true, epoch = 1))
+
+            // When: the block reaches 2 s, and the upload is cancelled at 4 s
+            advanceTo(3.0)
+            val atTheCut = operation.state
+            advanceTo(4.0)
+            operation.cancel()
+            runCurrent()
+
+            // Then: the cut left the Create running, nothing parked, the upload waiting; the cancel waits for the
+            // Create's answer (T8)
+            engine.transport.callsOf(CREATE).single().cancelled shouldBe false
+            atTheCut shouldBe S3TransferState.WAITING
+            engine.bucketCoordinator.snapshot().parked[TransferId(operation.transferId)].orEmpty().shouldBeEmpty()
+            operation.state shouldNotBe S3TransferState.CANCELLED
+
+            // When: the block ends, and the 200 arrives
+            engine.bucketCoordinator.network(usable.copy(epoch = 1))
+            held.complete(Unit)
+
+            // Then: the upload ends cancelled, and the abort of mpu-1 goes and clears, so the taken record goes; one
+            // Create was sent, and no part
+            operation.result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
+            runCurrent()
+            engine.transport.abortedUploads shouldBe listOf("mpu-1")
+            engine.transport.callsOf(CREATE).size shouldBe 1
+            engine.transport.callsOf(UPLOAD_PART).shouldBeEmpty()
+            engine.store.stored.shouldBeEmpty()
         }
 
     @Test

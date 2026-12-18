@@ -68,11 +68,12 @@ import org.junit.rules.Timeout
 
 /**
  * The attempts the run gate leaves in doubt (spike S6). A block of the network that lasts 2 s without a break cuts
- * every attempt in flight short, as an uncounted interruption that starts its request again at the reopening, and
- * shows its transfer WAITING from the cut (§5.8 rule 2, amended for it). Each transfer with an attempt in flight that
- * its machine hasn't stopped hears how the gate changes under it, so an upload's watchdog fails it only for an attempt
- * that ran wholly with the gate open and no epoch change, and a stall of any other is an uncounted interruption
- * (§5.19). Virtual time, with a jitter of one half where a test says so.
+ * every attempt in flight but a Create short, as an uncounted interruption that starts its request again at the
+ * reopening, and shows its transfer WAITING from the cut (§5.8 rule 2, amended for it); MultipartUploadFailureTest
+ * shows a Create running on (T8). Each transfer with an attempt in flight that its machine hasn't stopped hears how
+ * the gate changes under it, so an upload's watchdog fails it only for an attempt that ran wholly with the gate open
+ * and no epoch change, and a stall of any other is an uncounted interruption (§5.19). Virtual time, with a jitter of
+ * one half where a test says so.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class TransferInterruptionTest {
@@ -134,7 +135,7 @@ class TransferInterruptionTest {
             engine.transport.calls[3].cancelled shouldBe true
             upload.handle.state shouldBe WAITING
             engine.coordinator.snapshot().blockCutAt.shouldBeNull()
-            val cut = "has been blocked for 2 s, so it stopped every attempt in flight, 1 in all"
+            val cut = "has been blocked for 2 s, so it stopped every attempt in flight but a Create, 1 in all"
             engine.logger.messages.count { (level, message) -> level == LogLevel.Debug && cut in message } shouldBe 1
             engine.logger.messages.count { (_, message) -> "got no response" in message } shouldBe 0
 

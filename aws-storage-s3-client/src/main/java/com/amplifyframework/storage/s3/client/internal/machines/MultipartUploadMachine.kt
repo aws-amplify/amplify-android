@@ -72,7 +72,7 @@ import java.security.MessageDigest
  *   Meanwhile it follows the run gate (§5.8, spike S6): held while the gate is closed, armed for a full interval when
  *   it opens again or the network's epoch grows, and a stall after any change cancels the running parts, each backing
  *   off uncounted. A block's cut leaves every budget as it was: a part is pending again at once, and a control request
- *   sent again, for the closed gate to hold;
+ *   sent again, for the closed gate to hold; the cut leaves a Create in flight alone, so its answer decides (T8);
  * - a pause stops the running parts, a stopped part's 2xx still counting, and is a no-op once S3 holds every part
  *   (T6, T7); a cancel, a failure, a stall or cleanup's `Fail` stops them and finishes once each has reported, or after
  *   30 s, aborting the upload (T4, T6); a cancel while the Create is in flight waits for it (T8); one while completing,
@@ -418,7 +418,8 @@ internal class MultipartUploadMachine private constructor(
         return listOf(TransferAction.StartAttempt(nextControl(), AttemptRequest.Create(request)))
     }
 
-    // The Create in flight can't be stopped: its result ends the upload, and an upload it made is aborted (T8).
+    // The Create in flight can't be stopped, nor cut by a block: its result ends the upload, and an upload it made is
+    // aborted (T8).
     private fun awaitCreate(error: AmplifyS3Exception): List<TransferAction> {
         ending = error
         phase = Phase.Aborting(awaitingCreate = true)

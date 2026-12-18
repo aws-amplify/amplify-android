@@ -47,15 +47,16 @@ internal object UploadHeaders {
     fun contentType(contentType: String?): String = contentType ?: DEFAULT_CONTENT_TYPE
 
     /**
-     * The validation error for what an upload can't send as headers, the first Swift's multipart route meets, in this
-     * order: a metadata name, the names in Swift's order ([nameOrder]) so the same metadata always reports the same
-     * one, the content type, [sse]'s KMS key ID, then the metadata's size, as [MAXIMUM_METADATA_BYTES] says it is
-     * counted; then an empty name, Android's own rule, which Swift's loop passes, so it never hides Swift's error; null
-     * if all can be sent. With [refuseCaseDuplicates], a name equal but for case to one sorted before it fails too,
-     * checked right after its characters, where Swift's multipart route checks it (c7588e4c4), so before a later
-     * name's, the content type, the KMS key ID and the size: only a multipart upload passes it, since its Create would
-     * send one of the two ([encoded]). One PutObject sends that one, since Swift's, whose presign gives each name a
-     * query item of its own, refuses neither.
+     * The validation error for what an upload can't send as headers, in Swift's multipart route's order: a metadata
+     * name, the names in [nameOrder] so the same metadata always reports the same one, the content type, [sse]'s KMS
+     * key ID, then the metadata's size, as [MAXIMUM_METADATA_BYTES] says it is counted; then an empty name, Android's
+     * own rule, which Swift's loop passes, so it never hides Swift's error; null if all can be sent. It is the error
+     * Swift's route reports wherever the names' NFC forms differ before either ends; where one begins another's and a
+     * name isn't in NFC, metadata both clients refuse, it may be another ([nameOrder]). With [refuseCaseDuplicates], a
+     * name equal but for case to one sorted before it fails too, checked right after its characters, where Swift's
+     * multipart route checks it (c7588e4c4), so before a later name's, the content type, the KMS key ID and the size:
+     * only a multipart upload passes it, since its Create would send one of the two ([encoded]). One PutObject sends
+     * that one, since Swift's, whose presign gives each name a query item of its own, refuses neither.
      */
     fun failure(
         metadata: Map<String, String>,
@@ -173,6 +174,8 @@ internal object UploadHeaders {
     }
 
     // Swift's sort of names, by NFC form, so a Kelvin sign sorts as "K"; then as given, for names Swift holds as one key.
+    // Where one NFC form begins another's, the shorter sorts first: Swift's String then compares the names' UTF-8
+    // lengths, which can be cyclic, so no Comparator can follow it.
     private val nameOrder: Comparator<String> =
         compareBy(codePointOrder) { name: String -> Normalizer.normalize(name, Normalizer.Form.NFC) }
             .then(codePointOrder)
