@@ -19,11 +19,13 @@ import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.client.pathResolver
+import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
 import com.amplifyframework.storage.s3.client.internal.machines.PartialFileShortened
+import com.amplifyframework.storage.s3.client.internal.machines.PartialFileUnopenable
 import com.amplifyframework.storage.s3.client.internal.machines.Placement
 import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.machines.bodyLength
@@ -31,6 +33,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.placement
 import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
+import com.amplifyframework.storage.s3.client.internal.transport.DataSink
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
@@ -83,7 +86,10 @@ internal sealed interface EffectRequest {
         val counter: ProgressCounter
     ) : EffectRequest
 
-    /** Makes [sink] durable up to [bytes], and comes back with how many of them it holds. */
+    /**
+     * Makes [sink] durable up to [bytes], and comes back with how many of them it holds, or with a partial file there
+     * that the app may no longer open.
+     */
     data class Checkpoint(val tag: AttemptTag, val sink: DownloadSink, val bytes: Long) : EffectRequest {
         override val endsWithTransfer: Boolean
             get() = false
@@ -133,7 +139,11 @@ internal sealed interface EffectOutcome {
 
     data class Attempted(val outcome: AttemptOutcome) : EffectOutcome
 
-    data class Checkpointed(val bytes: Long) : EffectOutcome
+    /**
+     * The sink holds [bytes] of those asked durable, or none, as [unopenable], for a partial file there that the app
+     * may no longer open.
+     */
+    data class Checkpointed(val bytes: Long, val unopenable: Boolean = false) : EffectOutcome
 
     data class Moved(val size: Long) : EffectOutcome
 
@@ -158,13 +168,7 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
     when (request) {
         is EffectRequest.ResolveKey -> EffectOutcome.Resolved(request.context.pathResolver().key(request.path))
         is EffectRequest.Attempt -> EffectOutcome.Attempted(attempt(request))
-        // The bytes it holds once durable: fewer than asked for a partial something cut or deleted.
-        is EffectRequest.Checkpoint -> EffectOutcome.Checkpointed(
-            sinkIo {
-                request.sink.force()
-                request.sink.holding(request.bytes)
-            }
-        )
+        is EffectRequest.Checkpoint -> checkpoint(request)
         is EffectRequest.DeleteFile -> {
             request.file.delete()
             EffectOutcome.Deleted
@@ -191,13 +195,19 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
 // The transport's failure as it threw it, for the retry policy, and the sink's own as a local file's; only the effect's
 // own cancellation propagates, and another CancellationException is marked as foreign, so the policy counts it rather
 // than taking it for a stop (§5.5). The recorder the coordinator puts in each effect's own context, not a withContext,
-// whose cancelled scope would drop a 2xx that had returned (T7), tells the policy what the credentials provider threw.
+// whose cancelled scope would drop a 2xx that had returned (T7), tells the policy what the credentials provider threw;
+// but downloadData's OutOfMemoryError, the provider's too, is its sink's validation error alone (gate S15).
 private suspend fun attempt(effect: EffectRequest.Attempt): AttemptOutcome = try {
     send(effect)
 } catch (e: Throwable) {
     rethrowIfOwnCancellation(e)
-    val providerFailure = currentCoroutineContext()[CredentialsRecorder]?.lastFailure
-    AttemptOutcome.Failed(if (e is CancellationException) ForeignCancellation(e) else e, providerFailure)
+    val outOfMemory = outOfMemory(effect.request, e)
+    if (outOfMemory != null) {
+        AttemptOutcome.Failed(outOfMemory)
+    } else {
+        val providerFailure = currentCoroutineContext()[CredentialsRecorder]?.lastFailure
+        AttemptOutcome.Failed(if (e is CancellationException) ForeignCancellation(e) else e, providerFailure)
+    }
 }
 
 private suspend fun send(effect: EffectRequest.Attempt): AttemptOutcome {
@@ -211,6 +221,9 @@ private suspend fun send(effect: EffectRequest.Attempt): AttemptOutcome {
             // from what it holds, so no hole is ever written before the body (§5.15).
             val held = sinkIo { request.sink.holding(request.from) }
             if (held < request.from) throw PartialFileShortened(held)
+            // Opened, and made if it isn't there, before anything is sent: a name the folder refuses, or a partial the
+            // app may no longer open, fails before the request (spike S13).
+            sinkIo { request.sink.open() }
             // An attempt keeps only the bytes counted before it, so a stray chunk of an earlier one goes (§5.13, G10),
             // and writes its own from there, where its response puts them.
             sinkIo { request.sink.truncate(request.from) }
@@ -269,6 +282,33 @@ internal class AttemptSink(private val request: AttemptRequest.Get) : DownloadSi
     }
 
     override fun force() = sink.force()
+}
+
+// downloadData's OutOfMemoryError anywhere in its attempt while its sink has an array, thrown or in the first
+// RedactedCause.MAX_DEPTH throwables of the cause chain, the credentials provider's included, as its sink's validation
+// error, which no retry repeats (gate S15). With no array, the download's memory isn't the cause, as when a thread
+// can't start, and another sink's failure is as it was thrown. The sink keeps its bytes: a stopped attempt's failure
+// leaves them for the resume, and a failed download's array goes with its result.
+private fun outOfMemory(request: AttemptRequest, error: Throwable): AmplifyS3Exception? {
+    val sink = (request as? AttemptRequest.Get)?.sink as? DataSink ?: return null
+    if (!sink.hasArray) return null
+    val outOfMemory = generateSequence(error) { it.cause }.take(RedactedCause.MAX_DEPTH)
+        .filterIsInstance<OutOfMemoryError>()
+        .firstOrNull() ?: return null
+    return DataSink.outOfMemoryDuring(sink.held, outOfMemory)
+}
+
+// The bytes the sink holds once durable, fewer than asked for a partial something cut or deleted; or, as unopenable, a
+// partial there that the app may no longer open, the fsync the first to open it, as for a rebuilt download that holds
+// every byte (spike S13, 2b). That is told apart from 0 bytes, which are every byte of an empty object.
+private fun checkpoint(request: EffectRequest.Checkpoint): EffectOutcome.Checkpointed = try {
+    val held = sinkIo {
+        request.sink.force()
+        request.sink.holding(request.bytes)
+    }
+    EffectOutcome.Checkpointed(held)
+} catch (e: PartialFileUnopenable) {
+    EffectOutcome.Checkpointed(0, unopenable = true)
 }
 
 // A sink's own I/O, which no transport runs: its IOException is the local file's, never the network's (§5.7 step 7).

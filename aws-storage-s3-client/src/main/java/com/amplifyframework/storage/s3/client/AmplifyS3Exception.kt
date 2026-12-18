@@ -97,7 +97,8 @@ class AmplifyS3ServiceException(
 
 /**
  * An invalid input: a configuration value, an option, a path, a local file path, a bucket reference, a range or a
- * header; or a `downloadData` object too large for one `ByteArray`, found after the first response: use `downloadFile`.
+ * header; or a `downloadData` object too large for one `ByteArray` or for the app's memory, found after the first
+ * response, an `OutOfMemoryError` during the download included: use `downloadFile`.
  */
 @ExperimentalAmplifyApi
 class AmplifyS3ValidationException(

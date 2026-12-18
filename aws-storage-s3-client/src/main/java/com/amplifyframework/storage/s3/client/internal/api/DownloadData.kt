@@ -24,13 +24,16 @@ import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.coordinator.HandleRef
 import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRequest
 import com.amplifyframework.storage.s3.client.internal.machines.DownloadMachine
+import com.amplifyframework.storage.s3.client.internal.transport.DataSink
+import com.amplifyframework.storage.s3.client.internal.transport.DeviceCeiling
 
 /**
  * downloadData's body, still named for the PR 01 shell so AmplifyS3Client.kt's call is unchanged: after the closed
  * check, the bucket and D33's acceleration rule, before it returns, so an invalid one fails the operation at once and
  * builds no coordinator; then the transfer runs on its scope's coordinator, which checks the range, resolves the path
  * once and sends each attempt's GetObject. It is never persisted, so never listed: no one could get its result after a
- * restart.
+ * restart. Its sink holds at most the device's ceiling, which the process reads at its first downloadData allocation,
+ * on an I/O thread, from the client's application context (gate S15).
  */
 internal fun AmplifyS3Client.downloadDataShell(
     path: S3Path,
@@ -40,7 +43,9 @@ internal fun AmplifyS3Client.downloadDataShell(
     val accelerate = options.useAccelerateEndpoint ?: context.settings.useAccelerateEndpoint
     val scope = context.buckets.scope(options.bucket, accelerate)
     val id = TransferId.random()
-    val machine = DownloadMachine(id, path, scope, accelerate, options.bytesRange)
+    val appContext = core.appContext
+    val sink = DataSink(ceiling = { DeviceCeiling.process(appContext).bytes })
+    val machine = DownloadMachine(id, path, scope, accelerate, options.bytesRange, sink)
     val coordinator = core.runtime.registry.coordinator(scope)
     val handle = TransferHandle<S3DownloadDataResult>(
         id,
