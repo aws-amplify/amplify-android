@@ -164,9 +164,9 @@ table's order, then what `configureClient` changed. It throws `AmplifyS3Configur
 be built. It does no I/O on the calling thread. Then, in the background, in the process that runs WorkManager's workers,
 it asks for WorkManager, which must be initialised by then (a `Configuration.Provider` initialises it on demand), and
 reads the store of each of its buckets that has one, as a bucket has once a persisted transfer or a `listTransfers`
-call has used it, so the saved transfers go on at once, signed by its credentials provider: build it after
-`Amplify.configure`, as the sample does. Before the device's first unlock, or in another process, it asks for nothing
-(see [The app's rules](#the-apps-rules)).
+call has used it, so the saved transfers that were running go on at once, signed by its credentials provider: build it
+after `Amplify.configure`, as the sample does. Before the device's first unlock, or in another process, it asks for
+nothing (see [The app's rules](#the-apps-rules)).
 
 ### Options
 
@@ -185,7 +185,7 @@ val options = AmplifyS3ClientOptions {
     identityIdProvider = IdentityIdProvider { cognito.getIdentityId() }
     // Fail an upload that sends nothing for 2 minutes.
     progressStallTimeout = S3StallTimeout.Interval(2.minutes)
-    // The SDK client's settings, which reach the request APIs, not the transfers.
+    // Its retries reach the request APIs, not the transfers.
     configureClient { retryStrategy { maxAttempts = 5 } }
 }
 ```
@@ -391,9 +391,10 @@ The controls return at once, apply in call order across threads, and do nothing 
 **What keeps an operation and its result.** While anything references an operation, `listTransfers` returns that same
 instance for its transfer; a pending `result()` or a `progress` collector counts. A finished `uploadFile`,
 `uploadData` or `downloadFile` result is kept until a `result()` call returns it or `listTransfers` hands it out, once,
-for 7 days after it finished, and the next cleanup of the bucket's store after that removes it; collecting `progress`
-doesn't count. A `downloadData` that nothing references any more is cancelled once the garbage collector notices, so
-cancel one you no longer need.
+for 7 days after it finished, and the next cleanup of the bucket's store after that removes it, unless its multipart
+upload's abort is still owed, which a later launch's cleanup sends first; collecting `progress` doesn't count. A
+`downloadData` that nothing references any more is cancelled once the garbage collector notices, so cancel one you no
+longer need.
 
 **Retries.** A request that fails in a way that may pass is sent again after a backoff: up to 3 times, or up to 7 when
 S3 asks for fewer requests, such as with 503 `SlowDown`, each backoff a random time below `min(20 s, 0.5 s × 2^(n−1))`
@@ -416,8 +417,8 @@ has a network; until then the transfer waits too.
 
 **Metadata and headers.** An upload's `metadata` is sent as `x-amz-meta-` headers: a value with text other than
 printable ASCII as one RFC 2047 encoded word of its UTF-8, which S3 decodes, so it takes about 4/3 of its UTF-8 bytes
-plus 12 against S3's 2 KB limit; any other value as given. A header can't keep spaces at either end of a value, so S3
-stores it without them, and a read returns it so. Of names that differ only in case, a single PutObject sends only the
+plus 12 against S3's 2 KB limit; any other value as given. A value sent as given can't keep spaces at either end, so S3
+stores it without them; an encoded one keeps them. Of names that differ only in case, a single PutObject sends only the
 first in sorted order, and a multipart upload fails with `AmplifyS3ValidationException` before any request. Metadata
 over S3's 2 KB as sent, a name that isn't an HTTP token, a content type that isn't printable ASCII, and a KMS key ID
 that is empty or isn't printable ASCII fail so too.
@@ -566,8 +567,9 @@ What a call returns, oldest first:
   before then hands out nothing, and the results wait for the next call, but one cancelled after, as under
   `withContext`, `withTimeout` or `async`, loses them. So call it directly in the coroutine that uses the list, and
   handle or keep what each call returns. A result no call lists is kept for 7 days after it finished, and the next
-  cleanup after that removes it (below). Of the results whose operations the app let go of, at most 1,000 are kept in
-  memory per bucket, earlier processes' included; past that, they wait in the store for a later launch.
+  cleanup after that removes it (below), unless its multipart upload's abort is still owed, which a later launch's
+  cleanup sends first. Of the results whose operations the app let go of, at most 1,000 are kept in memory per bucket,
+  earlier processes' included; past that, they wait in the store for a later launch.
 - The call fails with `AmplifyS3TransferException` if the store can't be opened now, and with
   `AmplifyS3ConfigurationException` while WorkManager isn't initialised. A store this version of the client refuses,
   as one a newer version wrote, or one another process holds, lists this process's transfers only, and the client logs
@@ -582,23 +584,32 @@ What happens to the transfers in the store:
   before the process died is written again (see [Known limitations](#known-limitations)), a download from its last
   checkpoint with `If-Match` (a download whose hidden file is missing, or holds no pinned bytes, from the first), and a
   multipart upload after a ListParts, whose parts win over the saved ones. A paused transfer stays paused until
-  `resume()`.
+  `resume()`, except a multipart upload that S3 gave an upload ID: it is checked with ListParts once the store is read,
+  paused or not. One that S3 has every part of completes, its file checked first as below, and one that S3 no longer has
+  completes or fails with `AmplifyS3NotFoundException`, as a HeadObject decides.
 - **They take the credentials of one client of their bucket in the process:** the first that started a transfer or
-  listed transfers in the bucket, or was created while its transfers ran, else the first created for the bucket, never
-  a closed one. A client created in `Application.onCreate` reads the store as it is built, so the saved transfers take
-  its credentials then: a `listTransfers` call made later doesn't choose the client, and of clients created one after
-  the other, timing decides, not the order. A transfer keeps that client's credentials provider, and the
-  `configureClient` settings that reach transfers, such as its endpoint and TLS settings, for the rest of the transfer,
-  and an upload takes its `progressStallTimeout`, unless the upload set its own. The store records no client
-  or identity, so with several identities on one bucket a transfer can take another identity's credentials: a guest's
-  client created first can take a signed-in user's upload to `private/<identity ID>/`, which then fails with access
-  denied, or complete a guest's transfer as a user. Keep one identity per bucket's transfers: before a client's
-  identity signs out, cancel its transfers, and don't expect another identity's client to resume them (see
-  [Signing a user out](#signing-a-user-out)).
-- An upload whose file isn't the file it started with, or is now a directory or another kind of file, fails with
-  `AmplifyS3LocalFileException`, paused or not. One whose file is missing fails so too, unless it is a paused
-  `uploadFile` upload: that one stays paused, since a file on an SD card or a USB drive that isn't mounted may come
-  back, and `resume()` fails it only if the file is still missing then.
+  listed transfers in the bucket, or was created after the process first read the bucket's store, else the first created
+  for the bucket, never a closed one. A client created in `Application.onCreate` reads the store as it is built, so the
+  saved transfers that run take its credentials then, as does a paused multipart upload that S3 gave an upload ID, for
+  its ListParts: a `listTransfers` call made later doesn't choose their client, and of clients created one after the
+  other, timing decides, not the order. Any other paused one takes a client's credentials only at its `resume()`, by the
+  same order, so a client that has since started a transfer, listed transfers, or been created for the bucket comes
+  before the `Application.onCreate` one, unless that one listed first, as the launch-time call does. A transfer keeps
+  that client's credentials provider, and the `configureClient` settings that reach transfers, such as its endpoint and
+  TLS settings, for the rest of the transfer, and an upload takes its `progressStallTimeout`, unless the upload set its
+  own. The store records no client or identity, so with several identities on one bucket a transfer can take another
+  identity's credentials: a guest's client created first can take a signed-in user's upload to `private/<identity ID>/`,
+  which then fails with access denied, or complete a guest's transfer as a user. Keep one identity per bucket's
+  transfers: before a client's identity signs out, cancel its transfers, and don't expect another identity's client to
+  resume them (see [Signing a user out](#signing-a-user-out)).
+- An `uploadFile` upload whose file isn't the file it started with, or is now a directory or another kind of file, fails
+  with `AmplifyS3LocalFileException`, paused or not, and one whose file is missing fails so too, unless it is paused:
+  that one stays paused, since a file on an SD card or a USB drive that isn't mounted may come back, and `resume()`
+  fails it only if the file is still missing then. An `uploadData` upload's staged copy is checked when the upload next
+  sends: once the store is read if it isn't paused, at `resume()` if it is. A multipart upload that S3 has every part of
+  has its file checked once more before its CompleteMultipartUpload, unless cleanup's check above failed it first, in
+  which case S3's parts complete it without the file. A file, or staged copy, that this check finds changed or missing,
+  a paused upload's included, fails the upload, and its multipart upload is aborted.
 - A transfer that isn't paused, has no multipart upload ID, and was last saved more than 7 days before, fails with
   `AmplifyS3TransferException` ("The upload had not run for more than 7 days, so it was stopped.", or the download's)
   instead of starting again. A paused transfer, a download putting its file in place, and a multipart upload that S3
@@ -613,8 +624,8 @@ What happens to the transfers in the store:
   that S3 answers with `NoSuchUpload` is done, and one refused with access denied, or still failing 7 days after its
   upload was last saved, is given up, its parts left to the bucket's lifecycle rule. It deletes the results that no
   call had listed 7 days after they finished, the hidden files of downloads that failed or were cancelled, and whatever
-  the staging directory holds that no unfinished transfer needs, and it checks the files of the uploads it read, as
-  above. A store kept in memory only is never cleaned up.
+  the staging directory holds that no unfinished transfer needs, and it checks the files of the `uploadFile` uploads it
+  read, as above. A store kept in memory only is never cleaned up.
 
 If the store can't be opened, `listTransfers` fails, new transfers run in memory only, and a later need opens the store
 again: the first after the device's first unlock, for a direct-boot app that tried before it (but see the direct-boot
@@ -702,10 +713,10 @@ Where S3 refuses:
 - **`s3:AbortMultipartUpload`.** Without it, a cancelled or failed multipart upload's parts stay in S3, where they are
   stored and billed, until a lifecycle rule removes them. `result()` doesn't wait for the abort, which retries on its
   own count. An abort that S3 refuses with access denied, as it does without this permission, isn't sent again. One
-  that fails otherwise leaves the upload ID in the record, and cleanup, at the next launch or 24 hours on, sends it
-  again until S3 answers, or for 7 days after the upload was last saved, but not for an upload that ran in memory
-  only, as where another process held the store or the store couldn't save it. The lifecycle rule removes what is
-  left.
+  that fails otherwise leaves the upload ID in the record, and cleanup sends it again, at the next launch, or 24 hours
+  on once a `result()` call or a list has taken its result, until S3 answers, or for 7 days after the upload was last
+  saved, but not for an upload that ran in memory only, as where another process held the store or the store couldn't
+  save it. The lifecycle rule removes what is left.
 - **`s3:ListMultipartUploadParts`.** Without it, an earlier process's multipart upload goes on from the parts saved in
   the store. One whose CompleteMultipartUpload S3 carried out while the answer was lost sends it again; S3 answers that
   it no longer has the upload, and a HeadObject decides, by the rule in [Uploads and downloads](#uploads-and-downloads).
@@ -765,8 +776,8 @@ attach it to `backend.auth.resources.unauthenticatedUserIamRole`. Guests share t
 Give the bucket an `AbortIncompleteMultipartUpload` lifecycle rule. It removes the parts of the multipart uploads that
 nothing completes or aborts: one whose abort failed or wasn't allowed, or one whose app was uninstalled before the
 upload ended. S3 counts the days from when the upload started, and a paused upload is no exception: once the rule has
-removed it, the upload fails with `AmplifyS3NotFoundException` when it resumes, and must start again. So pick at least
-as many days as the app lets an upload stay paused. In the Gen 2 backend above:
+removed it, the upload fails with `AmplifyS3NotFoundException`, when it resumes or at the next launch's check, and must
+start again. So pick at least as many days as the app lets an upload stay paused. In the Gen 2 backend above:
 
 ```ts
 // Replaces any lifecycle configuration set on the bucket before.
@@ -846,8 +857,11 @@ closed. Awaiting each `result()` delivers each result, so the next client's `lis
 and a finished transfer's result is there at once. A cancelled multipart upload's `result()` returns once its parts'
 requests have ended, after 30 seconds at most. A cancel can't stop a CreateMultipartUpload or CompleteMultipartUpload
 in flight, or the HeadObject that checks an upload S3 no longer has: `result()` waits for that request, and the upload
-completes if the Complete succeeds or the HeadObject finds its object. Cancel the operations the app holds too: a
-transfer that has just started is listed only once its key is known.
+completes if the Complete succeeds or the HeadObject finds its object. With no network, or while the app is hidden with
+no background run, a cancel doesn't stop a CompleteMultipartUpload or HeadObject that was already waiting for the
+network either: `result()` returns once it is sent and answered, and the upload may still complete, so `cancelTransfers`
+can wait for the network. Cancel the operations the app holds too: a transfer that has just started is listed only once
+its key is known.
 
 `listTransfers` returns every transfer of the bucket, whichever client started it, so the sample is right only when one
 identity's clients use the bucket. With several identities' clients on one bucket, cancel only the user's, picked by
@@ -1096,7 +1110,8 @@ A process with no transfer's background run attached, cached in the background, 
   more per uncounted one. OkHttp also sends a request again, once, after a 503 with `Retry-After: 0` and after a 421 on
   a coalesced HTTP/2 connection. The SDK's OkHttp engine can't turn this off.
 - **Metadata:** of names that differ only in case, a single PutObject stores only the first in sorted order, the others
-  dropped without an error, where a multipart upload refuses them; values come back without spaces at either end.
+  dropped without an error, where a multipart upload refuses them; a printable-ASCII value comes back without spaces at
+  either end.
 - **A refused TLS certificate fails a transfer at once,** also on a captive portal's network before sign-in.
 - **`configureClient`'s timeouts never reach transfers,** and its log mode reaches only their control requests.
 - **The cap of 4 data requests per bucket** isn't measured on Android yet.
@@ -1120,6 +1135,9 @@ A process with no transfer's background run attached, cached in the background, 
 - **No foreground transfers:** the client starts no foreground service and no user-initiated job, so a long single PUT
   or part can't finish in the background (see [In the background](#in-the-background)).
 - **`close()` doesn't wait** for a cancelled multipart upload's abort, or for a request in flight.
+- **A cancel with no network,** or while the app is hidden with no background run, waits for a CompleteMultipartUpload
+  or HeadObject that was already waiting for the network: `result()` returns once it is sent and answered, and the
+  upload may still complete (see [Signing a user out](#signing-a-user-out)).
 - **`copy`** copies a source of up to 5 GiB in one CopyObject, and sends no encryption header, so a destination bucket
   whose policy requires one refuses every copy with `AmplifyS3AccessDeniedException`.
 

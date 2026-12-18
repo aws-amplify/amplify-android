@@ -134,7 +134,7 @@ fun optionsWithAStallTimeout(cognito: CognitoCredentialsProvider): AmplifyS3Clie
         identityIdProvider = IdentityIdProvider { cognito.getIdentityId() }
         // Fail an upload that sends nothing for 2 minutes.
         progressStallTimeout = S3StallTimeout.Interval(2.minutes)
-        // The SDK client's settings, which reach the request APIs, not the transfers.
+        // Its retries reach the request APIs, not the transfers.
         configureClient { retryStrategy { maxAttempts = 5 } }
     }
     // endregion

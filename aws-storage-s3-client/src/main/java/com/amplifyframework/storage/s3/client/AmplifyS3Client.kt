@@ -45,11 +45,12 @@ import java.io.File
  *
  * Construction does no I/O on the calling thread; then, in the background, in the process that runs WorkManager's
  * workers, it asks for WorkManager, which must be initialised by then (a `Configuration.Provider` initialises it on
- * demand), and resumes each configured bucket's saved transfers. Its credentials provider must answer from construction
- * on, since a resumed transfer can sign its first request at once: with Amplify Auth, build the client after
- * `Amplify.configure`. A client built before the device's first unlock asks for nothing, and saved transfers resume at
- * the first need after it. Create the clients an app transfers with in `Application.onCreate` and keep them referenced,
- * so work WorkManager resumes after a process death finds their credentials: a client the GC collects counts as closed.
+ * demand), and resumes the saved transfers that were running in each configured bucket. Its credentials provider must
+ * answer from construction on, since a resumed transfer can sign its first request at once: with Amplify Auth, build
+ * the client after `Amplify.configure`. A client built before the device's first unlock asks for nothing, and saved
+ * transfers resume at the first need after it. Create the clients an app transfers with in `Application.onCreate` and
+ * keep them referenced, so work WorkManager resumes after a process death finds their credentials: a client the GC
+ * collects counts as closed.
  */
 @ExperimentalAmplifyApi
 class AmplifyS3Client internal constructor(
@@ -105,9 +106,11 @@ class AmplifyS3Client internal constructor(
      * whose abort after a failure or a cancel `result()` doesn't wait for; [local] must not change. Two metadata names
      * equal but for case fail a multipart upload with [AmplifyS3ValidationException] before any request. After a
      * restart, one that isn't paused, has no multipart upload S3 began, and hadn't run for more than 7 days fails with
-     * [AmplifyS3TransferException], and one whose [local] changed, or is gone while it isn't paused, with
-     * [AmplifyS3LocalFileException], unless S3 already has every part of its multipart upload, which S3's answers then
-     * decide without the file; a paused one whose file is gone is checked again at its resume.
+     * [AmplifyS3TransferException]. One whose [local] changed fails with [AmplifyS3LocalFileException], as does one
+     * whose [local] is gone, unless it is paused: that one is checked again at its resume. One whose multipart upload
+     * S3 has every part of checks [local] once more before its CompleteMultipartUpload, paused or not, where a changed
+     * or missing file fails it and aborts its multipart upload, unless the restart's check failed it first: S3's parts
+     * then complete it without the file.
      */
     @JvmOverloads
     fun uploadFile(
@@ -258,14 +261,16 @@ class AmplifyS3Client internal constructor(
      * The bucket's unfinished uploadFile, uploadData and downloadFile transfers whose object key is known, this
      * process's and earlier ones', oldest first, plus each finished one whose result no `result()` call returned, with
      * its result ready: one is kept for 7 days after it finished, and the next cleanup of the bucket's store after that
-     * removes it. One call hands such a result out, as it returns: a caller cancelled before then leaves it for the
+     * removes it, unless its multipart upload's abort is still owed, which a later launch's cleanup sends first. One
+     * call hands such a result out, as it returns: a caller cancelled before then leaves it for the
      * next call, but one cancelled after, as under `withContext`, `withTimeout` or `async`, loses it, so call this
      * directly in the coroutine that uses the list. A referenced operation comes back as the same instance; never a
      * downloadData. An earlier process's transfer that [uploadFile] and [downloadFile] say fails after a restart, for
      * its age or its file, is listed failed. Past 1,000 finished ones in memory, one whose operation the app let go of
      * waits in the store for a later launch. An earlier launch's upload whose file, or uploadData's staged copy, is
-     * missing or no longer the same file fails with [AmplifyS3LocalFileException] before its next PutObject, UploadPart
-     * or CompleteMultipartUpload. Fails with [AmplifyS3TransferException] while the bucket's transfer store can't be
+     * missing or no longer the same file fails with [AmplifyS3LocalFileException] before its next PutObject or
+     * UploadPart, and before its CompleteMultipartUpload unless, as [uploadFile] says, S3's parts complete it without
+     * the file. Fails with [AmplifyS3TransferException] while the bucket's transfer store can't be
      * read, with [AmplifyS3ConfigurationException] where WorkManager isn't initialized, and with
      * [AmplifyS3ValidationException] for a bucket `clientConfiguration.buckets` lacks or whose name or region isn't
      * valid; while another process holds the store, or where a newer version of the client wrote it, lists only this

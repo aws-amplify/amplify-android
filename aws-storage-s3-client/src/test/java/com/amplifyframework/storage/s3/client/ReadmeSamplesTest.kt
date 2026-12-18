@@ -70,14 +70,39 @@ class ReadmeSamplesTest {
         files.filterNot { File(it.substringBefore('#')).isFile }.shouldBeEmpty()
     }
 
+    @Test
+    fun `the unparsed-fence pattern finds each fence GitHub renders that the parse doesn't open`() {
+        // Given: fences fencedBlocks doesn't open, a tilde one, ones in a blockquote and ones on a list item's marker
+        // line, nested too; and fences it opens, at a line's start or indented in a list item, and a line that only
+        // looks like one
+        val unparsed = listOf(
+            "~~~kotlin",
+            "> ```kotlin",
+            ">```kotlin",
+            "> > ```kotlin",
+            "- ```kotlin",
+            "* ```kotlin",
+            "+ ```kotlin",
+            "1. ```kotlin",
+            "1) ```kotlin",
+            "  - ```kotlin",
+            "> - ```kotlin"
+        )
+        val others = listOf("```kotlin", "  ```kotlin", "```", "-- ```kotlin")
+
+        // Then: the pattern matches each of the first, and none of the others
+        unparsed.filterNot { UNPARSED_FENCE.containsMatchIn(it) }.shouldBeEmpty()
+        others.filter { UNPARSED_FENCE.containsMatchIn(it) }.shouldBeEmpty()
+    }
+
     private companion object {
         const val SAMPLES = "src/androidTest/java/com/amplifyframework/storage/s3/client/readme/ReadmeSamples.kt"
 
         // The fences' languages: Kotlin, checked against the samples, and the backend's TypeScript.
         val LANGUAGES = setOf("kotlin", "ts")
 
-        // A fence GitHub renders that fencedBlocks doesn't open: a tilde fence, or one in a blockquote.
-        val UNPARSED_FENCE = Regex("""^\s*(>\s*)+(```|~~~)|^\s*~~~""")
+        // A fence GitHub renders that fencedBlocks doesn't open: a tilde one, or one after a blockquote or list marker.
+        val UNPARSED_FENCE = Regex("""^\s*(?:>\s*|(?:[-*+]|\d+[.)])\s+)+(```|~~~)|^\s*~~~""")
 
         // A link with a scheme, such as https:, which names no file of the module.
         val SCHEME = Regex("^[a-z][a-z0-9+.-]*:")
