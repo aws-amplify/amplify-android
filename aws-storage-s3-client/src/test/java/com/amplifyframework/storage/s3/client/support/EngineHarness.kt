@@ -110,7 +110,8 @@ internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = Servi
  * that run as [runEffect] does, the real bodies unless a test answers one itself. With [holds] it keeps its hold
  * through a [FakeHoldScheduler] over [work], and with [workManager] through that real WorkManager scheduler; else it
  * keeps none, as the tests of PRs before the hold expect. With [gcReleases] its coordinators get the GC's own release
- * queues instead of manual ones. Nothing runs until the test advances the scheduler.
+ * queues instead of manual ones. Its file downloads' local files are checked and renamed by [files], the JVM's, with
+ * their fake free space. Nothing runs until the test advances the scheduler.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class EngineHarness(
@@ -128,7 +129,8 @@ internal class EngineHarness(
     work: FakeWorkDatabase = FakeWorkDatabase { EPOCH_MS + scheduler.currentTime },
     /** A real WorkManager scheduler in place of the fake, for the tests that run WorkManager itself. */
     workManager: HoldScheduler? = null,
-    gcReleases: Boolean = false
+    gcReleases: Boolean = false,
+    val files: JvmDownloadFiles = JvmDownloadFiles()
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
@@ -158,6 +160,7 @@ internal class EngineHarness(
         stores = { scope, lane -> stores(scope, lane) },
         transports = { transport },
         inspector = inspector,
+        downloadFiles = files,
         releaseQueues = {
             if (gcReleases) GcReleaseQueue() else ManualReleaseQueue(timedReleases).also { releaseQueues += it }
         },
@@ -258,9 +261,10 @@ internal class EngineHarness(
 
 /**
  * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, its sources inspected by
- * [inspector], its coordinators hearing [monitors] if a test passes them, its releases the GC's with [gcReleases],
- * bounded at [timeout] (D67), then stops the engine's runtime and checks what every engine test must
- * ([EngineHarness.checkEnd]); a body that fails kills the runtime instead ([EngineHarness.running]).
+ * [inspector], its coordinators hearing [monitors] if a test passes them, its releases the GC's with [gcReleases], its
+ * file downloads' local files on [files], bounded at [timeout] (D67), then stops the engine's runtime and checks what
+ * every engine test must ([EngineHarness.checkEnd]); a body that fails kills the runtime instead
+ * ([EngineHarness.running]).
  */
 internal fun engineTest(
     store: RecordingTransferStore = RecordingTransferStore(),
@@ -274,6 +278,7 @@ internal fun engineTest(
     holds: Boolean = false,
     monitors: GateMonitors? = null,
     gcReleases: Boolean = false,
+    files: JvmDownloadFiles = JvmDownloadFiles(),
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = timeout) {
     val engine = EngineHarness(
@@ -287,7 +292,8 @@ internal fun engineTest(
         inspector = inspector,
         monitors = monitors,
         holds = holds,
-        gcReleases = gcReleases
+        gcReleases = gcReleases,
+        files = files
     )
     engine.running { body(it) }
 }

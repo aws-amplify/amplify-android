@@ -101,8 +101,9 @@ import kotlinx.coroutines.selects.select
  *   earlier; its tick gives `Due` to every transfer whose deadline has passed, then finds the next with one scan.
  * - **The hold (§5.9).** While a persisted transfer is runnable, or one that isn't while the process is known not to
  *   be visible, its hold machine keeps the scope's hold work enqueued, and each run attached here holds the process
- *   until nothing has been runnable for 5 s; from API 31 a run grants only while job-backed (§5.8). A persisted
- *   transfer starts once WorkManager is found, or found not needed in a process its workers don't run in; in
+ *   until nothing has been runnable for 5 s; from API 31 a run grants only while job-backed (§5.8). At a stop of one,
+ *   each transfer saves what it holds, as a file download's checkpoint does, a cut attempt's bytes included. A
+ *   persisted transfer starts once WorkManager is found, or found not needed in a process its workers don't run in; in
  *   WorkManager's own process, one that can't be had fails it before it writes or sends anything (D53). While
  *   visibility rests on the importance alone, work waits with no grant, or a run here with no network is attached in
  *   a hidden process, it has the importance read every 30 s, since neither an FGS nor a job's start or end has a
@@ -135,6 +136,7 @@ internal class TransferCoordinator(
         }
     }
 
+    private val downloadFiles = environment.downloadFiles
     private val io = environment.dispatchers.io
     private val writerLane = io.limitedParallelism(1)
     private val blockingIo = io.limitedParallelism(1)
@@ -414,7 +416,9 @@ internal class TransferCoordinator(
                             "about its work."
                     }
                 }
+                val stoppedHere = input.stopped && hold.isAttached(input.run)
                 hold.detached(input.run, input.stopped, input.retried, input.cancelled)
+                if (stoppedHere) holdStopped()
             }
             is CoordinatorInput.WorkOp -> hold.workOp(input.token, input.failure)
             is CoordinatorInput.Barrier -> barriers.addLast(PendingBarrier(lastWrite, input.done))
@@ -519,11 +523,13 @@ internal class TransferCoordinator(
         }
     }
 
-    // Takes [request]'s transfer in, its place and creation time those of its submit, and starts it: a runnable
-    // transition.
+    // Takes [request]'s transfer in, its place that of its submit, and its creation time too unless it was rebuilt, and
+    // starts it: a runnable transition.
     private fun start(request: TransferRequest, sequence: Long, createdAtMs: Long) {
         current = request.id
         bindNow(request.context)
+        // A rebuilt transfer goes on from its record: its creation, its submission order and its next revision.
+        val rebuilt = request.rebuilt
         val entry = TransferEntry(
             id = request.id,
             kind = request.kind,
@@ -531,15 +537,20 @@ internal class TransferCoordinator(
             handle = request.handle,
             context = request.context,
             sequence = sequence,
-            createdAtMs = createdAtMs,
+            createdAtMs = rebuilt?.createdAtMs ?: createdAtMs,
             reported = request.machine.progress
         )
+        rebuilt?.let {
+            entry.recordSequence = it.sequence
+            entry.revision = it.revision
+            entry.record = it
+        }
         entry.ownedFile = request.machine.ownedFile
         entry.operation = releases.track(request.id, request.operation)
         entries[request.id] = entry
         // The store loads before the first write of the first persisted transfer, which the writer then follows.
         if (entry.persisted) needStore() else unpersistedRunning += 1
-        step(entry, TransferEvent.Start)
+        step(entry, if (rebuilt == null) TransferEvent.Start else TransferEvent.Bound(request.context))
         hold.transition()
     }
 
@@ -565,6 +576,12 @@ internal class TransferCoordinator(
     private fun step(entry: TransferEntry, event: TransferEvent, now: Long = clock.now()) {
         if (entry.outcome != null) return
         val actions = entry.machine.transition(event, MachineContext(now, clock.wallNow(), retry))
+        carryOutStep(entry, actions, dueAt = now.takeIf { event == TransferEvent.Due })
+    }
+
+    // What [entry]'s machine returned, carried out in order; then, unless it finished, its handle, the hold's count and
+    // its deadline, which the wake doesn't serve while at or before [dueAt], the `Due` it was last given (§5.19).
+    private fun carryOutStep(entry: TransferEntry, actions: List<TransferAction>, dueAt: Long?) {
         // Read while the machine is sound, so the file stays known if the machine breaks later.
         entry.ownedFile = entry.machine.ownedFile
         actions.forEach { carryOut(entry, it) }
@@ -572,10 +589,19 @@ internal class TransferCoordinator(
             publish(entry)
             countRunnable(entry)
             entry.deadline = entry.machine.deadline
-            entry.dueAt = now.takeIf { event == TransferEvent.Due }
+            entry.dueAt = dueAt
             note(entry.activeDeadline)
         } else if (entry.unacknowledgedWrite == null) {
             deliver(entry)
+        }
+    }
+
+    // WorkManager stopped a hold run attached here, and the process may be killed before its transfers write again:
+    // each unfinished one's machine makes what it holds durable now (§5.9, §5.11), each step guarded apart. That is no
+    // event, so a deadline a machine kept past its last Due still waits for its next one (§5.19).
+    private fun holdStopped() {
+        entries.values.filter { it.outcome == null }.forEach { entry ->
+            guarded(entry) { carryOutStep(entry, entry.machine.holdStopped(), dueAt = entry.dueAt) }
         }
     }
 
@@ -621,8 +647,9 @@ internal class TransferCoordinator(
             is TransferAction.Inspect ->
                 launch(entry, EffectRequest.Inspect(action.file, environment.inspector), blockingIo)
             is TransferAction.CheckDestination ->
-                launch(entry, EffectRequest.CheckDestination(action.destination), blockingIo)
-            is TransferAction.CheckFreeSpace -> launch(entry, EffectRequest.FreeSpace(action.directory), blockingIo)
+                launch(entry, EffectRequest.CheckDestination(action.destination, downloadFiles), blockingIo)
+            is TransferAction.CheckFreeSpace ->
+                launch(entry, EffectRequest.FreeSpace(action.directory, downloadFiles), blockingIo)
             is TransferAction.Stage -> launch(entry, EffectRequest.Stage(action.data, stagingDirectory), io)
             is TransferAction.WantSlot -> {
                 entry.slotWants.addLast(action.tag)
@@ -634,7 +661,8 @@ internal class TransferCoordinator(
             is TransferAction.StopAttempt -> stopAttempt(entry, action.tag)
             is TransferAction.Checkpoint ->
                 launch(entry, EffectRequest.Checkpoint(action.tag, action.sink, action.bytes), blockingIo)
-            is TransferAction.Move -> launch(entry, EffectRequest.Move(action.partial, action.destination), blockingIo)
+            is TransferAction.Move ->
+                launch(entry, EffectRequest.Move(action.partial, action.destination, downloadFiles), blockingIo)
             is TransferAction.DeletePartial -> launch(entry, EffectRequest.DeleteFile(action.file), blockingIo)
             is TransferAction.Persist -> persist(entry, action.record, action.reason, action.confirm)
             is TransferAction.PersistPart -> persistPart(entry, action.part)
@@ -841,7 +869,8 @@ internal class TransferCoordinator(
             (outcome as? EffectOutcome.Staged)?.let { TransferEvent.Staged(it.file) }
                 ?: TransferEvent.StageFailed(failure(outcome))
         is EffectRequest.Checkpoint ->
-            (outcome as? EffectOutcome.Checkpointed)?.let { TransferEvent.Checkpointed(request.tag, it.bytes) }
+            (outcome as? EffectOutcome.Checkpointed)
+                ?.let { TransferEvent.Checkpointed(request.tag, it.bytes, it.unopenable) }
                 ?: TransferEvent.CheckpointFailed(request.tag, failure(outcome))
         is EffectRequest.Move ->
             (outcome as? EffectOutcome.Moved)?.let { TransferEvent.Moved(it.size) }
@@ -879,7 +908,7 @@ internal class TransferCoordinator(
         if (entry.record == null && reason == WriteReason.TERMINAL) return
         val written = record.copy(
             revision = entry.revision + 1,
-            sequence = entry.sequence,
+            sequence = entry.recordSequence,
             createdAtMs = entry.createdAtMs,
             updatedAtMs = clock.wallNow(),
             delivered = false

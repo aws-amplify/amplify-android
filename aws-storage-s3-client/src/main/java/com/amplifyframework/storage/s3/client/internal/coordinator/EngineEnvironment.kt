@@ -15,6 +15,7 @@
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
 import android.content.Context
+import android.os.storage.StorageManager
 import com.amplifyframework.foundation.logging.AmplifyLogging
 import com.amplifyframework.foundation.logging.Logger
 import com.amplifyframework.storage.s3.client.AmplifyS3Client
@@ -30,7 +31,9 @@ import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
+import com.amplifyframework.storage.s3.client.internal.transport.AndroidDownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.AndroidFileInspector
+import com.amplifyframework.storage.s3.client.internal.transport.DownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
 import com.amplifyframework.storage.s3.client.internal.work.HoldScheduler
@@ -76,6 +79,11 @@ internal class EngineEnvironment(
     val transports: (ServiceContext) -> TransferTransport = { it.transport },
     /** Reads an upload source's identity, on the blocking-I/O lane: `Os.stat` unless a test passes its own. */
     val inspector: FileInspector = AndroidFileInspector(),
+    /**
+     * Checks, sizes and renames a file download's local file, on the blocking-I/O lane: `Os` and `StatFs` unless a
+     * test passes its own, and the app's StorageManager in production.
+     */
+    val downloadFiles: DownloadFiles = AndroidDownloadFiles(),
     /** A coordinator's own release queue, since a poll drains every release. */
     val releaseQueues: () -> ReleaseQueue = ::GcReleaseQueue,
     /** Runs an effect's body: a test seam, so a test can answer an effect whose body a later PR writes. */
@@ -111,7 +119,11 @@ internal class EngineEnvironment(
                 },
                 locations = { scope ->
                     TransferStoreLocation(TransferStoreLocation.directory(appContext, baseDirectory), scope.hash16)
-                }
+                },
+                // Looked up at the first free-space check, on the blocking-I/O lane: never under the runtime's lock.
+                downloadFiles = AndroidDownloadFiles(storage = {
+                    appContext.getSystemService(StorageManager::class.java)
+                })
             )
         }
     }

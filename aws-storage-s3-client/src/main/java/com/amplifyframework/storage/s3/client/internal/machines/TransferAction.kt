@@ -85,7 +85,8 @@ internal sealed interface TransferAction {
 
     /**
      * Makes [sink] durable up to [bytes] for attempt [tag], a partial file's fsync, or a downloadData's array cut to its
-     * data; [TransferEvent.Checkpointed] follows.
+     * data; [TransferEvent.Checkpointed] follows, with the bytes the sink holds of those, or with none, as unopenable,
+     * for a partial file there that the app may no longer open.
      */
     data class Checkpoint(val tag: AttemptTag, val sink: DownloadSink, val bytes: Long) : TransferAction
 
@@ -142,11 +143,12 @@ internal sealed interface AttemptRequest {
     }
 
     /**
-     * A download attempt into [sink], which holds [from] bytes already: the attempt cuts the sink to them first, and
-     * its body's bytes go on from there (§5.13). [expected] is the bytes it asks for, when known; [wholeObject] says
-     * the transfer asks for no range, so a 200 to a resumed request starts the body again at 0, where a ranged
-     * transfer restarts (§5.14); [limit] is the most bytes a resumed range holds, when known, so a body that would run
-     * past it goes nowhere.
+     * A download attempt into [sink], which holds [from] bytes already: the attempt checks that it still holds them,
+     * opens it, making a partial file that isn't there, and cuts it to them first, and its body's bytes go on from
+     * there (§5.13, §5.15, spike S13). [expected] is the bytes it asks for, when known; [wholeObject] says the transfer
+     * asks for no range, so a 200 to a resumed request starts the body again at 0, where a ranged transfer restarts
+     * (§5.14); [limit] is the most bytes a resumed range holds, when known, so a body that would run past it goes
+     * nowhere.
      */
     data class Get(
         val request: GetRequest,

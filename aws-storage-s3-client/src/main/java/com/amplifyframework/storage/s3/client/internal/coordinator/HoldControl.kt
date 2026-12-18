@@ -107,6 +107,9 @@ internal class HoldControl(
     val hasLiveRunWithoutNetwork: Boolean
         get() = runs.any { it !in finishing && !it.startedWithNetwork }
 
+    /** Whether [run] is attached here, so its detach is one of this machine's. */
+    fun isAttached(run: HoldRun): Boolean = run in runs
+
     /** A submit, a resume, a bind or regained visibility: something may run that couldn't, the next settle sees. */
     fun transition() {
         transitioned = true

@@ -94,8 +94,13 @@ internal sealed interface TransferEvent {
      */
     data class AttemptEnded(val tag: AttemptTag, val outcome: AttemptOutcome, val countable: Boolean) : TransferEvent
 
-    /** The partial file is durable up to [bytes] for attempt [tag]; the record write follows. */
-    data class Checkpointed(val tag: AttemptTag, val bytes: Long) : TransferEvent
+    /**
+     * The sink is durable for attempt [tag] up to [bytes], those asked, or fewer that a partial file something cut
+     * still holds, or none, as [unopenable], for one there that the app may no longer open, its fsync the first to
+     * open it (spike S13, 2b), which an empty object's 0 bytes couldn't tell apart from every byte; the record write
+     * follows.
+     */
+    data class Checkpointed(val tag: AttemptTag, val bytes: Long, val unopenable: Boolean = false) : TransferEvent
 
     /** The partial file could not be made durable for attempt [tag]. */
     data class CheckpointFailed(val tag: AttemptTag, val error: AmplifyS3Exception) : TransferEvent
@@ -156,10 +161,14 @@ internal sealed interface AttemptOutcome {
 
     /**
      * The request failed: [error] is the transport's, as thrown, for the retry policy to classify, except that a
-     * `CancellationException` the coordinator didn't cause comes as a [ForeignCancellation], a download sink that
-     * couldn't be cut before the request as an `AmplifyS3LocalFileException`, a local file's failure (§5.7 step 7), and
-     * an attempt the coordinator cut short as an [AttemptInterruption]. [providerFailure] is what the client's
-     * credentials provider threw in the attempt's last call of it, if that failed, which the policy blames first (D6).
+     * `CancellationException` the coordinator didn't cause comes as a [ForeignCancellation]; a download sink that
+     * couldn't be opened or cut before the request as an `AmplifyS3LocalFileException`, a local file's failure (§5.7
+     * step 7), a partial name its folder refuses included; a partial file found before the request holding fewer than
+     * the bytes kept as a [PartialFileShortened], and one there that the app may no longer open as a
+     * [PartialFileUnopenable] (spike S13); downloadData's `OutOfMemoryError` while its sink has an array as the sink's
+     * `AmplifyS3ValidationException` (gate S15); and an attempt the coordinator cut short as an [AttemptInterruption].
+     * [providerFailure] is what the client's credentials provider threw in the attempt's last call of it, if that
+     * failed, which the policy blames first (D6); never beside that `OutOfMemoryError`, the provider's included.
      */
     data class Failed(val error: Throwable, val providerFailure: Throwable? = null) : AttemptOutcome
 

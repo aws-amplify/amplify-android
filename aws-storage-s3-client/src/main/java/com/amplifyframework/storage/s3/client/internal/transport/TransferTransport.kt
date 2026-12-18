@@ -203,4 +203,16 @@ internal interface DownloadSink {
 
     /** Lets go of what it holds once its transfer has ended without taking it: a downloadData's array. */
     fun discard() = Unit
+
+    /** How many of its first [bytes] it still holds: fewer for a partial file something else cut or deleted. */
+    fun holding(bytes: Long): Long = bytes
+
+    /** Closes what the attempt or checkpoint that just ended opened, which the next opens again: a file's channel. */
+    fun release() = Unit
+
+    /**
+     * Opens what an attempt writes before the attempt sends anything, so a refusal comes before any request: a partial
+     * file, made if it isn't there.
+     */
+    fun open() = Unit
 }

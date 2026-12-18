@@ -62,6 +62,13 @@ internal interface TransferMachine {
     /** Applies [event]: changes the machine, and returns what the coordinator carries out, in order. */
     fun transition(event: TransferEvent, context: MachineContext): List<TransferAction>
 
+    /**
+     * WorkManager stopped the hold run that kept the process, which may be killed before the transfer's next write
+     * (§5.9): what makes the work it holds durable now, by [transition]'s rules, which the coordinator carries out as
+     * an event's actions. Nothing, unless a machine saves something then: a file download's checkpoint.
+     */
+    fun holdStopped(): List<TransferAction> = emptyList()
+
     /** A copy that shares no mutable state, for a what-if question. */
     fun deepCopy(): TransferMachine
 }

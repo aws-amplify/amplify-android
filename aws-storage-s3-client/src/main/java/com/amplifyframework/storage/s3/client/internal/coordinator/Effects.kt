@@ -24,6 +24,8 @@ import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.internal.machines.PartialFileShortened
+import com.amplifyframework.storage.s3.client.internal.machines.PartialFileUnopenable
 import com.amplifyframework.storage.s3.client.internal.machines.Placement
 import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.machines.bodyLength
@@ -32,6 +34,7 @@ import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.DataSink
+import com.amplifyframework.storage.s3.client.internal.transport.DownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.ListPartsRequest
@@ -64,11 +67,11 @@ internal sealed interface EffectRequest {
     /** Inspects an upload's source with [inspector], opening nothing. */
     data class Inspect(val file: File, val inspector: FileInspector) : EffectRequest
 
-    /** Checks a download's destination before its first request. */
-    data class CheckDestination(val destination: File) : EffectRequest
+    /** Checks a download's destination before its first request, with [files]. */
+    data class CheckDestination(val destination: File, val files: DownloadFiles) : EffectRequest
 
-    /** Reads how many bytes [directory]'s volume can take. */
-    data class FreeSpace(val directory: File) : EffectRequest
+    /** Reads how many bytes [directory]'s volume can take, with [files]. */
+    data class FreeSpace(val directory: File, val files: DownloadFiles) : EffectRequest
 
     /** Stages uploadData's bytes in the scope's staging directory, which [directory] reads off the pump. */
     class Stage(val data: ByteArray, val directory: () -> File) : EffectRequest {
@@ -83,14 +86,17 @@ internal sealed interface EffectRequest {
         val counter: ProgressCounter
     ) : EffectRequest
 
-    /** Makes [sink] durable up to [bytes]. */
+    /**
+     * Makes [sink] durable up to [bytes], and comes back with how many of them it holds, or with a partial file there
+     * that the app may no longer open.
+     */
     data class Checkpoint(val tag: AttemptTag, val sink: DownloadSink, val bytes: Long) : EffectRequest {
         override val endsWithTransfer: Boolean
             get() = false
     }
 
-    /** Renames [partial] onto [destination]. */
-    data class Move(val partial: File, val destination: File) : EffectRequest {
+    /** Renames [partial] onto [destination], with [files]. */
+    data class Move(val partial: File, val destination: File, val files: DownloadFiles) : EffectRequest {
         override val endsWithTransfer: Boolean
             get() = false
     }
@@ -133,7 +139,11 @@ internal sealed interface EffectOutcome {
 
     data class Attempted(val outcome: AttemptOutcome) : EffectOutcome
 
-    data class Checkpointed(val bytes: Long) : EffectOutcome
+    /**
+     * The sink holds [bytes] of those asked durable, or none, as [unopenable], for a partial file there that the app
+     * may no longer open.
+     */
+    data class Checkpointed(val bytes: Long, val unopenable: Boolean = false) : EffectOutcome
 
     data class Moved(val size: Long) : EffectOutcome
 
@@ -158,10 +168,7 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
     when (request) {
         is EffectRequest.ResolveKey -> EffectOutcome.Resolved(request.context.pathResolver().key(request.path))
         is EffectRequest.Attempt -> EffectOutcome.Attempted(attempt(request))
-        is EffectRequest.Checkpoint -> {
-            sinkIo { request.sink.force() }
-            EffectOutcome.Checkpointed(request.bytes)
-        }
+        is EffectRequest.Checkpoint -> checkpoint(request)
         is EffectRequest.DeleteFile -> {
             request.file.delete()
             EffectOutcome.Deleted
@@ -169,14 +176,16 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
         is EffectRequest.Abort -> abort(request)
         is EffectRequest.HoldQuery -> EffectOutcome.HoldQueried(request.holds.query(request.scope))
         is EffectRequest.ProbeWorkManager -> EffectOutcome.WorkManagerProbed(request.holds.probe())
-        // Its refusals are local-file errors, which name no path.
+        // Its refusals are local-file errors, which name no path; so are the three below.
         is EffectRequest.Inspect -> EffectOutcome.Inspected(request.inspector.inspect(request.file))
-        // Filled by the PRs that first ask for them: downloadFile and uploadData.
-        is EffectRequest.CheckDestination ->
-            EffectOutcome.Failed(notYetImplemented("Checking a download's destination"))
-        is EffectRequest.FreeSpace -> EffectOutcome.Failed(notYetImplemented("Checking free space"))
+        is EffectRequest.CheckDestination -> {
+            request.files.checkDestination(request.destination)
+            EffectOutcome.DestinationChecked
+        }
+        is EffectRequest.FreeSpace -> EffectOutcome.SpaceChecked(request.files.availableBytes(request.directory))
+        is EffectRequest.Move -> EffectOutcome.Moved(request.files.move(request.partial, request.destination))
+        // Filled by the PR that first asks for it: uploadData.
         is EffectRequest.Stage -> EffectOutcome.Failed(notYetImplemented("Staging uploadData's bytes"))
-        is EffectRequest.Move -> EffectOutcome.Failed(notYetImplemented("Moving a downloaded file"))
     }
 } catch (e: Throwable) {
     rethrowIfOwnCancellation(e)
@@ -207,11 +216,21 @@ private suspend fun send(effect: EffectRequest.Attempt): AttemptOutcome {
         is AttemptRequest.Put -> AttemptOutcome.Put(transport.putObject(request.request, request.body, effect.counter))
         is AttemptRequest.UploadPart ->
             AttemptOutcome.UploadPart(transport.uploadPart(request.request, request.body, effect.counter))
-        is AttemptRequest.Get -> {
+        is AttemptRequest.Get -> try {
+            // A partial cut or deleted since holds fewer than the bytes kept: nothing is sent, and the machine goes on
+            // from what it holds, so no hole is ever written before the body (§5.15).
+            val held = sinkIo { request.sink.holding(request.from) }
+            if (held < request.from) throw PartialFileShortened(held)
+            // Opened, and made if it isn't there, before anything is sent: a name the folder refuses, or a partial the
+            // app may no longer open, fails before the request (spike S13).
+            sinkIo { request.sink.open() }
             // An attempt keeps only the bytes counted before it, so a stray chunk of an earlier one goes (§5.13, G10),
             // and writes its own from there, where its response puts them.
             sinkIo { request.sink.truncate(request.from) }
             AttemptOutcome.Get(transport.getObject(request.request, AttemptSink(request), effect.counter))
+        } finally {
+            // Its file's channel, which the next attempt opens again; a paused download holds no descriptor.
+            request.sink.release()
         }
         is AttemptRequest.Create -> AttemptOutcome.Created(transport.createMultipartUpload(request.request))
         is AttemptRequest.Complete -> AttemptOutcome.Completed(transport.completeMultipartUpload(request.request))
@@ -279,8 +298,21 @@ private fun outOfMemory(request: AttemptRequest, error: Throwable): AmplifyS3Exc
     return DataSink.outOfMemoryDuring(sink.held, outOfMemory)
 }
 
+// The bytes the sink holds once durable, fewer than asked for a partial something cut or deleted; or, as unopenable, a
+// partial there that the app may no longer open, the fsync the first to open it, as for a rebuilt download that holds
+// every byte (spike S13, 2b). That is told apart from 0 bytes, which are every byte of an empty object.
+private fun checkpoint(request: EffectRequest.Checkpoint): EffectOutcome.Checkpointed = try {
+    val held = sinkIo {
+        request.sink.force()
+        request.sink.holding(request.bytes)
+    }
+    EffectOutcome.Checkpointed(held)
+} catch (e: PartialFileUnopenable) {
+    EffectOutcome.Checkpointed(0, unopenable = true)
+}
+
 // A sink's own I/O, which no transport runs: its IOException is the local file's, never the network's (§5.7 step 7).
-private inline fun sinkIo(block: () -> Unit) = try {
+private inline fun <T> sinkIo(block: () -> T): T = try {
     block()
 } catch (e: IOException) {
     throw CoordinatorErrors.sinkFailed(e)
