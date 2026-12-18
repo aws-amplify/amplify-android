@@ -26,6 +26,7 @@ import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
+import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.RetryBudget
 import com.amplifyframework.storage.s3.client.internal.policy.StallWatchdog
 import com.amplifyframework.storage.s3.client.internal.store.PartRecord
@@ -1284,6 +1285,250 @@ class MultipartUploadMachineTest {
         }
         machine.deadline shouldBe nanos(50.0)
     }
+
+    // The run gate (§5.8, gate 0c)
+
+    @Test
+    fun `the closed gate holds the parts' watchdog, and a reopening or a new network arms a full interval`() =
+        machineTest {
+            // Given: an upload of three parts with a 60 s stall timeout whose parts 1 and 2 run from 0 s, so its
+            // watchdog waits until 50 s, and which wants part 3's slot
+            val machine = machine(parts = 3, watchdog = StallWatchdog(nanos(60.0)))
+            machine.create()
+            machine.startPart(1)
+            machine.startPart(2)
+
+            // When: the gate closes under the parts at 10 s; part 1 reports 1 MiB at 20 s, and S3 takes it at 25 s
+            val closed = machine.give(TransferEvent.GateChanged(GateChange.CLOSED), at = 10.0)
+            val held = machine.view
+            machine.give(TransferEvent.Progress(tag(1), MIB), at = 20.0)
+            val progressed = machine.deadline
+            val uploaded = machine.upload(1, at = 25.0)
+            val afterUpload = machine.deadline
+
+            // Then: the closure asks for nothing and holds the watchdog, with no deadline, so neither the progress nor
+            // S3's part arms it; a stall from now on is an uncounted interruption
+            describe(closed).shouldBeEmpty()
+            held.watchdogDeadline.shouldBeNull()
+            held.watchdogHeld shouldBe true
+            held.watchdogInterrupted shouldBe true
+            progressed.shouldBeNull()
+            describe(uploaded) shouldBe listOf("persist part 1")
+            afterUpload.shouldBeNull()
+
+            // When: the gate opens again at 30 s, the network's epoch grows at 40 s, and the grant's at 45 s
+            val opened = machine.give(TransferEvent.GateChanged(GateChange.OPENED), at = 30.0)
+            val reopened = machine.deadline
+            val networkChanged = machine.give(TransferEvent.GateChanged(GateChange.NETWORK_CHANGED), at = 40.0)
+            val newNetwork = machine.deadline
+            val grantChanged = machine.give(TransferEvent.GateChanged(GateChange.GRANT_CHANGED), at = 45.0)
+
+            // Then: none asks for anything; the reopening arms a full interval, waiting until 80 s, and the new
+            // network another, until 90 s; the grant's epoch leaves it running, interrupted, and part 2's 2 MiB at 50 s
+            // arms it until 100 s
+            listOf(opened, networkChanged, grantChanged).forEach { describe(it).shouldBeEmpty() }
+            reopened shouldBe nanos(80.0)
+            newNetwork shouldBe nanos(90.0)
+            machine.deadline shouldBe nanos(90.0)
+            machine.view.watchdogHeld shouldBe false
+            machine.view.watchdogInterrupted shouldBe true
+            machine.give(TransferEvent.Progress(tag(2), 2 * MIB), at = 50.0)
+            machine.deadline shouldBe nanos(100.0)
+            machine.progress shouldBe
+                S3TransferProgress(PART_SIZE + 2 * MIB, 3 * PART_SIZE, S3TransferState.IN_PROGRESS)
+        }
+
+    @Test
+    fun `a stall after a gate change cancels the running parts, which back off uncounted, and the next start clean`() =
+        machineTest {
+            // Given: an upload of two parts with a 60 s stall timeout whose parts both run from 0 s; the gate closes
+            // under them at 10 s and opens again at 20 s, which arms the watchdog until 70 s
+            val machine = machine(parts = 2, watchdog = StallWatchdog(nanos(60.0)))
+            machine.create()
+            machine.startPart(1)
+            machine.startPart(2)
+            machine.give(TransferEvent.GateChanged(GateChange.CLOSED), at = 10.0)
+            machine.give(TransferEvent.GateChanged(GateChange.OPENED), at = 20.0)
+
+            // When: no progress comes, so the window opens at 70 s and ends at 80 s
+            val opens = machine.give(TransferEvent.Due, at = 70.0)
+            val stalled = machine.give(TransferEvent.Due, at = 80.0)
+
+            // Then: the stall, of parts the gate changed under, is an uncounted interruption, not a failure (§5.19):
+            // both attempts are cancelled, nothing is saved, and each part waits out an uncounted backoff, three
+            // quarters of 0.5 s, not a counted one's half; the upload shows waiting, and its watchdog is disarmed
+            describe(opens).shouldBeEmpty()
+            describe(stalled) shouldBe listOf("cancel 1.1", "cancel 2.1")
+            machine.phaseName shouldBe "uploading"
+            machine.parts.all.map { it.state } shouldBe List(2) { PartState.BackingOff(nanos(80.375)) }
+            machine.parts.all.map { it.budget } shouldBe List(2) { RetryBudget(uncounted = 1) }
+            machine.progress.state shouldBe S3TransferState.WAITING
+            machine.view.watchdogInterrupted shouldBe false
+            machine.deadline shouldBe nanos(80.375)
+
+            // When: the backoffs end at 80.375 s, so both parts are sent again, and part 1's attempt gets S3's 503 at
+            // 90 s
+            val due = machine.give(TransferEvent.Due, at = 80.375)
+            val regrants = listOf(machine.startPart(1, at = 80.375), machine.startPart(2, at = 80.375))
+            val restarted = machine.view
+            machine.give(ended(tag(1, 2), failed(503)), at = 90.0)
+
+            // Then: the next attempts start clean, armed until 130.375 s, and the 503 backs off by 0.25 s, a first
+            // counted failure's: the stall spent nothing of the budget
+            describe(due) shouldBe listOf("want 1.2")
+            regrants.map(::describe) shouldBe listOf(listOf("send 1.2", "want 2.2"), listOf("send 2.2"))
+            restarted.watchdogDeadline shouldBe nanos(130.375)
+            restarted.watchdogInterrupted shouldBe false
+            machine.parts[1]?.state shouldBe PartState.BackingOff(nanos(90.25))
+            machine.parts[1]?.budget shouldBe RetryBudget(transient = 1, uncounted = 1)
+
+            // When: part 1 runs again from 90.25 s, and no part makes progress for 60 s with no change of the gate
+            machine.give(TransferEvent.Due, at = 90.25)
+            machine.startPart(1, at = 90.25)
+            val window = machine.give(TransferEvent.Due, at = 140.25)
+            val failed = machine.give(TransferEvent.Due, at = 150.25)
+            val ends = listOf(
+                machine.give(ended(tag(1, 3), AttemptOutcome.Interrupted, countable = false), at = 151.0),
+                machine.give(ended(tag(2, 2), AttemptOutcome.Interrupted, countable = false), at = 151.0)
+            )
+
+            // Then: those attempts started clean, so their stall, its window opened at 140.25 s, ends the upload: it
+            // stops both and, once they end, aborts the upload and fails with transfer
+            describe(window).shouldBeEmpty()
+            describe(failed) shouldBe listOf("persist failed TERMINAL", "stop 1.3", "stop 2.2")
+            describe(ends.last()) shouldBe listOf("persist failed TERMINAL", "abort mpu-1", "finish transfer")
+            finishedError(ends.last()).shouldBeInstanceOf<AmplifyS3TransferException>()
+        }
+
+    @Test
+    fun `a stall after a gate change that comes as a part's backoff ends also asks for that part's slot`() =
+        machineTest {
+            // Given: an upload of three parts with a 60 s stall timeout whose parts run from 0 s; the gate closes
+            // under them at 10 s and opens again at 20 s, so the watchdog's window opens at 70 s and ends at 80 s; part
+            // 3 gets S3's 500 at 79.75 s, so its backoff ends at 80 s too
+            val machine = machine(parts = 3, watchdog = StallWatchdog(nanos(60.0)))
+            machine.create()
+            (1..3).forEach { machine.startPart(it) }
+            machine.give(TransferEvent.GateChanged(GateChange.CLOSED), at = 10.0)
+            machine.give(TransferEvent.GateChanged(GateChange.OPENED), at = 20.0)
+            machine.give(TransferEvent.Due, at = 70.0)
+            machine.give(ended(tag(3), internalError), at = 79.75)
+
+            // When: it is due at 80 s
+            val stalled = machine.give(TransferEvent.Due, at = 80.0)
+
+            // Then: the one tick takes both: parts 1 and 2 are cancelled and back off, uncounted, until 80.375 s, and
+            // part 3, its backoff over, wants its slot
+            describe(stalled) shouldBe listOf("cancel 1.1", "cancel 2.1", "want 3.2")
+            machine.deadline shouldBe nanos(80.375)
+        }
+
+    @Test
+    fun `once every running part's body is sent a gate change arms nothing, a body sent behind the hold included`() =
+        machineTest {
+            // Given: two uploads of two parts with a 60 s stall timeout whose parts run from 0 s: one sent both bodies
+            // at 10 s; the other's gate closed at 10 s, and it sent both at 20 s, its watchdog held
+            val sent = machine(parts = 2, watchdog = StallWatchdog(nanos(60.0)))
+            val sentBehind = machine(parts = 2, watchdog = StallWatchdog(nanos(60.0)))
+            listOf(sent, sentBehind).forEach { machine ->
+                machine.create()
+                machine.startPart(1)
+                machine.startPart(2)
+            }
+            listOf(1, 2).forEach { sent.give(TransferEvent.Progress(tag(it), PART_SIZE), at = 10.0) }
+            sentBehind.give(TransferEvent.GateChanged(GateChange.CLOSED), at = 10.0)
+            listOf(1, 2).forEach { sentBehind.give(TransferEvent.Progress(tag(it), PART_SIZE), at = 20.0) }
+
+            // When: at 30 s the gate closes, opens again, and the network's and the grant's epochs grow
+            val changed = listOf(sent, sentBehind).map { machine ->
+                GateChange.entries.flatMap { machine.give(TransferEvent.GateChanged(it), at = 30.0) } to
+                    machine.deadline
+            }
+
+            // Then: neither asks or arms anything: once every running part's body is sent, the engine's socket
+            // timeouts, not the watchdog, bound the wait for S3's answers (§5.19). A Due at 200 s asks nothing, and
+            // S3 takes both parts at 300 s, which completes each
+            changed shouldBe List(2) { emptyList<TransferAction>() to null }
+            listOf(sent, sentBehind).forEach { machine ->
+                describe(machine.give(TransferEvent.Due, at = 200.0)).shouldBeEmpty()
+                describe(machine.upload(1, at = 300.0)) shouldBe listOf("persist part 1")
+                describe(machine.upload(2, at = 300.0)) shouldBe listOf("persist part 2", "complete 1,2")
+            }
+
+            // And: an empty file's one part, whose body reports no progress, follows the gate until it ends: a closure
+            // at 10 s holds its watchdog, and the reopening at 20 s arms a full interval, until 70 s
+            val empty = machine(size = 0, watchdog = StallWatchdog(nanos(60.0)))
+            empty.create()
+            empty.startPart(1)
+            empty.give(TransferEvent.GateChanged(GateChange.CLOSED), at = 10.0)
+            empty.deadline.shouldBeNull()
+            empty.give(TransferEvent.GateChanged(GateChange.OPENED), at = 20.0)
+            empty.deadline shouldBe nanos(70.0)
+        }
+
+    @Test
+    fun `a block's cut asks again at once for a part or a control request, and leaves its budget as it was`() =
+        machineTest {
+            // Given: a one-part upload whose part's first three attempts got S3's 500, three of the 1 + 3 attempts its
+            // budget counts, and whose fourth runs
+            val machine = machine(parts = 1)
+            machine.create()
+            machine.startPart(1)
+            var now = 0.0
+            (1..3).forEach { attempt ->
+                machine.give(ended(tag(1, attempt), internalError), at = now)
+                now = checkNotNull(machine.deadline) / 1e9
+                machine.give(TransferEvent.Due, at = now)
+                machine.startPart(1, at = now)
+            }
+
+            // When: the coordinator cuts its next five attempts short, the network having been blocked for 2 s, each
+            // ending failed with the cut's interruption, not countable (§5.8 rule 2), and each granted its slot again
+            val cut = AttemptOutcome.Failed(AttemptInterruption.blocked())
+            val retried = (4..8).map { attempt ->
+                val asked = describe(machine.give(ended(tag(1, attempt), cut, countable = false), at = now))
+                val deadline = machine.deadline
+                machine.startPart(1, at = now)
+                asked to deadline
+            }
+            val last = machine.give(ended(tag(1, 9), internalError), at = now)
+
+            // Then: each wants the part's slot again at once, with no backoff, for the closed gate to hold; the 500
+            // after them is the budget's fourth counted failure, which fails the upload, as it would have with no cut
+            retried shouldBe (5..9).map { listOf("want 1.$it") to null }
+            describe(last) shouldBe listOf("persist failed TERMINAL", "abort mpu-1", "finish service")
+
+            // Given: uploads whose Create, Complete, ListParts and HeadObject are in flight
+            val inFlight = listOf(
+                machine(parts = 2).apply { give(TransferEvent.Start, resolved) } to "create",
+                machine(parts = 2).apply {
+                    create()
+                    uploadEveryPart()
+                } to "complete 1,2",
+                machine(parts = 2).apply {
+                    create()
+                    uploadEveryPart()
+                    answer(failed(400, "InvalidPart"))
+                } to "list parts",
+                machine(parts = 2).apply {
+                    create()
+                    uploadEveryPart()
+                    answer(failed(404, "NoSuchUpload"))
+                } to "head object"
+            )
+
+            // When: the coordinator cuts each one's next five attempts short
+            // Then: each sends its request again at once, five times, with no backoff and no budget spent
+            inFlight.forEach { (control, request) ->
+                withClue(request) {
+                    val phase = control.phaseName
+                    List(5) { describe(control.answer(cut, countable = false)) } shouldBe List(5) { listOf(request) }
+                    control.phaseName shouldBe phase
+                    control.deadline.shouldBeNull()
+                    control.view.controlBudgets shouldBe List(4) { RetryBudget() }
+                }
+            }
+        }
 
     // Progress
 

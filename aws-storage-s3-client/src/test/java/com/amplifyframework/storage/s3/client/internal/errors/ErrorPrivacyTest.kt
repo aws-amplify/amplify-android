@@ -14,6 +14,8 @@
  */
 package com.amplifyframework.storage.s3.client.internal.errors
 
+import android.system.ErrnoException
+import android.system.StructStat
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import aws.sdk.kotlin.runtime.ConfigurationException
@@ -84,6 +86,7 @@ import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
+import com.amplifyframework.storage.s3.client.internal.transport.AndroidDownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
 import com.amplifyframework.storage.s3.client.internal.transport.DataSink
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadFileErrors
@@ -138,6 +141,7 @@ import com.amplifyframework.storage.s3.client.support.s3DeleteResult
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
 import com.amplifyframework.storage.s3.client.support.serves
+import com.amplifyframework.storage.s3.client.support.servesCut
 import com.amplifyframework.storage.s3.client.support.servesHeld
 import com.amplifyframework.storage.s3.client.support.submitDownload
 import com.amplifyframework.storage.s3.client.support.submitDownloadFile
@@ -1253,6 +1257,20 @@ class ErrorPrivacyTest {
                 engine.submitDownload(path = S3Path.fromString(key), sink = sink)
             }
         },
+        // Gate S15: an OutOfMemoryError after the allocation, and the device's ceiling.
+        Source("an OutOfMemoryError in downloadData's copy, whose message names the key", "Failed to allocate") {
+            downloadFailure { engine ->
+                val outOfMemory = OutOfMemoryError("Failed to allocate 8208 bytes reading $key")
+                engine.transport.script(GET, servesCut(wholeObject(10), ByteArray(10), before = 4, outOfMemory))
+                engine.submitDownload(path = S3Path.fromString(key))
+            }
+        },
+        Source("a downloadData object past its sink's ceiling", null, cause = Cause.NONE, given = { listOf(key) }) {
+            downloadFailure { engine ->
+                engine.transport.script(GET, serves(wholeObject(10), ByteArray(10)))
+                engine.submitDownload(path = S3Path.fromString(key), sink = DataSink(ceiling = { 5 }))
+            }
+        },
         // The SDK transport tells a GetObject's sink its response before the body: a partial file's I/O there.
         Source("a download sink that can't take a GetObject's response", "Read-only file system") {
             val readOnly = IOException("$localPath/.photo.jpg.part: Read-only file system")
@@ -1320,6 +1338,38 @@ class ErrorPrivacyTest {
             DownloadFileErrors.moveFailed(
                 IOException("rename $localPath/.photo.amplify-s3-id.jpg failed: EROFS (Read-only file system)")
             )
+        },
+        // Gate S13: another app's file at the local file, and a partial name a shared media folder refuses.
+        Source(
+            "a downloadFile local file another app made in a shared folder, its access errno naming it",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(localPath, key) }
+        ) {
+            // A regular file on FUSE, device major 0, in a folder another uid owns, that access(W_OK) refuses with EACCES.
+            val status = { mode: Int -> StructStat(0x31, 1, mode, 1, 0, 0, 0, 9, 0, 0, 0, 4_096, 1) }
+            val files = AndroidDownloadFiles(
+                stat = { status(0x41F9) },
+                lstat = { status(0x81B0) },
+                access = { path, _ ->
+                    if (path.endsWith("photo.jpg")) throw ErrnoException("access $path", 13)
+                    true
+                },
+                uid = { 10_193 }
+            )
+            shouldThrow<AmplifyS3Exception> { files.checkDestination(File("$localPath/$key")) }
+        },
+        Source(
+            "a downloadFile partial file name its folder refuses, its open naming it",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(localPath) }
+        ) {
+            val partial = PartialFileSink(File("$localPath/.photo.amplify-s3-id.bin")) {
+                throw FileNotFoundException("${it.path}: open failed: EPERM")
+                    .apply { initCause(ErrnoException("open", 1)) }
+            }
+            shouldThrow<AmplifyS3Exception> { partial.open() }
         },
         Source(
             "a downloadFile local file with a relative path",

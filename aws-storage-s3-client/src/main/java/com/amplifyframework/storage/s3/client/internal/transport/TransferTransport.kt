@@ -210,4 +210,10 @@ internal interface DownloadSink {
 
     /** Closes what the attempt or checkpoint that just ended opened, which the next opens again: a file's channel. */
     fun release() = Unit
+
+    /**
+     * Opens what an attempt writes before the attempt sends anything, so a refusal comes before any request: a partial
+     * file, made if it isn't there.
+     */
+    fun open() = Unit
 }

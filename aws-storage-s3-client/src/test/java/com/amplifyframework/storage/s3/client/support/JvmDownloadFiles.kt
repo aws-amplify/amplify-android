@@ -14,6 +14,7 @@
  */
 package com.amplifyframework.storage.s3.client.support
 
+import com.amplifyframework.storage.s3.client.internal.machines.DownloadDestination
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadFileErrors
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadFiles
 import java.io.File
@@ -26,9 +27,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * §7's Files seam for downloads: java.nio over a test's temporary directories, checked and renamed by the device's
- * rules (a missing directory, a file in its place, a directory at the local file, a rename that replaces a file), with
- * [available] as the free space the volume has, the fake StatFs, and a record of each call. Permissions aren't checked
- * here: a CI runner's root reads every directory as writable; the device's own class is tested over `Os` seams.
+ * rules (a name over 255 bytes, a missing directory, a file in its place, a directory at the local file, a rename that
+ * replaces a file), with [available] as the free space the volume has, the fake StatFs, and a record of each call.
+ * Permissions aren't checked here: a CI runner's root reads every directory as writable, and another app's file needs
+ * another uid; the device's own class is tested over `Os` seams.
  */
 internal class JvmDownloadFiles(
     /** What a free-space check answers; null, as when StatFs can't read the volume. */
@@ -45,6 +47,9 @@ internal class JvmDownloadFiles(
 
     override fun checkDestination(local: File) {
         checked += local
+        if (local.name.toByteArray(Charsets.UTF_8).size > DownloadDestination.MAXIMUM_NAME_BYTES) {
+            throw DownloadFileErrors.nameTooLong()
+        }
         val directory = local.parentFile ?: throw DownloadFileErrors.directory()
         if (!directory.exists()) {
             // A file on the way to it is in the directory's place, as stat's ENOTDIR says.

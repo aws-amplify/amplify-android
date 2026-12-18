@@ -31,6 +31,7 @@ import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
+import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.RetryBudget
 import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
 import com.amplifyframework.storage.s3.client.internal.policy.StallWatchdog
@@ -87,7 +88,9 @@ internal class UploadRequest(
  *   has started another (T7); a resume gives the request a new budget (D42) and sends the whole file again;
  * - the stall watchdog watches only while an attempt runs: armed at its start, re-armed by every progress report below
  *   the payload, and disarmed once the count reaches it, when the engine's socket timeouts bound the wait (§5.19); an
- *   empty file reports no progress, so its attempt is watched until it ends, as in Swift;
+ *   empty file reports no progress, so its attempt is watched until it ends, as in Swift. Until it is disarmed, it
+ *   follows the run gate (§5.8, spike S6): held while the gate is closed, armed for a full interval when it opens again
+ *   or the network's epoch grows, and a stall after any change cancels the attempt and backs off, uncounted;
  * - its record is written once the key resolves, at each pause and resume, and at its end (§5.11); a stop of the hold
  *   run that kept the process asks for nothing ([holdStopped]), since a single PutObject has nothing to checkpoint,
  *   and a multipart upload's machine, which gets it too, has nothing either (§5.9).
@@ -220,6 +223,7 @@ internal class UploadMachine private constructor(
             is TransferEvent.SlotGranted -> slotGranted(event.tag, context)
             is TransferEvent.Progress -> progressed(event.tag, event.bytes, context)
             is TransferEvent.AttemptEnded -> attemptEnded(event, context)
+            is TransferEvent.GateChanged -> gateChanged(event.change, context)
             TransferEvent.Due -> due(context)
             // Startup cleanup's verdict on a transfer it loaded (§5.18).
             is TransferEvent.Fail -> cancelLive() + finish(failure(event.error))
@@ -360,8 +364,15 @@ internal class UploadMachine private constructor(
         val size = checkNotNull(source).size
         transferred = maxOf(transferred, minOf(bytes, size))
         // By the attempt's own count, never [transferred] (T9): below the payload it re-arms, a count that stood still
-        // too (gate 6.1); at the payload it disarms, and the engine's socket timeouts bound the wait for S3's answer.
+        // too (gate 6.1), unless the closed gate holds it; at the payload it disarms, held or not, and the engine's
+        // socket timeouts bound the wait for S3's answer.
         if (bytes >= size) watchdog?.disarm() else watchdog?.arm(context.now)
+        return emptyList()
+    }
+
+    // Only a running PutObject's watchdog follows the gate; one the body's end disarmed stays so (§5.19, spike S6).
+    private fun gateChanged(change: GateChange, context: MachineContext): List<TransferAction> {
+        if (phase is Phase.Running) watchdog?.gateChanged(change, context.now)
         return emptyList()
     }
 
@@ -417,15 +428,17 @@ internal class UploadMachine private constructor(
 
     private fun due(context: MachineContext): List<TransferAction> = when (val current = phase) {
         is Phase.BackingOff -> if (context.now >= current.until) verify() else emptyList()
-        is Phase.Running -> {
-            val stalled = watchdog?.takeIf { it.check(context.now) }
-            if (stalled == null) {
-                emptyList()
-            } else {
-                listOf(TransferAction.CancelAttempt(current.tag)) + finish(failure(stalled.stalled()))
-            }
-        }
+        is Phase.Running -> stall(current.tag, context)
         else -> emptyList()
+    }
+
+    // A stall fails the upload, unless the gate changed under the attempt: then it backs off, uncounted (§5.19).
+    private fun stall(tag: AttemptTag, context: MachineContext): List<TransferAction> {
+        val stalled = watchdog?.takeIf { it.check(context.now) } ?: return emptyList()
+        val cancel = listOf(TransferAction.CancelAttempt(tag))
+        if (!stalled.isInterrupted) return cancel + finish(failure(stalled.stalled()))
+        stalled.disarm()
+        return cancel + failed(AttemptOutcome.Failed(AttemptInterruption.stalled()), countable = false, context)
     }
 
     private fun command(command: TransferCommand): List<TransferAction> = when (command) {

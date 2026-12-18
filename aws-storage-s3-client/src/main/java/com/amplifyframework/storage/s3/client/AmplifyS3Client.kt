@@ -123,15 +123,17 @@ class AmplifyS3Client internal constructor(
      * Downloads [path], or a range of it, into [local], an absolute path, the bytes as S3 stores them, not decoded for
      * a Content-Encoding such as gzip; returns at once, never fails at the call. The bytes go to a hidden file beside
      * [local], which one rename puts in place once every byte has arrived, replacing a file or a symbolic link there,
-     * not what it points to, but never a directory, so a failed download leaves [local] as it was. [local]'s directory
-     * must exist and the app must be able to write to it, which is checked before anything is sent, and after the first
-     * response its volume must have room for the rest, else the download fails with [AmplifyS3LocalFileException]. The
-     * hidden file is backed up with its directory, as filesDir is by default: for large or re-downloadable files, use
-     * cacheDir or noBackupFilesDir. Persisted: a pause keeps the bytes received and a resume continues from them,
-     * pinned to one ETag: if the object changed, the download starts over once for the new version, whose ETag the
-     * result's item has, and fails with [AmplifyS3ServiceException] if it changes again. Once every byte has arrived, a
-     * pause does nothing, and a cancel waits for the file to be put in place: the download completes if the rename
-     * succeeds, and ends cancelled if it fails.
+     * not what it points to, but never a directory, so a failed download leaves [local] as it was. Before anything is
+     * sent, [local]'s name must be at most 255 bytes of UTF-8, its directory must exist and the app must be able to
+     * write a file of that name there, which a shared media folder such as Pictures allows only for a name of its
+     * media type, and a file already there must be one the app may replace; after the first response, its volume must
+     * have room for the rest. Else the download fails with [AmplifyS3LocalFileException]. The hidden file is backed up
+     * with its directory, as filesDir is by default: for large or re-downloadable files, use cacheDir or
+     * noBackupFilesDir. Persisted: a pause keeps the bytes received and a resume continues from them, pinned to one
+     * ETag: if the object changed, the download starts over once for the new version, whose ETag the result's item has,
+     * and fails with [AmplifyS3ServiceException] if it changes again. Once every byte has arrived, a pause does
+     * nothing, and a cancel waits for the file to be put in place: the download completes if the rename succeeds, and
+     * ends cancelled if it fails.
      */
     @JvmOverloads
     fun downloadFile(
@@ -144,10 +146,16 @@ class AmplifyS3Client internal constructor(
      * Downloads [path], or a range of it, into memory, the bytes as S3 stores them, not decoded for a Content-Encoding
      * such as gzip; returns at once, never fails at the call. A pause keeps the bytes received and a resume continues
      * from them, pinned to one ETag: if the object changed, the download starts over once for the new version, whose
-     * ETag the result's item has, and fails with [AmplifyS3ServiceException] if it changes again. An object too large
-     * for one `ByteArray` fails with [AmplifyS3ValidationException]: use [downloadFile]. Not persisted, never listed,
-     * and cancelled once nothing references its operation or a progress collector, when the GC notices, so
-     * [S3Operation.cancel] one you no longer need.
+     * ETag the result's item has, and fails with [AmplifyS3ServiceException] if it changes again. The bytes are held
+     * in one `ByteArray`. An object or range larger than half of `Runtime.maxMemory()` or an eighth of the device's
+     * RAM, whichever is less, fails with [AmplifyS3ValidationException] before it is allocated, as does one the app's
+     * memory can't hold: use [downloadFile] for it. That is, for example, 96 MiB for an app with a 192 MiB heap,
+     * 288 MiB with a 576 MiB `largeHeap`, and at most about 120 MiB on a device with 1 GB of RAM, where the system can
+     * still kill the app, with no error, while it holds a large download. The ceiling is per download: the arrays of
+     * downloads running at once, up to four per bucket, and of paused ones add up. A response with neither
+     * `Content-Length` nor `Content-Range`, which S3 always sends, can fail above a third of the ceiling. Not
+     * persisted, never listed, and cancelled once nothing references its operation or a progress collector, when the
+     * GC notices, so [S3Operation.cancel] one you no longer need.
      */
     @CheckResult
     @JvmOverloads

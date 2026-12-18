@@ -44,7 +44,10 @@ import kotlinx.coroutines.flow.first
 
 /** What a query of a scope's hold work found (§5.9). */
 internal sealed interface HoldAnswer {
-    /** WorkManager can't be had: `getInstance` threw [error]. Not cached, so the next need asks again (D53). */
+    /**
+     * WorkManager can't be had: `getInstance` threw [error]. Not cached, so the next need asks again, and the hold
+     * machine once more 30 s later (D53).
+     */
     data class Unavailable(val error: Throwable) : HoldAnswer
 
     /** This process doesn't run WorkManager's workers, so it holds nothing (D53, G9). */
@@ -85,7 +88,8 @@ internal interface HoldScheduler {
  * The hold work through the process's WorkManager. `getInstance` is asked again at each need until it succeeds, and
  * its first instance is kept (D53); no lock is held across a WorkManager call (§5.3). Where `getInstance` throws in a
  * process WorkManager's workers don't run in, as its default initializer runs only in the main process, that process
- * holds nothing, as D53 says, rather than failing as misconfigured.
+ * holds nothing, as D53 says, rather than failing as misconfigured. A query that finds the work FAILED before any run,
+ * as an app `WorkerFactory` that throws leaves it, says so once per process (spike S14).
  */
 internal class WorkManagerHoldScheduler(
     private val appContext: Context,
@@ -97,6 +101,7 @@ internal class WorkManagerHoldScheduler(
 ) : HoldScheduler {
     private val found = AtomicReference<WorkManager?>(null)
     private val loggedUnavailable = AtomicBoolean(false)
+    private val loggedFactory = AtomicBoolean(false)
 
     // Read once each, by the first query that finds WorkManager or the first call that can't: a PackageManager call,
     // and below API 28 an ActivityManager one, so never on the pump.
@@ -122,6 +127,7 @@ internal class WorkManagerHoldScheduler(
         val here = workersHere ?: runsWorkers(appContext, workManager.configuration).also { workersHere = it }
         if (!here) return HoldAnswer.OtherProcess
         val infos = workManager.getWorkInfosForUniqueWorkFlow(HoldWorkData.uniqueName(scope.hash16)).first()
+        if (infos.any { it.state == WorkInfo.State.FAILED && it.runAttemptCount == 0 }) failedBeforeRun()
         val now = workManager.configuration.clock.currentTimeMillis()
         return HoldAnswer.Work(
             infos.map { HoldWorkInfo(it.id, it.state, it.runAttemptCount, it.nextScheduleTimeMillis - now) }
@@ -151,7 +157,19 @@ internal class WorkManagerHoldScheduler(
         if (loggedUnavailable.compareAndSet(false, true)) {
             logger.warn {
                 "WorkManager is not initialized (${error.javaClass.name}), so saved transfers fail until it is: let " +
-                    "its initializer run, or initialize it in Application.onCreate."
+                    "its initializer run, or initialize it in Application.onCreate. Initialized any later, it can " +
+                    "crash the app whenever the system starts it in the background for saved transfers."
+            }
+        }
+    }
+
+    // WorkManager fails a work whose worker it couldn't build before the work runs, at runAttemptCount 0.
+    private fun failedBeforeRun() {
+        if (loggedFactory.compareAndSet(false, true)) {
+            logger.warn {
+                "A transfer hold work failed before its worker ran, as when the app's WorkerFactory throws: a " +
+                    "WorkerFactory must return null for workers it doesn't create, or saved transfers run only " +
+                    "while the app is visible."
             }
         }
     }

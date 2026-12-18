@@ -836,13 +836,14 @@ class SdkTransportWireTest {
             }.exceptionOrNull().shouldNotBeNull().asThrown()
 
             // Then: OkHttp sent the first HEAD again by itself, and the call got S3's answer; it gave up at a second
-            // 408, which the call threw and the policy calls transient, as Swift's 408 row has it; it never sent the
-            // one-shot body again (RetryAndFollowUpInterceptor.kt:232-255)
+            // 408, which the call threw and the policy calls a request timeout, counted on the transient tier only
+            // when its attempt is countable (spikes S8, S6); it never sent the one-shot body again
+            // (RetryAndFollowUpInterceptor.kt:232-255)
             head.size shouldBe 3
             afterAnswer shouldBe 2
             afterTwice shouldBe 4
             S3ResponseDetails.of(twice).shouldNotBeNull().statusCode shouldBe 408
-            RetryPolicy.classify(failed(twice)) shouldBe RetryClass.TRANSIENT
+            RetryPolicy.classify(failed(twice)) shouldBe RetryClass.REQUEST_TIMEOUT
             S3ResponseDetails.of(part).shouldNotBeNull().statusCode shouldBe 408
             wire.server.requestCount shouldBe 5
         }

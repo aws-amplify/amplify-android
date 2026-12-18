@@ -39,8 +39,11 @@ internal interface GateMonitors {
      */
     fun subscribe(listener: GateListener)
 
-    /** A coordinator's attached hold runs changed by [delta]: the grant holds while the process has any (§5.8). */
-    fun holdRuns(delta: Int)
+    /**
+     * A coordinator's attached hold runs changed by [delta], each [withNetwork] if WorkManager gave it one: the grant
+     * holds while the process has one, from API 31 one that is job-backed (§5.8).
+     */
+    fun holdRuns(delta: Int, withNetwork: Boolean)
 
     /** Reads the importance again, off the caller's thread, and posts a change: a coordinator's 30 s poll. */
     fun reread()
@@ -58,7 +61,7 @@ internal interface GateMonitors {
 
             override fun subscribe(listener: GateListener) = Unit
 
-            override fun holdRuns(delta: Int) = Unit
+            override fun holdRuns(delta: Int, withNetwork: Boolean) = Unit
 
             override fun reread() = Unit
         }

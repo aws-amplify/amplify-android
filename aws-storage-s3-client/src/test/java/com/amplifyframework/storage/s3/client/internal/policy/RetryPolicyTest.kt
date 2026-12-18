@@ -28,11 +28,13 @@ import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.internal.coordinator.CoordinatorErrors
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
+import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
 import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.failed
 import com.amplifyframework.storage.s3.client.support.fixedRandom
+import com.amplifyframework.storage.s3.client.support.requestTimeout
 import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.socketTimeout
 import com.amplifyframework.storage.s3.client.support.unknownHost
@@ -80,8 +82,9 @@ class RetryPolicyTest {
         val decisions = failures.map { policy.decide(it, budget) }
 
         // Then: the first three are retried after 0.25 s, 0.5 s and 1 s, and the fourth fails with the host lookup's
-        // error; a bare 503 and a 408 are transient, as Swift's are, not throttling or permanent, and a host lookup
-        // spends the same tier, as Swift's cannotFindHost does, so a wrong region fails fast (RetryPolicy.swift:13-21)
+        // error; a bare 503 is transient and a counted 408 spends the same tier, as Swift's do, neither throttling nor
+        // permanent, and a host lookup spends it too, as Swift's cannotFindHost does, so a wrong region fails fast
+        // (RetryPolicy.swift:13-21)
         decisions.take(3).map { it.delay() } shouldContainExactly listOf(second / 4, second / 2, second)
         decisions.take(3).forEach { (it as RetryDecision.RetryAfter).counted shouldBe true }
         val error = decisions[3].shouldBeInstanceOf<RetryDecision.Fail>().error
@@ -91,12 +94,12 @@ class RetryPolicyTest {
     }
 
     @Test
-    fun `a 408 spends the transient tier and fails with the mapper's service error`() {
+    fun `a countable 408 spends the transient tier and fails with the mapper's service error`() {
         // Given: a fresh budget, and a 408 Request Timeout with no code, which S3 or a proxy before it can send
         val budget = RetryBudget()
         val timedOut = failed(s3Failure(408))
 
-        // When: four attempts get it
+        // When: four attempts that were countable get it
         val decisions = List(4) { policy.decide(timedOut, budget) }
 
         // Then: three are retried, counted, and the fourth fails as the service error the mapper calls temporary
@@ -277,25 +280,31 @@ class RetryPolicyTest {
     @Test
     fun `a Complete waits at least 45 s to fail, and its free, uncounted and permanent failures are any request's`() {
         // Given: a Complete's fresh budgets, RNGs that return 0 and 0.999, and an expired token, clock skew, no
-        // network and, on the device, an untrusted certificate (spike S10)
+        // network, request timeouts, a block's cut and, on the device, an untrusted certificate (spike S10)
         val lowest = RetryPolicy(fixedRandom(0.0))
         val highest = RetryPolicy(fixedRandom(0.999))
         val leastBudget = RetryBudget()
         val mostBudget = RetryBudget()
         val freeBudget = RetryBudget()
         val uncountedBudget = RetryBudget()
+        val timedOutBudget = RetryBudget()
         val refusedBudget = RetryBudget()
         val complete = S3Action.COMPLETE_MULTIPART
 
         // When: nine attempts fail with a 500 against each of the first two budgets; then an expired token twice and
-        // clock skew three times; 50 attempts find no network, none countable; and one's certificate is refused, in
-        // the foreground and in the background
+        // clock skew three times; 50 attempts find no network, none countable; 25 each get S3's 400 RequestTimeout and
+        // a 408, none countable, and five more are cut short by a block, each reported countable; and one's
+        // certificate is refused, in the foreground and in the background
         val least = List(9) { lowest.decide(failed(s3Failure(500)), complete, true, leastBudget) }
         val most = List(9) { highest.decide(failed(s3Failure(500)), complete, true, mostBudget) }
         val expired = List(2) { policy.decide(failed(s3Failure(400, "ExpiredToken")), complete, true, freeBudget) }
         val skew = failed(s3Failure(403, "RequestTimeTooSkewed"))
         val skewed = List(3) { policy.decide(skew, complete, true, freeBudget) }
         val uncounted = List(50) { policy.decide(failed(unknownHost()), complete, false, uncountedBudget) }
+        val timedOut = listOf(requestTimeout(), s3Failure(408)).flatMap { thrown ->
+            List(25) { policy.decide(failed(thrown), complete, false, timedOutBudget) }
+        }
+        val cut = List(5) { policy.decide(failed(AttemptInterruption.blocked()), complete, true, timedOutBudget) }
         val untrusted = failed(DeviceFailures.untrusted)
         val refused = listOf(true, false).map { countable ->
             policy.decide(untrusted, complete, countable, refusedBudget)
@@ -303,9 +312,10 @@ class RetryPolicyTest {
 
         // Then: the nine waits take 45.75 s at the least and just under 91.5 s at the most; an expired token is
         // retried once at once, uncounted, then counts in the Complete's count, waiting 0.375 s; clock skew is retried
-        // twice at once, then fails as access denied (D42); uncountable failures never count or fail (D43); a refused
-        // certificate fails it at once with its text, counting nothing, as Swift's completeDecision fails a permanent
-        // failure
+        // twice at once, then fails as access denied (D42); uncountable failures never count or fail (D43), request
+        // timeouts among them, which Swift's completeDecision counts, and a block's cut sends the Complete again at
+        // once, its budget untouched (gate 0c); a refused certificate fails it at once with its text, counting
+        // nothing, as Swift's completeDecision fails a permanent failure
         least.sumOf { it.delay()!! } shouldBe 45 * second + 3 * second / 4
         most.sumOf { it.delay()!! } shouldBeLessThan 91 * second + second / 2
         expired[0] shouldBe RetryDecision.RetryNow
@@ -315,6 +325,9 @@ class RetryPolicyTest {
         freeBudget shouldBe RetryBudget(transient = 1, expiredCredentialsRetried = true, clockSkewRetries = 2)
         uncounted.forEach { (it as RetryDecision.RetryAfter).counted shouldBe false }
         uncountedBudget shouldBe RetryBudget(uncounted = 50)
+        timedOut.forEach { (it as RetryDecision.RetryAfter).counted shouldBe false }
+        cut.forEach { it shouldBe RetryDecision.RetryNow }
+        timedOutBudget shouldBe RetryBudget(uncounted = 50)
         refused.forEach {
             it.shouldBeInstanceOf<RetryDecision.Fail>().error.message shouldBe
                 "The server's TLS certificate could not be trusted."
@@ -374,6 +387,74 @@ class RetryPolicyTest {
         (least + most).forEach { (it as RetryDecision.RetryAfter).counted shouldBe false }
         leastBudget shouldBe RetryBudget(uncounted = 50)
         mostBudget shouldBe RetryBudget(uncounted = 50)
+    }
+
+    @Test
+    fun `a request timeout counts only when its attempt was countable, else it never fails`() {
+        // Given: S3's 400 RequestTimeout, as the devices got it at a thaw (spike S8), and a 408 with no code, as S3 or
+        // a proxy before it sends one
+        listOf(requestTimeout() to 400, s3Failure(408) to 408).forEach { (thrown, status) ->
+            withClue(status) {
+                val budget = RetryBudget()
+                val timedOut = failed(thrown)
+
+                // When: 50 attempts get it without being countable, then four that are
+                val uncounted = List(50) { policy.decide(timedOut, budget, countable = false) }
+                val counted = List(4) { policy.decide(timedOut, budget, countable = true) }
+
+                // Then: it takes the no-response rule (spikes S8, S6): the uncounted ones back off three quarters of
+                // bounds doubling from 0.5 s at a jitter of one half, and never fail; the counted ones spend the
+                // transient tier, and the fourth fails with the mapper's service error, which calls it temporary
+                RetryPolicy.classify(timedOut) shouldBe RetryClass.REQUEST_TIMEOUT
+                uncounted.forEach { (it as RetryDecision.RetryAfter).counted shouldBe false }
+                uncounted.take(3).map { it.delay() } shouldContainExactly
+                    listOf(0.375, 0.75, 1.5).map { (it * second).toLong() }
+                budget.uncounted shouldBe 50
+                counted.take(3).map { it.delay() } shouldContainExactly listOf(second / 4, second / 2, second)
+                val error = counted[3].shouldBeInstanceOf<RetryDecision.Fail>().error
+                error.shouldBeInstanceOf<AmplifyS3ServiceException>().statusCode shouldBe status
+                error.message.orEmpty().startsWith("S3 could not complete the request.") shouldBe true
+                error.recoverySuggestion shouldBe "This is usually temporary. Retry the operation later."
+            }
+        }
+    }
+
+    @Test
+    fun `an interruption never counts, whatever its attempt's countability`() {
+        // Given: attempts the engine cut short: an upload machine's, at a stall of an attempt the gate changed under,
+        // and the coordinator's, once the network had been blocked for 2 s, one while the provider had failed in it
+        val stalled = failed(AttemptInterruption.stalled())
+        val blocked = listOf(
+            failed(AttemptInterruption.blocked()),
+            failed(AttemptInterruption.blocked(), providerFailure = IllegalStateException("The user is signed out."))
+        )
+
+        // When: 50 attempts stall so, each reported countable
+        val budget = RetryBudget()
+        val decisions = List(50) { policy.decide(stalled, budget, countable = true) }
+
+        // Then: none counts or fails: each backs off as an uncounted failure with no response does (spike S6)
+        RetryPolicy.classify(stalled) shouldBe RetryClass.INTERRUPTION
+        decisions.forEach { (it as RetryDecision.RetryAfter).counted shouldBe false }
+        decisions.take(3).map { it.delay() } shouldContainExactly
+            listOf(0.375, 0.75, 1.5).map { (it * second).toLong() }
+        budget shouldBe RetryBudget(uncounted = 50)
+
+        blocked.forEachIndexed { index, interruption ->
+            withClue(index) {
+                // When: 50 attempts of a request that has failed before are cut short by a block, each reported
+                // countable
+                val spent = RetryBudget(transient = 2, uncounted = 6)
+                val cut = List(50) { policy.decide(interruption, spent, countable = true) }
+
+                // Then: none counts or fails, the provider's failure no more than the attempt's countability: each
+                // starts the request again at once, its budget untouched, as the closed gate holds the next attempt
+                // until it reopens, when a backoff timed from the cut could still have seconds to run
+                RetryPolicy.classify(interruption) shouldBe RetryClass.INTERRUPTION
+                cut.forEach { it shouldBe RetryDecision.RetryNow }
+                spent shouldBe RetryBudget(transient = 2, uncounted = 6)
+            }
+        }
     }
 
     @Test

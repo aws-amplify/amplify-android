@@ -14,6 +14,9 @@
  */
 package com.amplifyframework.storage.s3.client
 
+import android.app.ActivityManager
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import androidx.work.ExistingWorkPolicy.REPLACE
 import androidx.work.WorkInfo
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
@@ -26,6 +29,7 @@ import com.amplifyframework.storage.s3.client.internal.policy.RunGate
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
 import com.amplifyframework.storage.s3.client.internal.store.StoreMode
+import com.amplifyframework.storage.s3.client.internal.transport.DeviceCeiling
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.support.ETAG_1
 import com.amplifyframework.storage.s3.client.support.EngineHarness
@@ -45,6 +49,7 @@ import com.amplifyframework.testutils.assertions.shouldBeSuccess
 import io.kotest.assertions.withClue
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldHaveSize
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.util.concurrent.atomic.AtomicInteger
@@ -59,12 +64,13 @@ import org.junit.Test
 import org.junit.rules.Timeout
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 
 /**
  * downloadData through the client, as Swift's DownloadDataTests test it, on the engine harness's runtime: a fake
  * transport and virtual time behind a real AmplifyS3Client. The request each download sends, where it runs, its value,
- * its check order, what it never writes, and when it wants the hold. Building the client reads `android.os.Build`,
- * hence Robolectric.
+ * its check order, the device's ceiling, what it never writes, and when it wants the hold. Building the client reads
+ * `android.os.Build`, hence Robolectric.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -384,6 +390,47 @@ class DownloadDataTest {
         result.item.path shouldBe "private/us-east-1:abcd/photo.jpg"
         result.data shouldBe bytes
     }
+
+    @Test
+    fun `a download past the device's ceiling, an eighth of its RAM here, fails with validation`() =
+        engineTest { engine ->
+            // Given: a device whose ActivityManager gives 8,000 bytes of RAM, for a ceiling of 1,000 bytes, below half
+            // this JVM's heap, which the process reads afresh at its first download's allocation; and S3's 200s for
+            // objects of 1,000 and 1,001 bytes
+            val app = ApplicationProvider.getApplicationContext<Context>()
+            val activities = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            shadowOf(activities).setMemoryInfo(ActivityManager.MemoryInfo().apply { totalMem = 8_000 })
+            val previous = DeviceCeiling.replaceProcessCeilingForTests(null)
+            try {
+                val client = engine.client()
+                engine.transport.script(
+                    GET,
+                    serves(wholeObject(1_000), objectBytes(1_000)),
+                    serves(wholeObject(1_001), objectBytes(1_001))
+                )
+
+                // When: the first download is made, then run, then the second
+                val first = client.downloadData(S3Path.fromString("public/a.bin"))
+                val readAtCall = DeviceCeiling.replaceProcessCeilingForTests(null)
+                val fits = first.result()
+                val past = client.downloadData(S3Path.fromString("public/b.bin")).result()
+
+                // Then: the call read no ceiling, which its run then did; the object at the ceiling downloaded; the
+                // one past it failed at its response with the ceiling's validation error, pointing to downloadFile,
+                // with no cause; one GetObject each
+                readAtCall.shouldBeNull()
+                fits.shouldBeSuccess().data.data shouldBe objectBytes(1_000)
+                val error = past.shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3ValidationException>()
+                error.message shouldBe "The download is 1001 bytes, more than the 1000 bytes of memory one download " +
+                    "may use in this app."
+                error.recoverySuggestion shouldBe "Use downloadFile for an object this large, or download a smaller " +
+                    "bytesRange of it."
+                error.cause.shouldBeNull()
+                engine.transport.gets.size shouldBe 2
+            } finally {
+                DeviceCeiling.replaceProcessCeilingForTests(previous)
+            }
+        }
 
     @Test
     fun `a download is never persisted, so it writes nothing and opens no store, finished or paused`() =

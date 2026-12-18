@@ -21,6 +21,7 @@ import com.amplifyframework.storage.s3.client.S3TransferState.IN_PROGRESS
 import com.amplifyframework.storage.s3.client.S3TransferState.PAUSED
 import com.amplifyframework.storage.s3.client.S3TransferState.WAITING
 import com.amplifyframework.storage.s3.client.internal.machines.firstByte
+import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
 import com.amplifyframework.storage.s3.client.support.Answer
 import com.amplifyframework.storage.s3.client.support.ETAG_1
 import com.amplifyframework.storage.s3.client.support.ETAG_2
@@ -68,7 +69,8 @@ import org.junit.rules.Timeout
  * downloadData's pauses, resumes and restarts on a fake transport and virtual time, as Swift's DownloadDataResumeTests
  * test theirs (§5.13, §5.14): a resume continues from the bytes kept, pinned to the first 2xx's ETag, or with every
  * byte kept asks for none; a changed object, a 416 and a response that isn't the transfer's bytes each restart as the
- * plan says; and no two attempts of one download write at once (G10), checked at every GetObject's start.
+ * plan says; a closed gate leaves a GetObject running, and a block's cut asks for the rest at the reopening (§5.8); and
+ * no two attempts of one download write at once (G10), checked at every GetObject's start.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 class DownloadDataResumeTest {
@@ -527,6 +529,78 @@ class DownloadDataResumeTest {
         }
 
     @Test
+    fun `a network lost under a running download leaves its GetObject running, and its 2xx completes it`() =
+        engineTest { engine ->
+            // Given: a download of a 1,000-byte object whose GetObject holds after 500 bytes
+            val object1000 = objectBytes(1_000)
+            val rest = CompletableDeferred<Unit>()
+            engine.transport.gets(servesHeld(wholeObject(1_000), object1000, before = 500, gate = rest))
+            val download = engine.submitDownload()
+            runCurrent()
+
+            // When: the default network is lost, which closes the run gate under the GetObject, for a minute; then the
+            // rest of the body arrives
+            engine.coordinator.network(NetworkState(available = false, validated = false, blocked = false, epoch = 1))
+            advanceTimeBy(60.seconds)
+            runCurrent()
+            val meanwhile = download.handle.snapshot
+            rest.complete(Unit)
+            val result = download.operation.result().shouldBeSuccess().data
+
+            // Then: the GetObject ran on, as a lost network cancels nothing in flight; only a block lasting 2 s cuts
+            // one (§5.8 rule 2, gate 0c). The download showed its bytes in progress meanwhile, and its 2xx completed
+            // it, with no other request
+            meanwhile shouldBe S3TransferProgress(500, 1_000, IN_PROGRESS)
+            engine.transport.calls.single().cancelled shouldBe false
+            result.data shouldBe object1000
+        }
+
+    @Test
+    fun `a block that lasts 2 s cuts a download short, uncounted, and it asks for the rest once the block ends`() =
+        engineTest { engine ->
+            // Given: a download of a 1,000-byte object whose first GetObject holds after 500 bytes
+            val object1000 = objectBytes(1_000)
+            engine.transport.gets(
+                servesHeld(wholeObject(1_000), object1000, before = 500),
+                serves(partialObject(500, 999, 1_000), object1000.copyOfRange(500, 1_000))
+            )
+            val download = engine.submitDownload()
+            runCurrent()
+
+            // When: the network is blocked, as Data Saver blocks it in the background, and stays so for 2 s
+            engine.coordinator.network(NetworkState(available = true, validated = true, blocked = true, epoch = 1))
+            runCurrent()
+            advanceTimeBy(1_999.milliseconds)
+            runCurrent()
+            val beforeCut = download.handle.snapshot
+            val cancelledBeforeCut = engine.transport.calls.single().cancelled
+            advanceTimeBy(1.milliseconds)
+            runCurrent()
+
+            // Then: the cut stopped the GetObject at 2 s, not before, and the download waits behind the closed gate with
+            // the 500 bytes it had, sending nothing more for a minute; the cut is no failure with no response, so none
+            // is logged
+            beforeCut shouldBe S3TransferProgress(500, 1_000, IN_PROGRESS)
+            cancelledBeforeCut shouldBe false
+            engine.transport.calls.single().cancelled shouldBe true
+            download.handle.snapshot shouldBe S3TransferProgress(500, 1_000, WAITING)
+            advanceTimeBy(60.seconds)
+            runCurrent()
+            engine.transport.gets.size shouldBe 1
+            engine.logger.messages.count { (_, message) -> "got no response" in message } shouldBe 0
+
+            // When: the block ends
+            engine.coordinator.network(NetworkState(available = true, validated = true, blocked = false, epoch = 1))
+            val result = download.operation.result().shouldBeSuccess().data
+
+            // Then: the next attempt asked for bytes=500- with If-Match on the pin, alone, and the data is the object
+            engine.transport.gets.map { it.range to it.ifMatch } shouldBe
+                listOf(null to null, S3ByteRange.From(500) to ETAG_1)
+            result.data shouldBe object1000
+            alone shouldBe listOf(true, true)
+        }
+
+    @Test
     fun `a pause after the body arrived is a no-op, its 2xx taken`() = engineTest { engine ->
         // Given: a download whose GetObject, once stopped, still returns its 2xx, as one stopped while the SDK closes
         // its response does (T7)
@@ -558,6 +632,43 @@ class DownloadDataResumeTest {
         result.data shouldBe object1000
         download.handle.state shouldBe COMPLETED
         engine.transport.gets.size shouldBe 1
+    }
+
+    @Test
+    fun `an OutOfMemoryError as a paused attempt stops keeps its bytes for the resume`() = engineTest { engine ->
+        // Given: a download of a 1,000-byte object, into a sink whose arrays the test sees, whose first attempt holds
+        // after 500 bytes and, once stopped, runs out of memory, as a buffer its close allocates might; then the rest
+        val object1000 = objectBytes(1_000)
+        val held = servesHeld(wholeObject(1_000), object1000, before = 500)
+        engine.transport.gets(
+            {
+                try {
+                    held()
+                } catch (e: CancellationException) {
+                    throw OutOfMemoryError("Failed to allocate a 8208 byte allocation with 0 free bytes")
+                }
+            },
+            serves(partialObject(500, 999, 1_000), object1000.copyOfRange(500, 1_000))
+        )
+        val recording = RecordingSink()
+        val download = engine.submitDownload(sink = recording.sink)
+        advanceUntilIdle()
+
+        // When: it is paused, so its attempt stops and fails so, then resumed
+        download.operation.pause()
+        advanceUntilIdle()
+        val paused = download.handle.snapshot
+        download.operation.resume()
+        val result = download.operation.result().shouldBeSuccess().data
+
+        // Then: paused at 500 of 1,000, the stopped attempt's failure, whatever its class, ending nothing, and the
+        // sink kept its bytes: the resume asked for the rest with If-Match, alone, and wrote it on in the one array
+        paused shouldBe S3TransferProgress(500, 1_000, PAUSED)
+        engine.transport.gets.map { it.range } shouldBe listOf(null, S3ByteRange.From(500))
+        engine.transport.gets.map { it.ifMatch } shouldBe listOf(null, ETAG_1)
+        result.data shouldBe object1000
+        recording.arrays.map { it.size } shouldBe listOf(1_000)
+        alone shouldBe listOf(true, true)
     }
 
     @Test

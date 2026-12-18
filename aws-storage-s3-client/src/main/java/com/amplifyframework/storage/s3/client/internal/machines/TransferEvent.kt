@@ -18,6 +18,7 @@ import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
+import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.transport.CompleteOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.HeadOutcome
@@ -86,17 +87,20 @@ internal sealed interface TransferEvent {
     data class Progress(val tag: AttemptTag, val bytes: Long) : TransferEvent
 
     /**
-     * An attempt ended. [countable] says whether a failure with no response may spend the request's budget: never for
-     * an attempt the machine stopped, and otherwise only for one that ran wholly visible on a usable network, with
-     * neither epoch changed (G2). A failure with an S3 response counts by its class whatever it says.
+     * An attempt ended. [countable] says whether a failure with no response, or a request timeout, may spend the
+     * request's budget: never for an attempt the machine stopped or the coordinator cut short, and otherwise only for
+     * one that ran wholly visible on a usable network, with neither epoch changed (G2). Any other failure with an S3
+     * response counts by its class whatever it says.
      */
     data class AttemptEnded(val tag: AttemptTag, val outcome: AttemptOutcome, val countable: Boolean) : TransferEvent
 
     /**
      * The sink is durable for attempt [tag] up to [bytes], those asked, or fewer that a partial file something cut
-     * still holds; the record write follows.
+     * still holds, or none, as [unopenable], for one there that the app may no longer open, its fsync the first to
+     * open it (spike S13, 2b), which an empty object's 0 bytes couldn't tell apart from every byte; the record write
+     * follows.
      */
-    data class Checkpointed(val tag: AttemptTag, val bytes: Long) : TransferEvent
+    data class Checkpointed(val tag: AttemptTag, val bytes: Long, val unopenable: Boolean = false) : TransferEvent
 
     /** The partial file could not be made durable for attempt [tag]. */
     data class CheckpointFailed(val tag: AttemptTag, val error: AmplifyS3Exception) : TransferEvent
@@ -112,6 +116,15 @@ internal sealed interface TransferEvent {
 
     /** The write it asked to confirm, for [reason], is done: saved, or failed, which leaves the transfer unsaved. */
     data class Saved(val reason: WriteReason) : TransferEvent
+
+    /**
+     * The run gate changed under the transfer's attempts in flight that its machine hasn't stopped, those a block cut
+     * short included, as [change] says (§5.8): none of them runs wholly with the gate open and no epoch change any
+     * more. An upload gives it to its watchdog, so a stall of such an attempt is an uncounted interruption, never a
+     * failure, and a reopening re-arms a watchdog the closure held (§5.19, spike S6). A machine with no watchdog
+     * ignores it.
+     */
+    data class GateChanged(val change: GateChange) : TransferEvent
 
     /** [TransferMachine.deadline] has passed. */
     data object Due : TransferEvent
@@ -148,11 +161,14 @@ internal sealed interface AttemptOutcome {
 
     /**
      * The request failed: [error] is the transport's, as thrown, for the retry policy to classify, except that a
-     * `CancellationException` the coordinator didn't cause comes as a [ForeignCancellation], a download sink that
-     * couldn't be cut before the request as an `AmplifyS3LocalFileException`, a local file's failure (§5.7 step 7), and
-     * a partial file holding fewer than the bytes kept, found before the request, as a [PartialFileShortened].
+     * `CancellationException` the coordinator didn't cause comes as a [ForeignCancellation]; a download sink that
+     * couldn't be opened or cut before the request as an `AmplifyS3LocalFileException`, a local file's failure (§5.7
+     * step 7), a partial name its folder refuses included; a partial file found before the request holding fewer than
+     * the bytes kept as a [PartialFileShortened], and one there that the app may no longer open as a
+     * [PartialFileUnopenable] (spike S13); downloadData's `OutOfMemoryError` while its sink has an array as the sink's
+     * `AmplifyS3ValidationException` (gate S15); and an attempt the coordinator cut short as an [AttemptInterruption].
      * [providerFailure] is what the client's credentials provider threw in the attempt's last call of it, if that
-     * failed, which the policy blames first (D6).
+     * failed, which the policy blames first (D6); never beside that `OutOfMemoryError`, the provider's included.
      */
     data class Failed(val error: Throwable, val providerFailure: Throwable? = null) : AttemptOutcome
 
@@ -168,3 +184,29 @@ internal sealed interface AttemptOutcome {
  */
 internal class ForeignCancellation(cause: CancellationException?) :
     Exception("The request was cancelled unexpectedly.", cause)
+
+/**
+ * An attempt the engine cut short, never counted, whatever its attempt's countability, and never given to the app
+ * (§5.8, §5.19, spike S6): the coordinator's, once the default network has been blocked for 2 s without a break, or an
+ * upload machine's, at a stall of an attempt the run gate changed under.
+ */
+internal class AttemptInterruption private constructor(
+    message: String,
+    /**
+     * Whether the retry policy backs the request off, as an uncounted failure with no response, or starts it again at
+     * once, its budget untouched: a stall's backs off; a block's doesn't, as the closed gate holds the next attempt
+     * until it reopens.
+     */
+    val backsOff: Boolean
+) : Exception(message) {
+    companion object {
+        /** The coordinator's, for an attempt in flight once the network has been blocked for 2 s. */
+        fun blocked() = AttemptInterruption(
+            "The network was blocked for 2 s, so the attempt was stopped.",
+            backsOff = false
+        )
+
+        /** An upload machine's, for its attempt that stalled after the run gate changed under it. */
+        fun stalled() = AttemptInterruption("The attempt stalled after the run gate changed under it.", backsOff = true)
+    }
+}
