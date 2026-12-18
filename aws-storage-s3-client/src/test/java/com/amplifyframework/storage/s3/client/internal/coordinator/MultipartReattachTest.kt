@@ -15,15 +15,21 @@
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
 import com.amplifyframework.foundation.result.Result
+import com.amplifyframework.storage.s3.client.AmplifyS3AccessDeniedException
 import com.amplifyframework.storage.s3.client.AmplifyS3CancelledException
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3NotFoundException
 import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.S3Item
+import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3ServerSideEncryption
+import com.amplifyframework.storage.s3.client.S3Transfer
+import com.amplifyframework.storage.s3.client.S3TransferState
+import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.machines.PartPlan
 import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
@@ -76,9 +82,14 @@ import com.amplifyframework.storage.s3.client.support.savedUploadData
 import com.amplifyframework.storage.s3.client.support.sparseFile
 import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.storage.s3.client.support.throwing
+import com.amplifyframework.storage.s3.client.support.waitsFor
+import com.amplifyframework.testutils.assertions.shouldBeFailure
+import com.amplifyframework.testutils.assertions.shouldBeSuccess
 import io.kotest.assertions.withClue
 import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.maps.shouldBeEmpty
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldStartWith
@@ -89,6 +100,7 @@ import java.nio.file.Files
 import java.nio.file.attribute.FileTime
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -104,8 +116,9 @@ import org.junit.rules.Timeout
  * JVM's file inspector (§5.17 step 4): ListParts checks its parts once a client's context binds it, a ListParts that
  * may pass is sent again until S3 answers, and HeadObject tells whether an upload S3 no longer has completed. Swift's
  * MultipartReattachTests ported by name where they port, without a link to an earlier launch's tasks, which Android
- * never has (D50), and with a list's hand-out left to listTransfers (PR 29): a result is one the coordinator keeps for
- * it. Each upload is of a sparse file of three parts, 5 MiB, 5 MiB and 100 bytes, as upload `mpu-1`.
+ * never has (D50): a result is one the coordinator keeps for listTransfers, or, where a test lists as Swift's does, its
+ * listed operation's, and a rebuilt upload that ends with no handle is handed out once while its abort runs. Each
+ * upload is of a sparse file of three parts, 5 MiB, 5 MiB and 100 bytes, as upload `mpu-1`.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class MultipartReattachTest {
@@ -148,6 +161,11 @@ class MultipartReattachTest {
     private fun TransferOutcome?.error(): AmplifyS3Exception = (this as Result.Failure).error
 
     private fun FakeTransport.operations() = calls.map { it.operation }
+
+    private suspend fun EngineHarness.list(context: ServiceContext = this.context) = coordinator.listTransfers(context)
+
+    private fun S3Transfer.upload(): S3Operation<S3UploadResult> =
+        kind.shouldBeInstanceOf<S3Transfer.Kind.Upload>().operation
 
     // MARK: ListParts
 
@@ -303,54 +321,64 @@ class MultipartReattachTest {
     }
 
     /**
-     * A paused multipart upload is checked, stays paused, and resumes with the part S3 lacks (Swift's
+     * A paused multipart upload is checked, stays paused, and resumes with the part S3 lacks: a list shows it as an
+     * upload, paused, with its key and file, and its listed operation resumes it (Swift's
      * testAPausedMultipartUploadStaysPausedAndResumes).
      *
      * - Given: an upload saved paused with parts 1 and 2 stored, whose S3 lists both
      * - When:
-     *    - a client registers and the bucket warms up, then the upload is resumed
+     *    - a client lists the transfers, then the upload is resumed with the listed operation
      * - Then:
-     *    - after one ListParts it writes and sends nothing more and isn't runnable; the resume saves it, sends part 3
-     *      alone, and it completes with the file's size
+     *    - it was listed alone, an upload of its key and file, paused; after one ListParts it wrote and sent nothing
+     *      more and wasn't runnable; the resume saved it, sent part 3 alone, and its result has the file's size
      */
     @Test
     fun `a paused multipart upload is checked, stays paused, and resumes with the part S3 lacks`() =
         engineTest { engine ->
             // Given
-            engine.store.seed(savedMultipartUpload(video(), status = TransferStatus.PAUSED))
+            val local = video()
+            engine.store.seed(savedMultipartUpload(local, status = TransferStatus.PAUSED))
             engine.store.seedParts(savedPart(1, "\"etag-1\""), savedPart(2, "\"etag-2\""))
             engine.transport.script(LIST_PARTS, page(1 to "\"etag-1\"", 2 to "\"etag-2\""))
             engine.transport.script(UPLOAD_PART, partUploaded)
             engine.transport.script(COMPLETE, completed())
-            engine.register(engine.context)
 
             // When
-            engine.coordinator.warmStart()
+            val listed = engine.list().shouldBeSuccess().data
             advanceUntilIdle()
+            val operation = listed.single().upload()
+            val stateWhilePaused = operation.state
             val whilePaused = engine.transport.operations()
             val writesWhilePaused = engine.store.writes
             val runnable = engine.coordinator.snapshot().holdRunnable
-            engine.coordinator.control.send(id, TransferCommand.RESUME)
-            advanceUntilIdle()
+            operation.resume()
+            val result = operation.result()
 
             // Then
+            listed.single().run {
+                transferId shouldBe id.value
+                path shouldBe SAVED_UPLOAD_KEY
+                localFile shouldBe local
+            }
+            stateWhilePaused shouldBe S3TransferState.PAUSED
             whilePaused shouldBe listOf(LIST_PARTS)
             writesWhilePaused.shouldBeEmpty()
             runnable shouldBe 0
             engine.store.writes.first() shouldBe "upsert upload-1 6 waiting"
             engine.transport.callsOf(UPLOAD_PART).map { it.part.partNumber } shouldBe listOf(3)
-            engine.kept().item().size shouldBe FILE_SIZE
+            result.shouldBeSuccess().data.item.size shouldBe FILE_SIZE
         }
 
     /**
-     * A paused multipart upload whose parts S3 all has completes as it is checked, with no resume (Swift's
-     * testAPausedMultipartUploadWhosePartsS3AllHasCompletes).
+     * A paused multipart upload whose parts S3 all has completes as it is checked, with no resume: listed paused, its
+     * listed operation gets the result (Swift's testAPausedMultipartUploadWhosePartsS3AllHasCompletes).
      *
      * - Given: an upload saved paused with its three parts stored, whose S3 lists all three
      * - When:
-     *    - a client registers and the bucket warms up
+     *    - a client lists the transfers
      * - Then:
-     *    - ListParts, then the Complete, naming the three, and the upload completes; no part is sent
+     *    - ListParts, then the Complete, naming the three, and the listed operation's result is the upload's object; no
+     *      part is sent
      */
     @Test
     fun `a paused multipart upload whose parts S3 all has completes`() = engineTest { engine ->
@@ -359,15 +387,13 @@ class MultipartReattachTest {
         engine.store.seedParts(*(1..3).map { savedPart(it, "\"etag-$it\"", size = sizeOf(it)) }.toTypedArray())
         engine.transport.script(LIST_PARTS, everyPart())
         engine.transport.script(COMPLETE, completed())
-        engine.register(engine.context)
 
         // When
-        engine.coordinator.warmStart()
-        advanceUntilIdle()
+        val listed = engine.list().shouldBeSuccess().data
 
         // Then
+        listed.single().upload().result().shouldBeSuccess().data.item.eTag shouldBe "\"etag-mpu\""
         engine.transport.operations() shouldBe listOf(LIST_PARTS, COMPLETE)
-        engine.kept().item().eTag shouldBe "\"etag-mpu\""
     }
 
     // MARK: An upload S3 no longer has
@@ -700,35 +726,36 @@ class MultipartReattachTest {
      *
      * - Given: an upload saved paused with a part size and no upload ID, listed by a client that is then closed
      * - When:
-     *    - it is resumed, which needs a context for the Create, and then cancelled
+     *    - it is resumed through the listed operation, which needs a context for the Create, and then cancelled
      * - Then:
-     *    - after the resume it has no context and isn't runnable; after the cancel its result is the cancel, its record
-     *      is saved cancelled with no upload ID, no abort waits, the client lent it no user, and S3 got no call
+     *    - after the resume it has no context and isn't runnable; after the cancel the operation's result is the
+     *      cancel, its record is saved cancelled with no upload ID, no abort waits, the client lent it no user, and S3
+     *      got no call
      */
     @Test
     fun `a cancel while the Create waits for a context ends the upload`() = engineTest { engine ->
         // Given
         engine.store.seed(savedMultipartUpload(video(), status = TransferStatus.PAUSED, uploadId = null))
         val client = testContext()
-        engine.coordinator.awaitReattach(client).shouldBeInstanceOf<Reattach.Done>()
+        val operation = engine.list(client).shouldBeSuccess().data.single().upload()
         client.close()
 
         // When
-        engine.coordinator.control.send(id, TransferCommand.RESUME)
+        operation.resume()
         advanceUntilIdle()
         val resumed = engine.coordinator.snapshot()
-        engine.coordinator.control.send(id, TransferCommand.CANCEL)
+        operation.cancel()
         advanceUntilIdle()
 
         // Then
         resumed.transferContexts[id].shouldBeNull()
         resumed.holdRunnable shouldBe 0
-        engine.kept().error().shouldBeInstanceOf<AmplifyS3CancelledException>()
         engine.store.writes shouldBe listOf("upsert upload-1 4 cancelled")
         engine.store.stored.single().record.uploadId.shouldBeNull()
         engine.coordinator.snapshot().abortsAwaitingContext.shouldBeEmpty()
         client.userCount shouldBe 0
         engine.transport.calls.shouldBeEmpty()
+        operation.result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
     }
 
     // MARK: With no client's context
@@ -736,18 +763,19 @@ class MultipartReattachTest {
     /**
      * A rebuilt upload that ends while no client's context is bound or registered keeps its abort, which waits for a
      * context once the upload has finished, and is sent once a client registers, on its own budget; its kept record
-     * then loses its upload ID, undelivered (Swift's testAnAbortWaitsForAContextOnceTheUploadHasFinished, here ended by
-     * a cancel, as no task survives to fail it).
+     * then loses its upload ID, undelivered, and the result is then listed once (Swift's
+     * testAnAbortWaitsForAContextOnceTheUploadHasFinished, here ended by a cancel, as no task survives to fail it).
      *
      * - Given: an upload saved in progress as `mpu-1`, on a coordinator no client is bound to; S3 failing the first
      *   abort with a 500; retries drawn at one half
      * - When:
-     *    - the bucket warms up, the upload is cancelled, a client registers, and the clock passes the abort's backoff
+     *    - the bucket warms up, the upload is cancelled, a client registers, the clock passes the abort's backoff, and
+     *      the transfers are listed twice
      * - Then:
      *    - before the client, its record is saved cancelled with the upload ID, the abort of `mpu-1` waits for a
      *      context, and S3 got no call; then the abort is sent with the client's context, again 0.25 s later, and
      *      clears; the record is rewritten without the upload ID, undelivered; the cancel is kept, and the client's
-     *      users are all given back
+     *      users are all given back; only the first list has the upload, cancelled, and its record then goes
      */
     @Test
     fun `an abort waits for a context once the upload has finished`() =
@@ -790,6 +818,12 @@ class MultipartReattachTest {
             after.abortsInFlight.shouldBeEmpty()
             engine.kept().error().shouldBeInstanceOf<AmplifyS3CancelledException>()
             engine.context.userCount shouldBe users
+            val listed = engine.list().shouldBeSuccess().data
+            listed.map { it.transferId } shouldBe listOf(id.value)
+            listed.single().upload().result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
+            engine.list().shouldBeSuccess().data.shouldBeEmpty()
+            advanceUntilIdle()
+            engine.store.writes.last() shouldBe "delete upload-1"
         }
 
     /**
@@ -946,6 +980,141 @@ class MultipartReattachTest {
                 engine.kept(second).item().eTag shouldBe "\"etag-mpu\""
                 engine.context.userCount shouldBe users
             }
+        }
+
+    // MARK: Listed while its abort runs
+
+    /**
+     * A rebuilt upload that fails with no handle, as no list had made it one, is listed once while its abort is in
+     * flight: its first listing makes its handle, finished at once with the failure, and the hand-out marks its record
+     * delivered with its upload ID; once the abort clears the record goes (Swift's handOutWhileAborting, and
+     * ListTransfersTests' testAFailedUploadIsListedOnceWhileItsAbortIsInFlight for an upload an earlier process saved).
+     *
+     * - Given: an upload saved in progress as `mpu-1` with parts 1 and 2 stored, whose S3 lists both, refuses part 3
+     *   with a 403 AccessDenied and holds the abort; a client registered
+     * - When:
+     *    - the bucket warms up, so the upload fails with no handle and sends its abort; the transfers are listed twice
+     *      while S3 holds the abort, then the abort goes through, and they are listed again
+     * - Then:
+     *    - before the lists its failure was kept and `mpu-1`'s abort in flight; the first list has it alone, an upload of
+     *      its file, failed with AccessDenied, and its record is then saved delivered with `mpu-1`; the second list is
+     *      empty; once the abort clears the record is deleted, nothing is kept, and the last list is empty
+     */
+    @Test
+    fun `a rebuilt upload that fails is listed once while its abort is in flight`() = engineTest { engine ->
+        // Given
+        val local = video()
+        engine.store.seed(savedMultipartUpload(local))
+        engine.store.seedParts(savedPart(1, "\"etag-1\""), savedPart(2, "\"etag-2\""))
+        engine.transport.script(LIST_PARTS, page(1 to "\"etag-1\"", 2 to "\"etag-2\""))
+        engine.transport.script(UPLOAD_PART, throwing(s3Failure(403, "AccessDenied")))
+        val abort = CompletableDeferred<Unit>()
+        engine.transport.script(ABORT, waitsFor(abort, aborted))
+        engine.register(engine.context)
+
+        // When
+        engine.coordinator.warmStart()
+        advanceUntilIdle()
+        val beforeTheLists = engine.coordinator.snapshot()
+        val listed = engine.list().shouldBeSuccess().data
+        val error = listed.single().upload().result().shouldBeFailure().error
+        advanceUntilIdle()
+        val marked = engine.store.stored.single().record
+        val whileAborting = engine.list().shouldBeSuccess().data
+        abort.complete(Unit)
+        advanceUntilIdle()
+
+        // Then
+        beforeTheLists.keptResults[id].error().shouldBeInstanceOf<AmplifyS3AccessDeniedException>()
+        beforeTheLists.abortsInFlight shouldBe setOf("mpu-1")
+        listed.single().run {
+            transferId shouldBe id.value
+            localFile shouldBe local
+            upload().state shouldBe S3TransferState.FAILED
+        }
+        error.shouldBeInstanceOf<AmplifyS3AccessDeniedException>()
+        marked.run {
+            status shouldBe TransferStatus.FAILED
+            delivered.shouldBeTrue()
+            uploadId shouldBe "mpu-1"
+        }
+        whileAborting.shouldBeEmpty()
+        engine.store.writes.last() shouldBe "delete upload-1"
+        engine.coordinator.snapshot().run {
+            transfers.shouldBeEmpty()
+            keptResults.shouldBeEmpty()
+            untakenResults.shouldBeEmpty()
+        }
+        engine.list().shouldBeSuccess().data.shouldBeEmpty()
+    }
+
+    /**
+     * A rebuilt upload cancelled before any client of its bucket, so that its abort waits for a context, is listed
+     * once while that abort runs: the call's bind sends the abort with the call's context, and its list hands the
+     * cancel out, marking the record delivered with its upload ID. Once the policy gives up on the abort, the record
+     * stays so for startup cleanup's abort, and the coordinator lets the upload go, as Swift's closeRecord settles a
+     * delivered one whose abort failed (Swift's handOutWhileAborting).
+     *
+     * - Given: an upload saved in progress as `mpu-1`, on a coordinator no client is bound to, cancelled, so its abort
+     *   waits for a context; S3 holding the first abort, then failing each try with a 500; retries drawn at one half
+     * - When:
+     *    - a client lists the transfers, the held abort is let through, the clock passes every retry, and the client
+     *      lists them again
+     * - Then:
+     *    - the list has the upload alone, cancelled, while the abort it sent with the client's context was in flight,
+     *      and its record was saved delivered with `mpu-1`; four aborts were sent, after which the record is still
+     *      cancelled and delivered with `mpu-1`; nothing is kept or aborting, the client's users all went back, and the
+     *      second list is empty
+     */
+    @Test
+    fun `a rebuilt upload whose abort its list's bind sends is listed once, then kept delivered as the abort fails`() =
+        engineTest(random = fixedRandom(0.5)) { engine ->
+            // Given
+            engine.store.seed(savedMultipartUpload(video()))
+            val held = CompletableDeferred<Unit>()
+            val failure = throwing(s3Failure(500, "InternalError"))
+            engine.transport.script(ABORT, waitsFor(held, failure), failure, failure, failure)
+            engine.coordinator.warmStart()
+            advanceUntilIdle()
+            engine.coordinator.control.send(id, TransferCommand.CANCEL)
+            advanceUntilIdle()
+            val waiting = engine.coordinator.snapshot().abortsAwaitingContext
+
+            // When
+            val client = testContext()
+            val listed = engine.list(client).shouldBeSuccess().data
+            val whileListed = engine.coordinator.snapshot()
+            runCurrent()
+            val marked = engine.store.stored.single().record
+            held.complete(Unit)
+            advanceUntilIdle()
+            val again = engine.list(client).shouldBeSuccess().data
+
+            // Then
+            waiting shouldBe listOf("mpu-1")
+            whileListed.abortsInFlight shouldBe setOf("mpu-1")
+            whileListed.abortsAwaitingContext.shouldBeEmpty()
+            listed.map { it.transferId } shouldBe listOf(id.value)
+            listed.single().upload().run {
+                state shouldBe S3TransferState.CANCELLED
+                result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
+            }
+            marked.run {
+                status shouldBe TransferStatus.CANCELLED
+                delivered.shouldBeTrue()
+                uploadId shouldBe "mpu-1"
+            }
+            engine.transport.abortedUploads shouldBe List(4) { "mpu-1" }
+            engine.transportContexts.toList() shouldBe listOf(client)
+            engine.store.stored.single().record shouldBe marked
+            engine.coordinator.snapshot().run {
+                transfers.shouldBeEmpty()
+                keptResults.shouldBeEmpty()
+                untakenResults.shouldBeEmpty()
+                abortsInFlight.shouldBeEmpty()
+            }
+            client.userCount shouldBe 0
+            again.shouldBeEmpty()
         }
 
     // MARK: The local file and a record it can't go on from

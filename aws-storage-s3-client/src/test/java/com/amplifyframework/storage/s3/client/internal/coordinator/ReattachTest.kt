@@ -29,7 +29,9 @@ import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.S3ByteRange
 import com.amplifyframework.storage.s3.client.S3DownloadResult
 import com.amplifyframework.storage.s3.client.S3Item
+import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3StallTimeout
+import com.amplifyframework.storage.s3.client.S3Transfer
 import com.amplifyframework.storage.s3.client.S3TransferProgress
 import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.S3UploadResult
@@ -111,6 +113,7 @@ import com.amplifyframework.storage.s3.client.support.uploadRecord
 import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.storage.s3.client.support.wholeObject
 import com.amplifyframework.testutils.assertions.shouldBeFailure
+import com.amplifyframework.testutils.assertions.shouldBeSuccess
 import io.kotest.assertions.withClue
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
@@ -151,8 +154,8 @@ import org.junit.rules.Timeout
  * Reattach on the coordinator (§5.17, §5.10): the records an earlier process saved meet a coordinator that loads them
  * at its first need, on virtual time, a fake transport and the JVM's file inspector. Swift's ReattachTests,
  * ReattachDownloadTests and ReattachCredentialsTests are ported by name where the logic ports, without the link to an
- * earlier launch's tasks, which Android never has (D50), and with a list's hand-out left to listTransfers (PR 29): a
- * result "listed once" is one the coordinator keeps once for it.
+ * earlier launch's tasks, which Android never has (D50): a result "listed once" here is one the coordinator keeps once
+ * for a list, and ReattachListingTest ports the hand-outs, but for a rebuilt uploadData's, which its test here lists.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 class ReattachTest {
@@ -186,13 +189,16 @@ class ReattachTest {
         client = client
     )
 
-    // Sends transfer [id] [command] as its handle would, which only listTransfers makes for a rebuilt one (PR 29).
+    // Sends transfer [id] [command] as its handle would, which only a listing makes for a rebuilt one.
     private fun EngineHarness.command(id: TransferId, command: TransferCommand) = coordinator.control.send(id, command)
 
     private suspend fun EngineHarness.snapshot() = coordinator.snapshot()
 
     // The error a kept result failed with.
     private fun TransferOutcome.failure(): AmplifyS3Exception = (this as Result.Failure).error
+
+    // A listed upload's operation.
+    private fun S3Transfer.upload(): S3Operation<S3UploadResult> = (kind as S3Transfer.Kind.Upload).operation
 
     // MARK: A record of each kind and state
 
@@ -207,8 +213,9 @@ class ReattachTest {
      *      the PutObject 200
      * - Then:
      *    - its restart is saved waiting at revision 4, dated from this launch with its record's creation and order;
-     *      its file is inspected, then one PutObject sends the whole file with the record's request; it completes at
-     *      revision 5, its record kept, undelivered, and its result kept with the object
+     *      its file is inspected, then one PutObject sends the whole file with the record's request and the client's
+     *      context; it completes at revision 5, its record kept, undelivered, and its result kept with the object,
+     *      holding no context
      */
     @Test
     fun `an upload saved in progress takes a client's context, checks its file and is sent whole again`() =
@@ -253,7 +260,9 @@ class ReattachTest {
                 (put.body as UploadBody.FileRegion).run { Triple(file, start, endInclusive) } shouldBe
                     Triple(local, 0L, 99L)
                 val snapshot = engine.snapshot()
-                snapshot.transferContexts[saved.id] shouldBeSameInstanceAs engine.context
+                engine.transportContexts.single() shouldBeSameInstanceAs engine.context
+                // Kept for a list, it holds no context.
+                snapshot.transferContexts[saved.id].shouldBeNull()
                 snapshot.keptResults[saved.id] shouldBe Result.Success(
                     TransferValue.Upload(
                         S3UploadResult(
@@ -340,7 +349,7 @@ class ReattachTest {
 
         // Then
         engine.store.writes shouldBe listOf("upsert upload-1 4 waiting", "upsert upload-1 5 completed")
-        engine.snapshot().transferContexts[saved.id] shouldBeSameInstanceAs engine.context
+        engine.snapshot().transferContexts[saved.id].shouldBeNull()
         engine.transport.puts() shouldHaveSize 1
         engine.transportContexts.single() shouldBeSameInstanceAs engine.context
     }
@@ -549,20 +558,21 @@ class ReattachTest {
     /**
      * A rebuilt uploadData still owns the client's staged copy of its data: once it completes and its terminal record
      * is written (T3), the copy goes, a multipart upload's too, while a finished uploadData whose copy went by design
-     * is kept with its result, nothing failed (Swift's testARebuiltUploadDataThatCompletesRemovesItsStagedCopy, MC
-     * 26's test gap, to the hand-out).
+     * is kept with its result, nothing failed; a list then hands each out once, with no local file (Swift's
+     * testARebuiltUploadDataThatCompletesRemovesItsStagedCopy, MC 26's test gap, to the hand-out).
      *
      * - Given: a completed uploadData no handle got, whose copy is gone; an uploadData saved in progress of a 100-byte
      *   staged copy; and a multipart uploadData saved in progress as `mpu-1`, of a three-part staged copy, with parts 1
      *   and 2 stored and listed by S3; a client registered, and a store that sees whether each copy is there as its
      *   completed record is written
      * - When:
-     *    - the bucket warms up, S3 answering each request
+     *    - the bucket warms up, S3 answering each request; then the transfers are listed, and each result taken
      * - Then:
      *    - the finished one is kept with its object, unwritten; the single-part one completes with its PutObject's ETag
      *      and the multipart one with the Complete's, naming its three parts; each copy was there when its completed
      *      record was written and is gone after; each record's last write is that completed one, its record kept,
-     *      naming its copy and no local file, for listTransfers to hand out
+     *      naming its copy and no local file; the list has the three, oldest first, as uploads with no local file,
+     *      each result its object's, and each record is then deleted
      */
     @Test
     fun `a rebuilt uploadData that completes removes its staged copy`() =
@@ -607,9 +617,14 @@ class ReattachTest {
             // When
             engine.coordinator.warmStart()
             advanceUntilIdle()
+            val snapshot = engine.snapshot()
+            val writes = engine.store.writes
+            val stored = engine.store.stored.map { it.record }
+            val listed = engine.coordinator.listTransfers(engine.context).shouldBeSuccess().data
+            val listedETags = listed.map { it.upload().result().shouldBeSuccess().data.item.eTag }
+            advanceUntilIdle()
 
             // Then
-            val snapshot = engine.snapshot()
             snapshot.undelivered.single().record shouldBe done
             val eTags = listOf("upload-1", "upload-2").map { id ->
                 val value = (snapshot.keptResults.getValue(TransferId(id)) as Result.Success).data
@@ -624,12 +639,12 @@ class ReattachTest {
             engine.stagedFiles().shouldBeEmpty()
             val body = engine.transport.puts().single().body as UploadBody.FileRegion
             Triple(body.file, body.start, body.endInclusive) shouldBe Triple(single, 0L, 99L)
-            val writes = engine.store.writes.groupBy { it.split(' ')[1] }
-            writes["upload-0"].shouldBeNull()
-            writes["upload-1"] shouldBe listOf("upsert upload-1 4 waiting", "upsert upload-1 5 completed")
-            writes["upload-2"] shouldBe
+            val own = writes.groupBy { it.split(' ')[1] }
+            own["upload-0"].shouldBeNull()
+            own["upload-1"] shouldBe listOf("upsert upload-1 4 waiting", "upsert upload-1 5 completed")
+            own["upload-2"] shouldBe
                 listOf("upsert upload-2 6 waiting", "part upload-2 3 7", "upsert upload-2 8 completed")
-            val rebuilt = engine.store.stored.map { it.record }.filter { it.id.value != "upload-0" }
+            val rebuilt = stored.filter { it.id.value != "upload-0" }
             rebuilt.map { it.id.value } shouldBe listOf("upload-1", "upload-2")
             rebuilt.forEach { record ->
                 record.status shouldBe TransferStatus.COMPLETED
@@ -638,6 +653,12 @@ class ReattachTest {
                 record.stagedName shouldBe record.id.stagedFileName()
                 record.localPath.shouldBeNull()
             }
+            listed.map { it.transferId } shouldBe listOf("upload-0", "upload-1", "upload-2")
+            listed.map { it.localFile } shouldBe listOf(null, null, null)
+            listedETags shouldBe listOf("\"etag-done\"", "\"etag-0\"", "\"etag-mpu\"")
+            engine.store.writes.drop(writes.size).toSet() shouldBe
+                setOf("delete upload-0", "delete upload-1", "delete upload-2")
+            engine.store.stored.shouldBeEmpty()
         }
 
     /**
@@ -654,9 +675,9 @@ class ReattachTest {
      * - When:
      *    - the bucket warms up, and the writes then go through
      * - Then:
-     *    - every file is there while the writes wait; then each record is saved failed at its next revision and kept,
-     *      the uploads with the upload's texts, the unknown kind with the transfer's; the three copies are gone, and
-     *      the two other files are left; nothing is sent
+     *    - every file is there while the writes wait; then each record is saved failed at its next revision, and the
+     *      uploads are kept with the upload's texts, but not the unknown kind, which no list could show; the three
+     *      copies are gone, and the two other files are left; nothing is sent
      */
     @Test
     fun `an uploadData no machine can go on from is saved failed, then its staged copy deleted`() =
@@ -700,10 +721,10 @@ class ReattachTest {
             engine.store.writes shouldBe records.map { "upsert ${it.id.value} 4 failed" }
             engine.stagedFiles() shouldBe listOf(streamed, unnamed).map { it.name }.sorted()
             val kept = engine.snapshot().undelivered
-            kept.map { it.id } shouldBe records.map { it.id }
+            kept.map { it.id } shouldBe records.dropLast(1).map { it.id }
             kept.map { it.outcome.failure().message } shouldBe List(4) {
                 "The upload saved in the transfer store could not be resumed, so it was stopped."
-            } + "The transfer saved in the transfer store could not be resumed, so it was stopped."
+            }
             engine.transport.calls.shouldBeEmpty()
         }
 
@@ -806,7 +827,8 @@ class ReattachTest {
      * A finished record's outcome follows its kind, and so do the texts of one that kept no error: a completed
      * uploadData holds its object, a cancelled upload of either kind the upload's cancel, and a failed one the error
      * of a transfer that failed in an earlier launch; an uploadData saved in a state this version doesn't know fails
-     * as an upload, and a cancelled record of a kind it doesn't know holds the transfer's cancel (§5.17).
+     * as an upload, and a cancelled record of a kind it doesn't know is never kept, as no list could show it, as
+     * Swift's store drops such a row at its read (§5.17).
      *
      * - Given: a completed uploadData no handle got, a cancelled uploadData and a cancelled uploadFile that kept no
      *   error, a failed uploadFile that kept none, an uploadData in a state this version doesn't know, and a
@@ -814,9 +836,9 @@ class ReattachTest {
      * - When:
      *    - the bucket warms up
      * - Then:
-     *    - all six are kept, oldest first: the first with its object, the next two with the upload's cancel, the
-     *      fourth failed as `AmplifyS3UnknownException` from an earlier launch, the fifth saved failed with the
-     *      upload's texts, and the last with the transfer's cancel
+     *    - the first five are kept, oldest first: the first with its object, the next two with the upload's cancel,
+     *      the fourth failed as `AmplifyS3UnknownException` from an earlier launch, and the fifth saved failed with the
+     *      upload's texts; the last is neither kept nor written
      */
     @Test
     fun `a finished record's outcome and texts follow its kind, uploadData's included`() = engineTest { engine ->
@@ -843,7 +865,7 @@ class ReattachTest {
 
         // Then
         val kept = engine.snapshot().undelivered
-        kept.map { it.id.value } shouldBe listOf("a-data", "b-data", "c-upload", "d-upload", "e-data", "f-stream")
+        kept.map { it.id.value } shouldBe listOf("a-data", "b-data", "c-upload", "d-upload", "e-data")
         kept[0].outcome shouldBe
             Result.Success(TransferValue.Upload(S3UploadResult(S3Item(path = KEY, size = 100, eTag = "\"etag-1\""))))
         listOf(kept[1], kept[2]).forEach { cancelled ->
@@ -859,10 +881,6 @@ class ReattachTest {
             "The upload saved in the transfer store could not be resumed, so it was stopped." to
                 "Start the upload again."
             )
-        val transfer = kept[5].outcome.failure().shouldBeInstanceOf<AmplifyS3CancelledException>()
-        (transfer.message to transfer.recoverySuggestion) shouldBe
-            ("The transfer was cancelled." to "Start the transfer again.")
-        transfer.cause.shouldBeNull()
         engine.store.writes shouldBe listOf("upsert e-data 4 failed")
     }
 
@@ -873,12 +891,12 @@ class ReattachTest {
      * next revision with its upload ID, so cleanup aborts its parts, dated from this launch, as Swift's failUnrebuilt
      * dates it, so the 7-day rules of startup cleanup (PR 30) count from its failure, and kept once for listTransfers,
      * with its multipart upload named as to be aborted. A second need reads nothing again, so it is kept once (Swift's
-     * testARecordItCannotRebuildIsListedOnceAsFailed).
+     * testARecordItCannotRebuildIsListedOnceAsFailed, up to the hand-out, which ReattachListingTest ports).
      *
      * - Given: an upload saved in a state this version doesn't know, with its upload ID `mpu-1`, and a launch 8 days
      *   after its record was written
      * - When:
-     *    - the bucket warms up, and then a list asks for the store
+     *    - the bucket warms up, and then warms up again
      * - Then:
      *    - one write, failed at revision 4 with the upload ID and the error, undelivered, so it owes its abort, and
      *      dated from this launch; it is kept once, so dated, failed with `AmplifyS3TransferException`'s multipart text
@@ -897,7 +915,7 @@ class ReattachTest {
         engine.coordinator.warmStart()
         runCurrent()
         val failed = engine.store.stored.single().record
-        engine.coordinator.awaitReattach(engine.context)
+        engine.coordinator.warmStart()
         advanceUntilIdle()
 
         // Then
@@ -957,13 +975,15 @@ class ReattachTest {
     /**
      * Records the machines reject fail with their kind's texts and nothing underneath: an upload's without its file's
      * modification time, a download's without its local file, and one of a kind this version doesn't know, a
-     * "transfer" (Swift's testAnUploadOrDownloadRecordItCannotRebuildIsListedOnceThenRemoved, to the hand-out).
+     * "transfer", which isn't kept, as no list shows it: Swift's store drops such a row at its read (Swift's
+     * testAnUploadOrDownloadRecordItCannotRebuildIsListedOnceThenRemoved, whose hand-out ReattachListingTest ports).
      *
      * - Given: those three records, oldest first
      * - When:
      *    - the bucket warms up
      * - Then:
-     *    - each is saved failed at its next revision and kept, in that order, with its kind's texts
+     *    - each is saved failed at its next revision with its kind's texts; the first two are kept, in that order, and
+     *      the last waits in the store alone
      */
     @Test
     fun `records the machines reject are saved failed with their kind's texts`() = engineTest { engine ->
@@ -982,8 +1002,10 @@ class ReattachTest {
         engine.store.writes shouldBe
             listOf("upsert a-upload 4 failed", "upsert b-download 5 failed", "upsert c-stream 4 failed")
         val kept = engine.snapshot().undelivered
-        kept.map { it.id.value } shouldBe listOf("a-upload", "b-download", "c-stream")
-        kept.map { it.outcome.failure().message to it.outcome.failure().recoverySuggestion } shouldBe listOf(
+        kept.map { it.id.value } shouldBe listOf("a-upload", "b-download")
+        val unknownRecord = engine.store.stored.single { it.record.id == unknown.id }.record
+        val errors = kept.map { it.outcome.failure() } + checkNotNull(unknownRecord.lastError).toException()
+        errors.map { it.message to it.recoverySuggestion } shouldBe listOf(
             "The upload saved in the transfer store could not be resumed, so it was stopped." to
                 "Start the upload again.",
             "The download saved in the transfer store could not be resumed, so it was stopped." to
@@ -991,8 +1013,8 @@ class ReattachTest {
             "The transfer saved in the transfer store could not be resumed, so it was stopped." to
                 "Start the transfer again."
         )
-        kept.forEach { it.outcome.failure().cause.shouldBeNull() }
-        engine.store.stored.single { it.record.id == unknown.id }.record.kind shouldBe StoredKind.of("upload_stream")
+        errors.forEach { it.cause.shouldBeNull() }
+        unknownRecord.kind shouldBe StoredKind.of("upload_stream")
     }
 
     /**
@@ -1244,7 +1266,7 @@ class ReattachTest {
         advanceUntilIdle()
 
         // Then
-        engine.snapshot().transferContexts[saved.id] shouldBeSameInstanceAs bound
+        engine.snapshot().transferContexts[saved.id].shouldBeNull()
         engine.transport.puts() shouldHaveSize 1
         engine.transportContexts.single() shouldBeSameInstanceAs bound
     }
@@ -1258,8 +1280,9 @@ class ReattachTest {
      * - When:
      *    - the bucket warms up; then the first client closes, a third registers, binding, and the retry is sent
      * - Then:
-     *    - the upload took the first registered context, and still has it, closed, after the third bound; both
-     *      PutObjects are sent with it, and it completes, giving back the user it held
+     *    - the upload took the first registered context, and kept it, closed, after the third bound: both
+     *      PutObjects are sent with it; it completes, giving back the user it held, and, kept for a list, has no
+     *      context
      */
     @Test
     fun `a rebuilt transfer takes the first registered client's context, and keeps it`() = engineTest { engine ->
@@ -1285,7 +1308,7 @@ class ReattachTest {
         took shouldBeSameInstanceAs first
         usersBeforeTheClose shouldBe 1
         val snapshot = engine.snapshot()
-        snapshot.transferContexts[saved.id] shouldBeSameInstanceAs first
+        snapshot.transferContexts[saved.id].shouldBeNull()
         snapshot.boundContexts shouldContain later
         engine.transport.puts() shouldHaveSize 2
         engine.transportContexts shouldHaveSize 2
@@ -1338,7 +1361,7 @@ class ReattachTest {
             writesWhileWaiting.shouldBeEmpty()
             closed.userCount shouldBe 0
             val bound = engine.snapshot()
-            bound.transferContexts[saved.id] shouldBeSameInstanceAs client
+            bound.transferContexts[saved.id].shouldBeNull()
             engine.store.writes shouldBe listOf("upsert upload-1 4 waiting", "upsert upload-1 5 completed")
             engine.transport.puts() shouldHaveSize 1
             engine.transportContexts.single() shouldBeSameInstanceAs client
@@ -1377,7 +1400,7 @@ class ReattachTest {
         // Then
         val snapshot = engine.snapshot()
         snapshot.boundContexts.shouldBeEmpty()
-        snapshot.transferContexts[saved.id] shouldBeSameInstanceAs open
+        snapshot.transferContexts[saved.id].shouldBeNull()
         engine.transportContexts.single() shouldBeSameInstanceAs open
         snapshot.keptResults.getValue(saved.id).shouldBeInstanceOf<Result.Success<*>>()
         closed.userCount shouldBe 0
@@ -1394,7 +1417,7 @@ class ReattachTest {
      * - Given: an upload saved paused, and client A, whose own persisted transfer's PutObject runs and loads the store,
      *   which the GC then collects
      * - When:
-     *    - client B lists, and the saved upload is resumed
+     *    - client B lists, and the saved upload is resumed through the listed operation
      * - Then:
      *    - the load gave the saved upload no context; A's context is closed, its transfer still holding it; the saved
      *      upload took B's context, and its PutObject went with it, after A's own went with A's
@@ -1420,8 +1443,9 @@ class ReattachTest {
         // When
         val contextB = testContext()
         engine.register(contextB)
-        engine.coordinator.awaitReattach(contextB).shouldBeInstanceOf<Reattach.Done>()
-        engine.command(saved.id, TransferCommand.RESUME)
+        val listed = engine.coordinator.listTransfers(contextB).shouldBeSuccess().data
+        val upload = listed.single { it.transferId == saved.id.value }.upload()
+        upload.resume()
         runCurrent()
 
         // Then
@@ -1430,14 +1454,14 @@ class ReattachTest {
         contextA.isClosed.shouldBeTrue()
         val snapshot = engine.snapshot()
         snapshot.transferContexts[running.id] shouldBeSameInstanceAs contextA
-        snapshot.transferContexts[saved.id] shouldBeSameInstanceAs contextB
+        snapshot.transferContexts[saved.id].shouldBeNull()
         engine.transportContexts shouldHaveSize 2
         engine.transportContexts[0] shouldBeSameInstanceAs contextA
         engine.transportContexts[1] shouldBeSameInstanceAs contextB
         held.complete(Unit)
         advanceUntilIdle()
         running.operation.result().shouldBeInstanceOf<Result.Success<*>>()
-        engine.snapshot().keptResults.getValue(saved.id).shouldBeInstanceOf<Result.Success<*>>()
+        upload.result().shouldBeSuccess()
     }
 
     /**
@@ -1754,7 +1778,8 @@ class ReattachTest {
         sentBeforeTheBind shouldBe 0
         runnableBeforeTheBind shouldBe 0
         engine.store.writes shouldBe listOf("upsert upload-1 4 waiting", "upsert upload-1 5 completed")
-        engine.snapshot().transferContexts[saved.id] shouldBeSameInstanceAs client
+        engine.transportContexts.single() shouldBeSameInstanceAs client
+        engine.snapshot().transferContexts[saved.id].shouldBeNull()
         engine.snapshot().keptResults.getValue(saved.id).shouldBeInstanceOf<Result.Success<*>>()
     }
 
@@ -2163,18 +2188,19 @@ class ReattachTest {
         }
 
     /**
-     * A list's wait, or a hold run, ended while the store loads leaves nothing waiting in the coordinator, and the
-     * load still goes on to rebuild the saved transfer, which runs (MC 29's body).
+     * A list, or a hold run, ended while the store loads leaves nothing waiting in the coordinator, and the load
+     * still goes on to rebuild the saved transfer, which runs (MC 29's body).
      *
-     * - Given: a store holding an upload saved in progress, whose load waits at a gate, a client registered, a list
-     *   waiting for the load and a hold run attached
+     * - Given: a store holding an upload saved in progress, whose load waits at a gate, a client registered, a
+     *   listTransfers call waiting for the load and a hold run attached
      * - When:
-     *    - the list's caller is cancelled and WorkManager stops the run, then the load goes through
+     *    - the call's caller is cancelled and WorkManager stops the run, then the load goes through
      * - Then:
-     *    - the list's wait was dropped at the load's end, the run is no longer attached, and the upload completed
+     *    - the call waited no more once its caller gave up, before the load's end, and was offered nothing; the run is
+     *      no longer attached, and the upload completed
      */
     @Test
-    fun `a list's wait or a hold run ended while the store loads leaves nothing waiting`() =
+    fun `a list or a hold run ended while the store loads leaves nothing waiting`() =
         engineTest(holds = true) { engine ->
             // Given
             val saved = savedUpload(source())
@@ -2183,7 +2209,7 @@ class ReattachTest {
             engine.store.holding = { line -> gate.takeIf { line == "load" } }
             engine.register(engine.context)
             engine.transport.script(PUT, putSucceeds())
-            val list = launch { engine.coordinator.awaitReattach(engine.context) }
+            val list = launch { engine.coordinator.listTransfers(engine.context) }
             val fake = checkNotNull(engine.holds)
             fake.work.enqueue(photos, REPLACE, expedited = false)
             val run = fake.start()
@@ -2194,14 +2220,18 @@ class ReattachTest {
             list.cancel()
             fake.stop(run)
             runCurrent()
+            val beforeTheLoadsEnd = engine.snapshot()
             gate.complete(Unit)
             runCurrent()
 
             // Then
-            whileLoading.reattachWaiters shouldBe 1
+            whileLoading.waitingLists shouldHaveSize 1
             whileLoading.hold.runs shouldHaveSize 1
+            beforeTheLoadsEnd.reattach.shouldBeInstanceOf<Reattach.Loading>()
+            beforeTheLoadsEnd.waitingLists.shouldBeEmpty()
             val after = engine.snapshot()
-            after.reattachWaiters shouldBe 0
+            after.waitingLists.shouldBeEmpty()
+            after.listOffers.keys.shouldBeEmpty()
             after.hold.runs.shouldBeEmpty()
             fake.runningIds.shouldBeEmpty()
             after.keptResults.getValue(saved.id).shouldBeInstanceOf<Result.Success<*>>()
@@ -2211,15 +2241,15 @@ class ReattachTest {
 
     /**
      * A store out of reach when reattach first reads it, as before the device is first unlocked, is read again at the
-     * next need, a list here, which then rebuilds and keeps what an earlier process saved (Swift's
-     * testAStoreThatCouldNotBeOpenedIsReadAtTheNextList).
+     * next need, a warm start here, which then rebuilds and keeps what an earlier process saved (Swift's
+     * testAStoreThatCouldNotBeOpenedIsReadAtTheNextList, whose lists ReattachListingTest ports).
      *
      * - Given: a store whose open fails, holding a paused upload and a completed download no handle got
      * - When:
-     *    - a list asks for the store, the store's open then works, and a list asks again
+     *    - the bucket warms up, the store's open then works, and the bucket warms up again
      * - Then:
-     *    - the first list learns the store is out of reach, with the error the store failed with, for listTransfers to
-     *      give (D37); the second reads it, rebuilding the paused upload and keeping the download's result
+     *    - the first need finds the store out of reach, with the error the store failed with, which a list gives
+     *      (D37); the second reads it, rebuilding the paused upload and keeping the download's result
      */
     @Test
     fun `a store out of reach is read again at the next need, and its records then rebuilt`() =
@@ -2231,10 +2261,13 @@ class ReattachTest {
             engine.store.seed(upload, download)
 
             // When
-            val first = engine.coordinator.awaitReattach(engine.context)
-            engine.store.failing = { false }
-            val second = engine.coordinator.awaitReattach(engine.context)
+            engine.coordinator.warmStart()
             advanceUntilIdle()
+            val first = engine.snapshot().reattach
+            engine.store.failing = { false }
+            engine.coordinator.warmStart()
+            advanceUntilIdle()
+            val second = engine.snapshot().reattach
 
             // Then
             first.shouldBeInstanceOf<Reattach.OutOfReach>().error.message shouldBe "The test store failed on purpose."
@@ -2307,10 +2340,10 @@ class ReattachTest {
      *
      * - Given: for each reason, a memory-only store that also holds an upload's record, and a client registered
      * - When:
-     *    - the bucket warms up as a new upload is submitted, a list asks for the store, and another upload runs
+     *    - the bucket warms up as a new upload is submitted, and another upload runs once the store has answered
      * - Then:
-     *    - the store was never loaded, the list learns why, the saved upload sent nothing, both new ones completed, and
-     *      no transfer is left taken in before the load
+     *    - the store was never loaded, and reattach was refused for the reason; the saved upload sent nothing, both new
+     *      ones completed, and no transfer is left taken in before the load
      */
     @Test
     fun `a memory-only store reattaches nothing, and a new upload runs over it`() = runTest(timeout = 30.seconds) {
@@ -2327,18 +2360,17 @@ class ReattachTest {
                 engine.coordinator.warmStart()
                 val new = engine.submitUpload(source())
                 advanceUntilIdle()
-                val listed = engine.coordinator.awaitReattach(engine.context)
-                val takenInAtTheAnswer = engine.snapshot().takenInBeforeLoad
+                val answered = engine.snapshot()
                 val later = engine.submitUpload(source(), "public/later.jpg")
                 advanceUntilIdle()
 
                 // Then
                 withClue(reason) {
                     engine.store.log.count { it == "load" } shouldBe 0
-                    listed shouldBe Reattach.Refused(reason)
+                    answered.reattach shouldBe Reattach.Refused(reason)
                     val snapshot = engine.snapshot()
                     snapshot.transfers shouldBe listOf(new.id, later.id)
-                    takenInAtTheAnswer shouldBe 0
+                    answered.takenInBeforeLoad shouldBe 0
                     snapshot.takenInBeforeLoad shouldBe 0
                     engine.transport.puts().shouldBeEmpty()
                     new.operation.result().shouldBeInstanceOf<Result.Success<*>>()
@@ -2366,7 +2398,7 @@ class ReattachTest {
             val triggers = listOf<Pair<String, suspend TestScope.(EngineHarness) -> Unit>>(
                 "a warm start" to { engine -> engine.coordinator.warmStart() },
                 "a persisted submit" to { engine -> engine.submitUpload(source()) },
-                "a list" to { engine -> engine.coordinator.awaitReattach(engine.context) },
+                "a list" to { engine -> engine.coordinator.listTransfers(engine.context).shouldBeSuccess() },
                 "a hold run" to { engine ->
                     val fake = checkNotNull(engine.holds)
                     if (fake.work.infos(photos).none { it.state == androidx.work.WorkInfo.State.ENQUEUED }) {
@@ -2407,66 +2439,72 @@ class ReattachTest {
         }
 
     /**
-     * A list's need for the store binds its client's context, waits for the load in flight, and learns how far
-     * reattach came; a later list learns it at once, and one after the coordinator stopped gets nothing.
+     * A list binds its client's context, waits for the load its need starts, and then lists what reattach made of the
+     * store's records, as Swift's awaits reattach; a later list is answered at once, reading the store no more, and
+     * one after the coordinator stopped lists nothing, as Swift's does.
      *
-     * - Given: a store whose load waits at a gate
+     * - Given: a store holding an upload saved paused, whose load waits at a gate
      * - When:
-     *    - a list asks while the load waits, the load goes through, and a second list asks; then the coordinator stops
-     *      and a third asks
+     *    - a client lists while the load waits, the load goes through, and it lists again; then the coordinator stops,
+     *      and it lists a third time
      * - Then:
-     *    - the first waits, then learns the load is done; the second learns it at once; the list's client is bound;
-     *      the store was loaded once; the third gets null
+     *    - the first call waited in the coordinator, then listed the upload, paused; the second listed it with the same
+     *      operation; the client is bound; the store was loaded once; the third listed nothing
      */
     @Test
-    fun `a list waits for the load in flight, and learns how far reattach came`() = runTest(timeout = 10.seconds) {
+    fun `a list waits for the load in flight, then lists what reattach made of it`() = runTest(timeout = 10.seconds) {
         val engine = EngineHarness(testScheduler)
+        val coordinator = engine.coordinator
         // Given
+        engine.store.seed(savedUpload(source(), status = TransferStatus.PAUSED))
         val gate = CompletableDeferred<Unit>()
         engine.store.holding = { line -> gate.takeIf { line == "load" } }
         val client = testContext()
 
         // When
-        val first = async { engine.coordinator.awaitReattach(client) }
+        val first = async { coordinator.listTransfers(client) }
         runCurrent()
         val waited = first.isCompleted
-        val waiters = engine.snapshot().reattachWaiters
+        val waiting = coordinator.snapshot().waitingLists
         gate.complete(Unit)
-        val reached = first.await()
-        val second = engine.coordinator.awaitReattach(client)
-        val bound = engine.snapshot().boundContexts
+        val listed = first.await().shouldBeSuccess().data
+        val again = coordinator.listTransfers(client).shouldBeSuccess().data
+        val bound = coordinator.snapshot().boundContexts
         engine.runtime.shutdownForTests()
-        val stopped = engine.coordinator.awaitReattach(client)
+        val stopped = coordinator.listTransfers(client)
 
         // Then
         waited.shouldBeFalse()
-        waiters shouldBe 1
-        reached shouldBe Reattach.Done(epoch = 1, loaded = emptyList())
-        second shouldBe reached
+        waiting shouldHaveSize 1
+        listed.map { it.transferId } shouldBe listOf("upload-1")
+        listed.single().upload().state shouldBe S3TransferState.PAUSED
+        again.single().upload() shouldBeSameInstanceAs listed.single().upload()
         bound shouldContain client
         engine.store.log.count { it == "load" } shouldBe 1
-        stopped.shouldBeNull()
+        stopped.shouldBeSuccess().data.shouldBeEmpty()
         engine.checkEnd()
     }
 
     /**
-     * A list waiting for the load in flight gets nothing once the coordinator stops: it never waits past the stop.
+     * A list waiting for the load in flight lists nothing once the coordinator stops: it never waits past the stop,
+     * as Swift's lists nothing once its coordinator's inbox is done.
      *
-     * - Given: a store whose load waits at a gate, and a list waiting for it
+     * - Given: a store holding an upload saved paused, whose load waits at a gate, and a call waiting for it
      * - When:
      *    - the coordinator stops, and the load then goes through
      * - Then:
-     *    - the list gets null as the coordinator stops, before the load ends
+     *    - the call lists nothing as the coordinator stops, before the load ends
      */
     @Test
-    fun `a list waiting for the load gets nothing once the coordinator stops`() = runTest(timeout = 10.seconds) {
+    fun `a list waiting for the load lists nothing once the coordinator stops`() = runTest(timeout = 10.seconds) {
         val engine = EngineHarness(testScheduler)
         // Given
+        engine.store.seed(savedUpload(source(), status = TransferStatus.PAUSED))
         val gate = CompletableDeferred<Unit>()
         engine.store.holding = { line -> gate.takeIf { line == "load" } }
-        val list = async { engine.coordinator.awaitReattach(engine.context) }
+        val list = async { engine.coordinator.listTransfers(engine.context) }
         runCurrent()
-        val waiters = engine.snapshot().reattachWaiters
+        val waiting = engine.snapshot().waitingLists
 
         // When
         val stop = launch { engine.runtime.shutdownForTests() }
@@ -2476,27 +2514,30 @@ class ReattachTest {
         stop.join()
 
         // Then
-        waiters shouldBe 1
+        waiting shouldHaveSize 1
         listedAtTheStop.shouldBeTrue()
-        list.await().shouldBeNull()
+        list.await().shouldBeSuccess().data.shouldBeEmpty()
         engine.checkEnd()
     }
 
     /**
-     * A list's wait ends though applying the load's records, or the list's own bind, hits a defect, as Swift's defer
-     * ends its waits: the pump logs it and goes on, and the list learns how far reattach came, never waiting past it.
+     * A list is answered though applying the load's records, or its own bind, hits a defect: the pump logs it and
+     * goes on, never leaving a call waiting. One that waited for the load lists what it rebuilt, as Swift's defer
+     * ends its waits once the load is through; one whose own bind threw fails as the coordinator's bug, through its
+     * input's defect, offering nothing, where Swift's list can't fail.
      *
      * - Given: a coordinator whose registered contexts can't be read, as a registry's bug would have it, and a store
      *   holding an upload saved in progress
      * - When:
-     *    - a list waits for the load, whose bind of the rebuilt upload throws; a second client lists, and its bind of
-     *      the upload throws too; then the contexts can be read, and a third client lists
+     *    - a client lists, waiting for the load, whose bind of the rebuilt upload throws; a second client lists, and
+     *      its bind of the upload throws too; then the contexts can be read, and a third client lists
      * - Then:
-     *    - the first two lists had learned the load is done, and nothing waits; two defects were logged, naming no
-     *      transfer; the third list's bind gave the upload the first list's context, with which it was sent
+     *    - the first call listed the upload, and the second failed with the list's internal error, so nothing waits;
+     *      two defects were logged, naming no transfer; the third call listed the upload too, its bind having given it
+     *      the first call's context, with which it was sent and completed
      */
     @Test
-    fun `a list's wait ends though applying the load or the list's own bind hits a defect`() =
+    fun `a list is answered though applying the load or the list's own bind hits a defect`() =
         runTest(timeout = 10.seconds) {
             val engine = EngineHarness(testScheduler)
             val readable = AtomicBoolean(false)
@@ -2512,30 +2553,32 @@ class ReattachTest {
                 val first = testContext()
 
                 // When
-                val atTheLoad = async { coordinator.awaitReattach(first) }
+                val atTheLoad = async { coordinator.listTransfers(first) }
                 runCurrent()
-                val atTheBind = async { coordinator.awaitReattach(testContext()) }
+                val atTheBind = async { coordinator.listTransfers(testContext()) }
                 runCurrent()
                 val listedAtTheLoad = atTheLoad.isCompleted
                 val listedAtTheBind = atTheBind.isCompleted
                 readable.set(true)
                 val unbound = coordinator.snapshot()
-                val third = coordinator.awaitReattach(testContext())
+                val third = coordinator.listTransfers(testContext()).shouldBeSuccess().data
                 advanceUntilIdle()
 
                 // Then
                 listedAtTheLoad.shouldBeTrue()
                 listedAtTheBind.shouldBeTrue()
-                val done = Reattach.Done(epoch = 1, loaded = listOf(saved.id))
-                atTheLoad.await() shouldBe done
-                atTheBind.await() shouldBe done
-                third shouldBe done
-                unbound.reattachWaiters shouldBe 0
+                val listed = atTheLoad.await().shouldBeSuccess().data
+                listed.map { it.transferId } shouldBe listOf("upload-1")
+                val error = atTheBind.await().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3UnknownException>()
+                error.message shouldBe "The transfers could not be listed because of an internal error."
+                third.map { it.transferId } shouldBe listOf("upload-1")
+                unbound.waitingLists.shouldBeEmpty()
                 unbound.transferContexts[saved.id].shouldBeNull()
                 engine.logger.messages.count { (_, message) ->
                     message.endsWith("hit an internal error: ${IllegalStateException::class.java.name}.")
                 } shouldBe 2
-                coordinator.snapshot().keptResults.getValue(saved.id).shouldBeInstanceOf<Result.Success<*>>()
+                listed.single().upload().state shouldBe S3TransferState.COMPLETED
+                coordinator.snapshot().untakenResults shouldBe listOf(saved.id)
                 engine.transportContexts.single() shouldBeSameInstanceAs first
             } finally {
                 coordinator.shutdown()
@@ -2630,7 +2673,8 @@ class ReattachTest {
                 readable.set(true)
                 val held = coordinator.snapshot()
                 val client = testContext()
-                coordinator.awaitReattach(client)
+                coordinator.listTransfers(client).shouldBeSuccess().data.map { it.transferId } shouldBe
+                    listOf(saved.id.value)
                 advanceUntilIdle()
 
                 // Then
@@ -2701,13 +2745,14 @@ class ReattachTest {
 
     /**
      * A list binds its client's context, which binds the transfers rebuilt from the store that still wait for one, as
-     * a client that lists counts as bound (§5.10).
+     * a client that lists counts as bound (§5.10), and then lists them.
      *
      * - Given: an upload saved in progress, loaded with no client of its bucket, so it waits
      * - When:
      *    - a client lists
      * - Then:
-     *    - the upload takes that client's context, restarts and is sent, and its PutObject goes with that context
+     *    - the call lists the upload, which takes that client's context, restarts and is sent, and its PutObject goes
+     *      with that context
      */
     @Test
     fun `a list binds the rebuilt transfers waiting for a context`() = engineTest { engine ->
@@ -2721,13 +2766,13 @@ class ReattachTest {
 
         // When
         val client = testContext()
-        val listed = engine.coordinator.awaitReattach(client)
+        val listed = engine.coordinator.listTransfers(client).shouldBeSuccess().data
         advanceUntilIdle()
 
         // Then
         waiting.shouldBeNull()
-        listed.shouldBeInstanceOf<Reattach.Done>()
-        engine.snapshot().transferContexts[saved.id] shouldBeSameInstanceAs client
+        listed.map { it.transferId } shouldBe listOf("upload-1")
+        engine.snapshot().transferContexts[saved.id].shouldBeNull()
         engine.store.writes shouldBe listOf("upsert upload-1 4 waiting", "upsert upload-1 5 completed")
         engine.transportContexts.single() shouldBeSameInstanceAs client
     }
@@ -2835,8 +2880,9 @@ class ReattachTest {
      * - When:
      *    - the client lists, the store's open then works, and the client lists again
      * - Then:
-     *    - the first list finds the store out of reach, and the cancel stands; the second's load rebuilds the upload,
-     *      which takes the client's context, and the cancel ends: a REPLACE enqueued the work again
+     *    - the first list fails, the store out of reach, and the cancel stands; the second's load rebuilds the upload,
+     *      which the list has and which takes the client's context, and the cancel ends: a REPLACE enqueued the work
+     *      again
      */
     @Test
     fun `a bound client's list whose load binds a runnable rebuilt transfer ends the app's cancel of the hold work`() =
@@ -2856,21 +2902,23 @@ class ReattachTest {
             val enqueues = fake.enqueues.size
 
             // When
-            val first = engine.coordinator.awaitReattach(engine.context)
+            val first = engine.coordinator.listTransfers(engine.context)
             runCurrent()
             val standing = engine.snapshot()
             val enqueuedThen = fake.enqueues.size
             engine.store.failing = { false }
-            val second = engine.coordinator.awaitReattach(engine.context)
+            val second = engine.coordinator.listTransfers(engine.context)
             runCurrent()
 
             // Then
-            first.shouldBeInstanceOf<Reattach.OutOfReach>()
+            first.shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3TransferException>()
+            standing.reattach.shouldBeInstanceOf<Reattach.OutOfReach>()
             standing.hold.mode shouldBe HoldControl.Mode.CANCELLED_BY_APP
             standing.transfers shouldBe listOf(waiting.id)
             enqueuedThen shouldBe enqueues
-            second.shouldBeInstanceOf<Reattach.Done>().loaded shouldContain saved.id
+            second.shouldBeSuccess().data.map { it.transferId } shouldContain saved.id.value
             val snapshot = engine.snapshot()
+            snapshot.reattach.shouldBeInstanceOf<Reattach.Done>().loaded shouldContain saved.id
             snapshot.transferContexts[saved.id] shouldBeSameInstanceAs engine.context
             snapshot.hold.mode shouldBe HoldControl.Mode.REQUESTED
             fake.enqueues shouldHaveSize enqueues + 1
@@ -2911,18 +2959,21 @@ class ReattachTest {
             val enqueues = fake.enqueues.size
 
             // When
-            val first = engine.coordinator.awaitReattach(engine.context)
+            val first = engine.coordinator.listTransfers(engine.context)
             runCurrent()
             engine.store.failing = { false }
-            val second = engine.coordinator.awaitReattach(engine.context)
+            val second = engine.coordinator.listTransfers(engine.context)
             runCurrent()
 
             // Then
-            first.shouldBeInstanceOf<Reattach.OutOfReach>()
-            val loaded = second.shouldBeInstanceOf<Reattach.Done>().loaded
+            first.shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3TransferException>()
+            val listed = second.shouldBeSuccess().data.map { it.transferId }
+            listed shouldContain paused.id.value
+            listed shouldContain multipart.id.value
+            val snapshot = engine.snapshot()
+            val loaded = snapshot.reattach.shouldBeInstanceOf<Reattach.Done>().loaded
             loaded shouldContain paused.id
             loaded shouldContain multipart.id
-            val snapshot = engine.snapshot()
             snapshot.transferContexts[paused.id].shouldBeNull()
             snapshot.transferContexts[multipart.id] shouldBeSameInstanceAs engine.context
             engine.transport.calls.map { it.operation } shouldBe listOf(LIST_PARTS)

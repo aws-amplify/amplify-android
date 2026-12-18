@@ -245,9 +245,24 @@ class AmplifyS3Client internal constructor(
     ): Result<S3Item, AmplifyS3Exception> = getPropertiesShell(path, options)
 
     /**
-     * The bucket's unfinished uploadFile, uploadData and downloadFile transfers, this process's and earlier ones',
-     * oldest first, plus each finished one whose result no `result()` call returned, listed once; a referenced
-     * operation comes back as the same instance. Call it at launch for each bucket the app transfers in.
+     * The bucket's unfinished uploadFile, uploadData and downloadFile transfers whose object key is known, this
+     * process's and earlier ones', oldest first, plus each finished one whose result no `result()` call returned, with
+     * its result ready. One call hands such a result out, as it returns: a caller cancelled before then leaves it for
+     * the next call, but one cancelled after, as under `withContext`, `withTimeout` or `async`, loses it, so call this
+     * directly in the coroutine that uses the list. A referenced operation comes back as the same instance; never a
+     * downloadData. Past 1,000 finished ones in memory, one whose operation the app let go of waits in the store for a
+     * later launch. An earlier launch's upload whose file, or uploadData's staged copy, is missing or no longer the
+     * same file fails with [AmplifyS3LocalFileException] before its next PutObject, UploadPart or
+     * CompleteMultipartUpload. Fails with [AmplifyS3TransferException] while the bucket's transfer store can't be
+     * read, as before the device's first unlock, with [AmplifyS3ConfigurationException] where WorkManager isn't
+     * initialized, and with [AmplifyS3ValidationException] for a bucket `clientConfiguration.buckets` lacks or whose
+     * name or region isn't valid; while another process holds the store, or where a newer version of the client wrote
+     * it, lists only this process's transfers. Call it at launch for each bucket the app transfers in. Any client of
+     * the bucket lists the transfers a closed client left, whenever it was created, and can resume them. In this
+     * process they keep the closed client's credentials; after a process death, a saved one runs with the credentials
+     * and configureClient settings of the first open client to start a transfer in the bucket or list its transfers,
+     * or made while they ran, else of the first open one made for the bucket, which may be another user's: to keep one
+     * user's transfers from the next, cancel them before closing the client.
      */
     suspend fun listTransfers(
         options: S3ListTransfersOptions = S3ListTransfersOptions.defaults()
@@ -259,9 +274,11 @@ class AmplifyS3Client internal constructor(
      * SDK clients close once they are done, and [s3Client] stays open. A failed or cancelled multipart upload still
      * sends its AbortMultipartUpload after close(), retries included, signed with this client's credentials, and
      * close() doesn't wait for it. From then on, as once the GC collects an unclosed client, no saved transfer takes
-     * its credentials, but one that took them before keeps them. Idempotent, thread-safe, returns at once. Close
-     * clients you are done with: until the GC collects it, an unclosed client's credentials can still resume saved
-     * transfers, and its SDK clients close only after the transfers that outlive it, or never if none does.
+     * its credentials, but one that took them before keeps them. Any client of the bucket, whenever it was created,
+     * lists the transfers it left and can resume them, with the credentials [listTransfers] describes: at sign-out,
+     * cancel a user's transfers before closing its client. Idempotent, thread-safe, returns at once. Close clients you
+     * are done with: until the GC collects it, an unclosed client's credentials can still resume saved transfers, and
+     * its SDK clients close only after the transfers that outlive it, or never if none does.
      */
     fun close() = closeShell()
 }

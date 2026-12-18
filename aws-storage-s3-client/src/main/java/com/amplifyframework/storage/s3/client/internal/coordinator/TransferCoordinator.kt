@@ -18,6 +18,10 @@ import androidx.work.ExistingWorkPolicy
 import com.amplifyframework.foundation.logging.Logger
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
+import com.amplifyframework.storage.s3.client.S3BucketInfo
+import com.amplifyframework.storage.s3.client.S3Operation
+import com.amplifyframework.storage.s3.client.S3Transfer
+import com.amplifyframework.storage.s3.client.S3TransferProgress
 import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferControl
@@ -66,6 +70,7 @@ import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CompletableDeferred
@@ -78,6 +83,7 @@ import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -150,6 +156,14 @@ import kotlinx.coroutines.selects.select
  *   deleted; it and each finished record no handle got are kept for listTransfers, up to 1,000, holding no user. A
  *   transfer taken in before the load's records were applied is never rebuilt, and a store out of reach is read again
  *   at the next need.
+ * - **listTransfers (D37, §5.17).** A call binds its client, waits for WorkManager's answer as a persisted submit does,
+ *   then for the store's load, and lists each persisted transfer whose key is known, oldest first, with its live
+ *   operation or a new one onto its handle, which a rebuilt one gets at its first listing. A finished one whose result
+ *   no call has taken, this process's or one the load kept, is offered to one call, and delivered only once that call
+ *   returns, so a cancelled caller hands out nothing; its record is then settled as a result() call's is. This
+ *   process's are kept with their final snapshots in place of their machines, holding neither a user nor a context;
+ *   past 1,000 kept in all, one no result() call can take waits in the store alone, once its abort, if any, has ended.
+ *   A store out of reach fails the call; a refused one lists this process's transfers.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
@@ -224,7 +238,7 @@ internal class TransferCoordinator(
     private val abortsAwaitingContext = LinkedHashMap<String, AbortRequest>()
     private var reattach: Reattach = Reattach.Idle
 
-    // Finished transfers no handle got, of earlier launches or failed by reattach, kept for listTransfers (PR 29).
+    // Finished transfers no handle got, of earlier launches or failed by reattach, kept for listTransfers.
     private val undelivered = LinkedHashMap<TransferId, UndeliveredTransfer>()
 
     // The transfers taken in before a load's records were applied, whose records a load after a failed one may hold:
@@ -233,9 +247,6 @@ internal class TransferCoordinator(
 
     // The transfers rebuilt from the store that wait for a client's context (§5.10), in load order.
     private val unbound = LinkedHashSet<TransferId>()
-
-    // listTransfers' waits for the load in flight, which its end completes (PR 29).
-    private val reattachWaiters = mutableListOf<CompletableDeferred<Reattach?>>()
     private var storeEpoch = 0
     private var lastEffect = 0L
     private var lastSequence = 0L
@@ -300,6 +311,15 @@ internal class TransferCoordinator(
     // The transfers told at the next settle that their bytes stay in memory (G9).
     private val stageSkips = ArrayDeque<TransferEntry>()
 
+    // listTransfers (§5.17): each call's token, any thread taking one; then, the pump's, the calls waiting for
+    // WorkManager's answer or the store's load, the finished transfers each reply offered until its call settles, and
+    // this process's transfers whose results no call has taken, kept for a list once their aborts, if any, ended (D35).
+    private val listTokens = AtomicLong()
+    private val waitingLists = LinkedHashMap<Long, WaitingList>()
+    private val offers = HashMap<Long, List<TransferId>>()
+    private val untaken = LinkedHashSet<TransferId>()
+    private var loggedRefusedList = false
+
     init {
         pumpScope.launch {
             for (input in inbox) {
@@ -342,9 +362,9 @@ internal class TransferCoordinator(
     }
 
     /**
-     * A client registered for the scope, or one that lists (§4.7, PR 29): its context can bind transfers no client
-     * submitted. Only a bind that binds something, an open context not bound here yet or a rebuilt transfer that can
-     * run once bound, is a runnable transition (§5.9). Lock-safe.
+     * A client registered for the scope: its context can bind transfers no client submitted, as a listing client's does
+     * (§4.7). Only a bind that binds something, an open context not bound here yet or a rebuilt transfer that can run
+     * once bound, is a runnable transition (§5.9). Lock-safe.
      */
     override fun bind(context: ServiceContext) {
         inbox.trySend(CoordinatorInput.Bind(context))
@@ -353,22 +373,6 @@ internal class TransferCoordinator(
     /** A client was built for the scope: loads the store, so transfers of an earlier launch resume. Lock-safe. */
     fun warmStart() {
         inbox.trySend(CoordinatorInput.WarmStart)
-    }
-
-    /**
-     * The list trigger (§5.17): binds [context], as a client that lists is bound (§5.10), loads the store unless it is
-     * loaded, and returns how far reattach came once the load's records are applied, a store out of reach with the
-     * store's own error; null once the coordinator has stopped. listTransfers (PR 29) binds its client with [bind]
-     * first, then checks WorkManager, then calls this, in §4.7's order, so a list that fails the check still binds. A
-     * cancelled caller leaves nothing waiting past the load's end.
-     */
-    suspend fun awaitReattach(context: ServiceContext): Reattach? {
-        val done = CompletableDeferred<Reattach?>()
-        if (!inbox.trySend(CoordinatorInput.AwaitReattach(context, done)).isSuccess) return null
-        return select {
-            done.onAwait { it }
-            pumpScope.coroutineContext.job.onJoin { null }
-        }
     }
 
     /** The process's grant changed, as its monitor posts each change (§5.8). Lock-safe. */
@@ -396,6 +400,35 @@ internal class TransferCoordinator(
      */
     fun detachHold(run: HoldRun, stopped: Boolean, retried: Boolean, stopReason: Int?, cancelled: Boolean = false) {
         inbox.trySend(CoordinatorInput.HoldDetached(run, stopped, retried, cancelled, stopReason))
+    }
+
+    /**
+     * The scope's transfers for a listTransfers call of [context]'s client (D37), once WorkManager has answered and the
+     * store's load is applied, or what fails the call. The finished ones are handed out in two phases: offered with the
+     * reply, then taken as this returns, its last step in the caller's own context, so a caller cancelled before it
+     * returns hands out nothing, and they stay for the next call. Lists nothing once the coordinator has stopped, as
+     * Swift's does.
+     */
+    suspend fun listTransfers(context: ServiceContext): Result<List<S3Transfer>, AmplifyS3Exception> {
+        val token = listTokens.incrementAndGet()
+        val reply = CompletableDeferred<Result<List<S3Transfer>, AmplifyS3Exception>>()
+        if (!inbox.trySend(CoordinatorInput.ListTransfers(token, context, reply)).isSuccess) {
+            return Result.Success(emptyList())
+        }
+        var settled = false
+        try {
+            val listed = select<Result<List<S3Transfer>, AmplifyS3Exception>> {
+                reply.onAwait { it }
+                pumpScope.coroutineContext.job.onJoin { Result.Success(emptyList()) }
+            }
+            // A caller cancelled meanwhile hands out nothing: its finally gives the offers back.
+            currentCoroutineContext().ensureActive()
+            inbox.trySend(CoordinatorInput.ListSettled(token, taken = true))
+            settled = true
+            return listed
+        } finally {
+            if (!settled) inbox.trySend(CoordinatorInput.ListSettled(token, taken = false))
+        }
     }
 
     /** A tick as the wake sends one: a test seam, so a test can send a late or a stale one. */
@@ -466,12 +499,13 @@ internal class TransferCoordinator(
         is CoordinatorInput.Progress -> input.tag.transfer
         is CoordinatorInput.Persisted -> input.token.transfer
         is CoordinatorInput.Released -> input.id
-        // A tick's, a load's and a bind's steps each guard their own transfer; the hold's inputs fail transfers only
-        // through guarded steps.
+        // A tick's, a load's, a bind's and a list's steps each guard their own transfer; the hold's inputs fail
+        // transfers only through guarded steps.
         is CoordinatorInput.Submit, is CoordinatorInput.Bind, CoordinatorInput.WarmStart, is CoordinatorInput.Loaded,
-        is CoordinatorInput.AwaitReattach, is CoordinatorInput.Tick, is CoordinatorInput.Grant,
-        is CoordinatorInput.Network, is CoordinatorInput.Barrier, is CoordinatorInput.Snapshot,
-        is CoordinatorInput.HoldAttached, is CoordinatorInput.HoldDetached, is CoordinatorInput.WorkOp -> null
+        is CoordinatorInput.ListTransfers, is CoordinatorInput.ListSettled, is CoordinatorInput.Tick,
+        is CoordinatorInput.Grant, is CoordinatorInput.Network, is CoordinatorInput.Barrier,
+        is CoordinatorInput.Snapshot, is CoordinatorInput.HoldAttached, is CoordinatorInput.HoldDetached,
+        is CoordinatorInput.WorkOp -> null
     }
 
     private fun apply(input: CoordinatorInput) {
@@ -485,9 +519,10 @@ internal class TransferCoordinator(
                 bindRebuilt()
             }
             is CoordinatorInput.Bind -> bindClient(input.context)
-            is CoordinatorInput.AwaitReattach -> awaitedReattach(input.context, input.done)
             CoordinatorInput.WarmStart -> warmStarted()
             is CoordinatorInput.Loaded -> loaded(input.epoch, input.result)
+            is CoordinatorInput.ListTransfers -> listRequested(input)
+            is CoordinatorInput.ListSettled -> listSettled(input.token, input.taken)
             is CoordinatorInput.Command -> commanded(input.id, input.command)
             is CoordinatorInput.ResultTaken -> taken(input.id)
             is CoordinatorInput.Effect -> effectEnded(input.id, input.outcome)
@@ -532,7 +567,8 @@ internal class TransferCoordinator(
 
     // After every input, in §5.5's order: the stagings that keep their bytes in memory, what the open gate held back
     // and the free slots; the polls and the hold's decision, whose deadlines the wake then arms for; the release queue
-    // and the collected clients; then the barriers. listTransfers adds its hand-outs before the barriers.
+    // and the collected clients; the lists whose waits are over; then the barriers, so a quiesce sees every list it
+    // could answer answered.
     private fun settle() {
         PumpDispatcher.checkCurrent()
         answerStageSkips()
@@ -548,6 +584,7 @@ internal class TransferCoordinator(
         // A client the GC collected without close() has its context, if still held, closed as close() closes it, at the
         // release poll's cadence (D36).
         closeCollected()
+        answerLists()
         releaseBarriers()
     }
 
@@ -556,22 +593,6 @@ internal class TransferCoordinator(
     private fun warmStarted() {
         needStore()
         if (holds != null && !workManagerChecked) probeWorkManager()
-    }
-
-    // A list's need for the store: its client's context is bound, as a listing client's is (§5.10), and its wait ends
-    // once the load's records are applied, at once if none is in flight, a bind or a need that threw included.
-    private fun awaitedReattach(context: ServiceContext, done: CompletableDeferred<Reattach?>) {
-        try {
-            bindClient(context)
-            needStore()
-        } finally {
-            if (reattach is Reattach.Loading) {
-                reattachWaiters += done
-            } else {
-                val state = reattach
-                later { done.complete(state) }
-            }
-        }
     }
 
     // A registered or listing client's context binds the rebuilt transfers waiting for one (§5.10). Only a bind that
@@ -671,6 +692,18 @@ internal class TransferCoordinator(
                 }
             }
         }
+        // A list waiting for the answer goes on to the store's load, or fails before it needs the store (§4.7).
+        val lists = waitingLists.filterValues { it.awaitingWorkManager }
+        lists.forEach { (token, list) ->
+            if (failure != null) {
+                waitingLists.remove(token)
+                val refused = Result.Failure(CoordinatorErrors.workManagerUnavailableToList(failure))
+                later { list.reply.complete(refused) }
+            } else {
+                list.awaitingWorkManager = false
+            }
+        }
+        if (failure == null && lists.isNotEmpty()) needStore()
     }
 
     // Takes [request]'s transfer in, its place that of its submit, and its creation time too unless it was rebuilt, and
@@ -852,7 +885,7 @@ internal class TransferCoordinator(
         }
         if (progress == entry.reported) return
         entry.reported = progress
-        // One rebuilt from the store has no handle until listTransfers makes it one (PR 29).
+        // One rebuilt from the store has no handle until its first listing makes it one.
         entry.handle?.publish(progress)
     }
 
@@ -1312,7 +1345,8 @@ internal class TransferCoordinator(
     }
 
     // Once its last write is acknowledged (T3): the handle gets the result, and the files the transfer leaves go. One
-    // with no handle, rebuilt from the store, keeps its result for listTransfers (PR 29), its record undelivered.
+    // with no handle, rebuilt from the store, keeps its result for listTransfers, its record undelivered, until its
+    // first listing makes it a handle.
     private fun deliver(entry: TransferEntry) {
         val outcome = entry.outcome ?: return
         if (entry.deliveredToHandle || entry.resultKept) return
@@ -1321,7 +1355,6 @@ internal class TransferCoordinator(
         val handle = entry.handle
         if (handle == null) {
             entry.resultKept = true
-            logger.debug { "Transfer coordinator $hash16 keeps transfer ${entry.id.value}'s result for a list." }
         } else {
             handle.finish(outcome, last)
             entry.deliveredToHandle = true
@@ -1330,26 +1363,68 @@ internal class TransferCoordinator(
         // context: a closed client's SDK clients wait for no result() (§5.16). An effect still running that carries the
         // context or its transport holds a user of its own.
         giveBackUser(entry)
-        // Never listed, so nothing more to keep; a persisted one stays until its result is taken.
-        if (!entry.persisted) removeEntry(entry)
         // In order with the writes, so before its record goes (§5.15); a broken machine can't delete its partial.
         val files = listOfNotNull(entry.ownedFile, entry.partialFile.takeIf { entry.broken }).distinct()
         if (files.isNotEmpty()) writer.deleteFiles(entry.id, files)
         if (entry.persisted) closeRecord(entry)
+        keepForList(entry, handle?.handle?.snapshot ?: finalSnapshot(outcome, last))
+    }
+
+    // D35: after closeRecord, a listable result stays for a list with its [final] snapshot and no context; any other
+    // goes, as Swift's closeRecord forgets it, and one a result() on another thread took as it was delivered is gone.
+    private fun keepForList(entry: TransferEntry, final: S3TransferProgress) {
+        if (entries[entry.id] !== entry) return
+        if (!entry.persisted || entry.record == null) {
+            removeEntry(entry)
+            return
+        }
+        entry.machine = FinishedMachine(final)
+        entry.context = null
+        capKept(entry)
+    }
+
+    // Swift's keepUndelivered: past UNDELIVERED_LIMIT, a result no result() call can take waits in the store alone;
+    // one whose abort is in flight waits for abortEnded, as Swift's closeRecord returns early for a pending one.
+    private fun capKept(entry: TransferEntry) {
+        if (entry.abort is AbortState.Pending) return
+        if (keptForList() >= UNDELIVERED_LIMIT && entry.operation?.get() == null) {
+            keepInStoreOnly(entry)
+            return
+        }
+        untaken += entry.id
+        if (entry.handle == null) {
+            logger.debug { "Transfer coordinator $hash16 keeps transfer ${entry.id.value}'s result for a list." }
+        }
+    }
+
+    // The finished results kept for a list, against the one UNDELIVERED_LIMIT: this process's that no call has taken,
+    // and those a load kept or reattach failed, as Swift's one undelivered map holds both.
+    private fun keptForList(): Int = untaken.size + undelivered.size
+
+    // Lets a finished entry go with its record left undelivered, for a later process's list.
+    private fun keepInStoreOnly(entry: TransferEntry) {
+        removeEntry(entry)
+        logger.debug {
+            "Transfer coordinator $hash16 keeps transfer ${entry.id.value}'s result in its store only: it holds " +
+                "$UNDELIVERED_LIMIT that no call has taken."
+        }
     }
 
     // A result() call of the entry's own handle returned the result (D35); a refused duplicate shares its ID and this
     // control, never its result, so any other handle's notice is dropped.
     private fun taken(id: TransferId) {
         val entry = entries[id] ?: return
-        if (entry.deliveredToHandle && entry.handle?.taken == true) closeRecord(entry)
+        if (!entry.deliveredToHandle || entry.handle?.taken != true) return
+        // Its place under the limit is free, also while its record waits for its abort.
+        untaken -= id
+        closeRecord(entry)
     }
 
     // Swift's closeRecord, at delivery, taking (D35) and the abort's end: a pending abort keeps the upload ID, marked
     // delivered once taken; a cleared or refused one deletes a taken record and drops an untaken one's ID; a failed one
     // keeps the ID for startup cleanup, marked delivered once taken; with none, a taken record goes unless it owes an
-    // abort, which keeps it marked delivered. A result kept for listTransfers counts as untaken; the listTransfers PR
-    // settles its hand-outs here too.
+    // abort, which keeps it marked delivered. A result kept for listTransfers counts as untaken until a listing's
+    // hand-out marks its handle taken, which then settles it here as a result() call does.
     private fun closeRecord(entry: TransferEntry) {
         if (!entry.deliveredToHandle && !entry.resultKept) return
         val taken = entry.handle?.taken == true
@@ -1386,10 +1461,12 @@ internal class TransferCoordinator(
         }
     }
 
-    // The only way an entry leaves; whether its record stays is the caller's to say. A user of its context it still
-    // holds goes with it (§5.16): a safety net, since every removal comes after its delivery, which gave it back.
+    // The only way an entry leaves; whether its record stays is the caller's to say. Its place under the limit goes
+    // with it, and a user it still holds (§5.16): a safety net, since its delivery gave that back.
     private fun removeEntry(entry: TransferEntry) {
-        if (entries.remove(entry.id) === entry) giveBackUser(entry)
+        if (entries.remove(entry.id) !== entry) return
+        untaken -= entry.id
+        giveBackUser(entry)
     }
 
     // Gives back the user [entry]'s submit or bind took, once: the last user of a closed client closes its SDK clients.
@@ -1419,9 +1496,17 @@ internal class TransferCoordinator(
     }
 
     // A transfer that isn't persisted can't be listed, so once its operation is collected nothing can get its result.
+    // A persisted one's kept result over UNDELIVERED_LIMIT then waits in the store alone; an offered one can't be
+    // collected, as its call's reply holds its operation until the call settles.
     private fun released(id: TransferId) {
         val entry = entries[id] ?: return
-        if (entry.persisted || entry.outcome != null) return
+        if (entry.persisted) {
+            if (id in untaken && keptForList() > UNDELIVERED_LIMIT && entry.operation?.get() == null) {
+                keepInStoreOnly(entry)
+            }
+            return
+        }
+        if (entry.outcome != null) return
         logger.debug { "Transfer coordinator $hash16 cancels transfer ${id.value}: its operation was released." }
         commanded(entry, TransferCommand.CANCEL)
     }
@@ -1501,7 +1586,11 @@ internal class TransferCoordinator(
         val waiting = entries.values.filter { it.abort == AbortState.Pending(request.uploadId) }
         waiting.forEach { entry ->
             entry.abort = if (answer == AbortAnswer.FAILED) AbortState.Failed else AbortState.Cleared
-            guarded(entry) { closeRecord(entry) }
+            guarded(entry) {
+                closeRecord(entry)
+                // A delivered result no call has taken meets the limit it waited for, as Swift's keepUndelivered.
+                if (entries[entry.id] === entry && (entry.deliveredToHandle || entry.resultKept)) capKept(entry)
+            }
         }
     }
 
@@ -1530,16 +1619,18 @@ internal class TransferCoordinator(
         reattach = Reattach.Loading(epoch)
     }
 
-    // Load [epoch]'s records, which reattach applies (§5.17), and then each list's wait ends and the stagings that
-    // waited for the load go on, on a store that holds its file, and else keep their bytes in memory (G9), also once
-    // applying the records threw, as Swift's defer ends the waits. A store that keeps its records in memory has none of
-    // earlier launches; one out of reach is read again at the next need, sparing the transfers taken in until then.
+    // Load [epoch]'s records, which reattach applies (§5.17), and then the stagings that waited for the load go on, on
+    // a store that holds its file, and else keep their bytes in memory (G9), also once applying the records threw;
+    // settle() then answers the listTransfers calls that waited for the load. A store that keeps its records in memory
+    // has none of earlier launches; one out of reach is read again at the next need, sparing the transfers taken in
+    // until then.
     private fun loaded(epoch: Int, result: LoadResult) {
         if (reattach != Reattach.Loading(epoch)) return
         try {
             when (result) {
                 is LoadResult.Records -> {
-                    // Done first, so the steps of the transfers it rebuilds see the load through.
+                    // Done first, so the steps of the transfers it rebuilds see the load through, and the calls that
+                    // waited for it are answered also once applying its records threw, as Swift's defer ends its waits.
                     reattach = Reattach.Done(epoch, result.transfers.map { it.record.id })
                     reattachRecords(result.transfers, result.stagingDirectory)
                 }
@@ -1550,10 +1641,6 @@ internal class TransferCoordinator(
                 is LoadResult.Unreadable -> reattach = Reattach.OutOfReach(result.error)
             }
         } finally {
-            val state = reattach
-            val waiters = reattachWaiters.toList()
-            reattachWaiters.clear()
-            if (waiters.isNotEmpty()) later { waiters.forEach { it.complete(state) } }
             resolvePendingStages()
         }
     }
@@ -1561,7 +1648,8 @@ internal class TransferCoordinator(
     // Applies a load's records, oldest first (§5.17 step 3). Each record no transfer here has, and none taken in
     // before the load: an unfinished one is rebuilt into its machine, an uploadData's of its copy in
     // [stagingDirectory], or failed if none can go on from it; a finished one no handle got is kept for listTransfers,
-    // up to the limit, the rest left in the store, as a delivered one that only owes its abort is, for cleanup. The
+    // up to the limit this process's untaken results count toward too, the rest left in the store, as a delivered one
+    // that only owes its abort is, for cleanup, and one of a kind this version doesn't know, which no list shows. The
     // rebuilt ones then take a client's context, if one is available.
     private fun reattachRecords(stored: List<StoredTransfer>, stagingDirectory: File?) {
         val takenIn = takenInBeforeLoad.toSet()
@@ -1577,7 +1665,7 @@ internal class TransferCoordinator(
             if (id in takenIn || id in entries || id in awaitingWorkManager || id in undelivered) return@forEach
             if (record.isTerminal) {
                 if (record.delivered) return@forEach
-                if (undelivered.size >= UNDELIVERED_LIMIT) {
+                if (keptForList() >= UNDELIVERED_LIMIT) {
                     left += 1
                     return@forEach
                 }
@@ -1600,7 +1688,7 @@ internal class TransferCoordinator(
                 )
                 if (machine == null) {
                     failed += 1
-                    if (!failUnrebuilt(record, stagingDirectory)) left += 1
+                    if (!failUnrebuilt(record, stagingDirectory) && record.kind is TransferKind) left += 1
                 } else {
                     takeIn(record, machine)
                     rebuilt += 1
@@ -1609,8 +1697,8 @@ internal class TransferCoordinator(
         }
         logger.debug {
             "Transfer coordinator $hash16 loaded ${stored.size} saved transfers: it rebuilt $rebuilt, kept $kept " +
-                "finished ones for a list, failed $failed it can't resume and skipped $skipped with no result; " +
-                "it left $left finished ones in its store, past the $UNDELIVERED_LIMIT it keeps."
+                "finished ones for a list, failed $failed it can't resume and skipped $skipped with no result to " +
+                "list; it left $left finished ones in its store, past the $UNDELIVERED_LIMIT it keeps."
         }
         bindRebuilt()
         val waiting = unbound.count { id -> entries[id]?.let { wantsContext(it) } == true }
@@ -1620,8 +1708,9 @@ internal class TransferCoordinator(
     }
 
     // Takes in transfer [record], rebuilt into [machine]: it goes on from the record's revision, creation and order,
-    // with no handle until listTransfers makes one and no context until one binds it (§5.10). Not a submit, it neither
-    // waits for WorkManager's probe nor is refused, and counts for the hold from this first step, which shows it.
+    // with no handle until its first listing makes one and no context until one binds it (§5.10). Not a submit, it
+    // neither waits for WorkManager's probe nor is refused, and counts for the hold from this first step, which shows
+    // it.
     private fun takeIn(record: TransferRecord, machine: TransferMachine) {
         val entry = TransferEntry(
             id = record.id,
@@ -1645,7 +1734,8 @@ internal class TransferCoordinator(
     // failed download's does (§5.15), so a death between the two leaves the record to fail again, not an orphan file;
     // then it is saved failed and undelivered at its next revision, dated now, its upload ID kept for cleanup's abort,
     // and only then an uploadData's staged copy goes, as an ended upload's does (§5.15). It is kept for listTransfers
-    // unless the limit is reached; returns whether it is.
+    // unless the limit is reached, or its kind is one this version doesn't know, which no list shows, as Swift's store
+    // drops such a row at its read; returns whether it is kept.
     private fun failUnrebuilt(record: TransferRecord, stagingDirectory: File?): Boolean {
         val error = ReattachErrors.cannotResume(record)
         val failed = record.copy(
@@ -1659,7 +1749,7 @@ internal class TransferCoordinator(
         enqueue(record.id, StoreWriter.Write.Upsert(failed))
         record.stagedCopy(stagingDirectory)?.let { writer.deleteFiles(record.id, listOf(it)) }
         logger.debug { "Transfer coordinator $hash16 failed saved transfer ${record.id.value}: it can't resume it." }
-        if (undelivered.size >= UNDELIVERED_LIMIT) return false
+        if (record.kind !is TransferKind || keptForList() >= UNDELIVERED_LIMIT) return false
         undelivered[record.id] =
             UndeliveredTransfer(failed, Result.Failure(error), failed.finalProgress, ++lastSequence)
         return true
@@ -1671,6 +1761,157 @@ internal class TransferCoordinator(
         val name = record.partialName ?: return null
         val directory = record.localPath?.takeIf { it.isAbsolute }?.parentFile ?: return null
         return File(directory, name)
+    }
+
+    // A listTransfers call, after its bucket (§4.7): its client binds, binding the rebuilt transfers that wait for a
+    // context, as a registration does (§5.10), then it waits for WorkManager's answer as a persisted submit does (D53),
+    // then for the store's load, a need of the store like any other (§5.17 step 1), which reattach applies first.
+    private fun listRequested(input: CoordinatorInput.ListTransfers) {
+        val list = WaitingList(input.reply)
+        waitingLists[input.token] = list
+        bindClient(input.context)
+        if (holds != null && !workManagerChecked) {
+            list.awaitingWorkManager = true
+            probeWorkManager()
+        } else {
+            needStore()
+        }
+    }
+
+    // Each list whose waits are over, in call order: a store out of reach fails it with the store's own error (D37); a
+    // refused one lists this process's transfers, and a loaded one those its load rebuilt or kept too.
+    private fun answerLists() {
+        if (waitingLists.isEmpty() || reattach is Reattach.Loading) return
+        val ready = waitingLists.filterValues { !it.awaitingWorkManager }
+        ready.forEach { (token, list) ->
+            waitingLists.remove(token)
+            val answer = try {
+                when (val state = reattach) {
+                    is Reattach.OutOfReach -> Result.Failure(CoordinatorErrors.storeOutOfReach(state.error))
+                    else -> {
+                        if (state is Reattach.Refused) noteRefusedList(state.reason)
+                        Result.Success(listed(token))
+                    }
+                }
+            } catch (e: Throwable) {
+                // A bug fails the call alone, never the pump or a transfer, and offers nothing.
+                logger.warn { "Transfer coordinator $hash16 could not list its transfers: ${e.javaClass.name}." }
+                Result.Failure(CoordinatorErrors.listDefect(e))
+            }
+            later { list.reply.complete(answer) }
+        }
+    }
+
+    // Once per coordinator: a list in a process whose store keeps its records in memory has no earlier launch's.
+    private fun noteRefusedList(reason: MemoryOnlyReason) {
+        if (loggedRefusedList) return
+        loggedRefusedList = true
+        logger.info {
+            "Transfer coordinator $hash16 lists only this process's transfers: its store keeps its records in memory " +
+                "(${reason.name.lowercase()})."
+        }
+    }
+
+    // D37's list for call [token]: each persisted transfer whose key is known, oldest first, with its live operation or
+    // a new one onto its handle, which a rebuilt one gets at its first listing; a finished one only while no result()
+    // call or listing has taken its result, offered to this call alone until it settles; and each finished one a load
+    // kept or reattach failed, with a new operation holding its result, offered so too. Built whole before any offer is
+    // made, so a throw offers nothing.
+    private fun listed(token: Long): List<S3Transfer> {
+        val bucket = S3BucketInfo(scope.bucket, scope.region)
+        val found = ArrayList<ListedEntry>()
+        val offered = ArrayList<TransferEntry>()
+        entries.values.forEach { entry ->
+            // Never a downloadData, nor a transfer whose key isn't known yet, which has no record.
+            val kind = entry.kind ?: return@forEach
+            val record = entry.record ?: return@forEach
+            val handle = entry.handle ?: handleFor(entry, kind)
+            val finished = entry.deliveredToHandle
+            if (finished && (entry.offeredTo != null || handle.taken)) return@forEach
+            val listedKind = handle.listedKind(operationOf(entry, handle)) ?: return@forEach
+            val transfer = listedTransfer(record, kind, listedKind, bucket)
+            found += ListedEntry(transfer, record.createdAtMs, entry.sequence, entry.id)
+            if (finished) offered += entry
+        }
+        val loaded = ArrayList<UndeliveredTransfer>()
+        undelivered.values.forEach { kept ->
+            if (kept.offeredTo != null) return@forEach
+            // Only a kind this version knows is kept: no list could show another.
+            val kind = kept.record.kind as? TransferKind ?: return@forEach
+            val handle = HandleRef.of(kind, kept.id, kept.final, control, environment.delivery)
+            handle.finish(kept.outcome, kept.final)
+            val listedKind = handle.listedKind(handle.newOperation()) ?: return@forEach
+            val transfer = listedTransfer(kept.record, kind, listedKind, bucket)
+            found += ListedEntry(transfer, kept.record.createdAtMs, kept.sequence, kept.id)
+            loaded += kept
+        }
+        if (offered.isNotEmpty() || loaded.isNotEmpty()) {
+            offered.forEach { it.offeredTo = token }
+            loaded.forEach { it.offeredTo = token }
+            offers[token] = offered.map { it.id } + loaded.map { it.id }
+        }
+        return found.sortedWith(ListedEntry.ORDER).map { it.transfer }
+    }
+
+    // A rebuilt transfer's first listing gives it a handle showing what it last reported, which it reports to from then
+    // on; one that finished with no handle has it finished at once with the result it kept, as Swift's operation(of:)
+    // makes a handle for a transfer that has none.
+    private fun handleFor(entry: TransferEntry, kind: TransferKind): HandleRef<*> {
+        val handle = HandleRef.of(kind, entry.id, entry.reported, control, environment.delivery)
+        entry.handle = handle
+        if (entry.resultKept) {
+            handle.finish(checkNotNull(entry.outcome), entry.machine.progress)
+            entry.resultKept = false
+            entry.deliveredToHandle = true
+        }
+        return handle
+    }
+
+    // [entry]'s live operation, its weak reference read once, or a new one onto [handle], tracked in its place, so
+    // concurrent lists agree on it while the app holds it.
+    private fun operationOf(entry: TransferEntry, handle: HandleRef<*>): S3Operation<*> {
+        entry.operation?.get()?.let { return it }
+        return handle.newOperation().also { entry.operation = releases.track(entry.id, it) }
+    }
+
+    // Call [token]'s last input: one that gave up while it waited waits no more, and each finished transfer it was
+    // offered is delivered if it returned them, its handle marked taken and its record then settled by closeRecord as a
+    // result() call's is, or else stays for the next call. One a result() call took meanwhile was settled then.
+    private fun listSettled(token: Long, taken: Boolean) {
+        waitingLists.remove(token)
+        val offered = offers.remove(token) ?: return
+        var handedOut = 0
+        offered.forEach { id ->
+            val entry = entries[id]?.takeIf { it.offeredTo == token }
+            if (entry != null) {
+                entry.offeredTo = null
+                if (!taken || entry.handle?.markTaken() != true) return@forEach
+                handedOut += 1
+                untaken -= id
+                guarded(entry) { closeRecord(entry) }
+                return@forEach
+            }
+            val kept = undelivered[id]?.takeIf { it.offeredTo == token } ?: return@forEach
+            kept.offeredTo = null
+            if (!taken) return@forEach
+            handedOut += 1
+            undelivered.remove(id)
+            guarded(id, null) { settleLoaded(kept) }
+        }
+        if (handedOut > 0) logger.debug { "Transfer coordinator $hash16 handed out $handedOut finished transfers." }
+    }
+
+    // A handed-out result a load kept or reattach failed, which has no entry for closeRecord: its record goes, or, while
+    // its abort is owed, is written again delivered at its next revision, dated now, as Swift's settleDelivered settles
+    // an undelivered transfer's.
+    private fun settleLoaded(kept: UndeliveredTransfer) {
+        val record = kept.record
+        if (!record.owesAbort) {
+            enqueue(kept.id, StoreWriter.Write.Delete)
+            return
+        }
+        val delivered = record.copy(revision = record.revision + 1, updatedAtMs = clock.wallNow(), delivered = true)
+        enqueue(kept.id, StoreWriter.Write.Upsert(delivered))
     }
 
     // Gives Due, at the time the wake woke, to every transfer whose deadline has passed, earliest first, and sends each
@@ -1950,7 +2191,8 @@ internal class TransferCoordinator(
         environment.delivery.scope.launch { block() }
     }
 
-    // Fails the transfer whose work threw, writing its record failed if it has one; logs only the throwable's class.
+    // Fails the transfer whose work threw, writing its record failed if it has one, or the list call whose input threw,
+    // so its caller doesn't wait for ever; logs only the throwable's class.
     private fun defect(input: CoordinatorInput?, error: Throwable) {
         val id = current
         current = null
@@ -1958,6 +2200,11 @@ internal class TransferCoordinator(
             logger.warn {
                 val transfer = id?.let { " in transfer ${it.value}" }.orEmpty()
                 "Transfer coordinator $hash16 hit an internal error$transfer: ${error.javaClass.name}."
+            }
+            if (input is CoordinatorInput.ListTransfers) {
+                waitingLists.remove(input.token)
+                val failure = Result.Failure(CoordinatorErrors.listDefect(error))
+                later { input.reply.complete(failure) }
             }
             if (id != null) fail(id, CoordinatorErrors.defect(error), input)
         } catch (e: Throwable) {
@@ -2024,9 +2271,16 @@ internal class TransferCoordinator(
         transferContexts = entries.values.associate { entry -> entry.id to entry.context },
         undelivered = undelivered.values.toList(),
         keptResults = entries.values.filter { it.resultKept }.associate { it.id to checkNotNull(it.outcome) },
-        reattachWaiters = reattachWaiters.size,
-        takenInBeforeLoad = takenInBeforeLoad.size
+        takenInBeforeLoad = takenInBeforeLoad.size,
+        waitingLists = waitingLists.keys.toList(),
+        listOffers = offers.mapValues { it.value.toList() },
+        untakenResults = untaken.toList()
     )
+
+    // A listTransfers call waiting for WorkManager's answer, then for the store's load, with its reply.
+    private class WaitingList(val reply: CompletableDeferred<Result<List<S3Transfer>, AmplifyS3Exception>>) {
+        var awaitingWorkManager = false
+    }
 
     private class RunningEffect(
         val job: Job,
@@ -2078,8 +2332,10 @@ internal class TransferCoordinator(
         const val IMPORTANCE_POLL_INTERVAL = 30_000_000_000L
 
         /**
-         * How many finished transfers no handle got it keeps for listTransfers from a load, those reattach failed
-         * included, so an app that never lists them doesn't fill its memory (§5.17 step 3); the rest wait in the store.
+         * How many finished results it keeps for listTransfers, those a load kept or reattach failed and this
+         * process's that no call has taken together, before one no result() call can take waits in the store alone,
+         * so an app that never lists them doesn't fill its memory: Swift's `undeliveredLimit`, 1,000 (D35, D37, §5.17
+         * step 3).
          */
         const val UNDELIVERED_LIMIT = 1_000
 
@@ -2148,8 +2404,12 @@ internal data class CoordinatorSnapshot(
     val undelivered: List<UndeliveredTransfer>,
     /** The results of transfers rebuilt from the store that finished with no handle, kept for listTransfers. */
     val keptResults: Map<TransferId, TransferOutcome>,
-    /** The lists waiting for the load in flight. */
-    val reattachWaiters: Int,
     /** The transfers it took in before a load's records were applied, which that load spares. */
-    val takenInBeforeLoad: Int
+    val takenInBeforeLoad: Int,
+    /** The listTransfers calls waiting for WorkManager's answer or the store's load, by token, in call order. */
+    val waitingLists: List<Long>,
+    /** The finished transfers each call's reply offered, by token, until the call settles. */
+    val listOffers: Map<Long, List<TransferId>>,
+    /** This process's finished transfers whose results no call has taken, kept for a list (D35), oldest first. */
+    val untakenResults: List<TransferId>
 )

@@ -19,10 +19,19 @@ import com.amplifyframework.storage.s3.client.AmplifyS3Client
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.S3ListTransfersOptions
 import com.amplifyframework.storage.s3.client.S3Transfer
-import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 
-// PR 01 shell; the listTransfers PR replaces the body inside request, which checks first that the client is open.
-@Suppress("UNUSED_PARAMETER")
+/**
+ * listTransfers' body, still named for the PR 01 shell so AmplifyS3Client.kt's call is unchanged (§4.7, D37): after
+ * the closed check, the bucket, whose failure builds no coordinator; then its scope's coordinator binds the client,
+ * waits for WorkManager's answer and the store's load, and lists. No `withContext` wraps the call, so the coordinator
+ * checks the caller's own cancellation before it hands out a finished transfer.
+ */
 internal suspend fun AmplifyS3Client.listTransfersShell(
     options: S3ListTransfersOptions
-): Result<List<S3Transfer>, AmplifyS3Exception> = core.request { throw notYetImplemented("listTransfers") }
+): Result<List<S3Transfer>, AmplifyS3Exception> = core.request {
+    val scope = core.context.buckets.scope(options.bucket, accelerate = false)
+    when (val listed = core.runtime.registry.coordinator(scope).listTransfers(core.context)) {
+        is Result.Success -> listed.data
+        is Result.Failure -> throw listed.error
+    }
+}

@@ -18,7 +18,8 @@ import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.S3ByteRange
 import com.amplifyframework.storage.s3.client.S3Path
-import com.amplifyframework.storage.s3.client.internal.TransferCommand
+import com.amplifyframework.storage.s3.client.S3Transfer
+import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.machines.PartPlan
 import com.amplifyframework.storage.s3.client.internal.machines.UploadDataMachine
@@ -67,14 +68,18 @@ import com.amplifyframework.storage.s3.client.support.sparseFile
 import com.amplifyframework.storage.s3.client.support.sqliteStore
 import com.amplifyframework.storage.s3.client.support.submitDownloadFile
 import com.amplifyframework.storage.s3.client.support.submitUpload
+import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.storage.s3.client.support.wholeObject
+import com.amplifyframework.testutils.assertions.shouldBeFailure
+import com.amplifyframework.testutils.assertions.shouldBeSuccess
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.kotest.matchers.types.shouldBeSameInstanceAs
 import java.io.File
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
@@ -92,8 +97,8 @@ import org.junit.rules.Timeout
  * Reattach across a process death, with the process-death harness (§7 rule 6) over real SQLite stores: a process is
  * killed at an input boundary, and the next resumes what it saved with a warm start (D50), which a client's
  * construction sends once PR 31 wires it (known limit 3), and no submit: §5.22's crash windows mid-PutObject, mid-part
- * of a multipart upload and mid-download; an uploadData killed while paused, which the next resumes at a command, as
- * its handle would send one; and a record no machine can go on from, failed once.
+ * of a multipart upload and mid-download; and a record no machine can go on from, failed once and listed once. A paused
+ * upload and a paused uploadData are each handed from one process's client to the next one's through a list.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReattachRestartTest {
@@ -262,20 +267,23 @@ class ReattachRestartTest {
         }
 
     /**
-     * An uploadData killed while paused resumes in the next process from the staged copy its paused record names, read
-     * from the scope's staging directory by the store's load: rebuilt paused, it sends nothing until its resume, which
-     * checks the copy and sends it whole, and the copy goes once the upload completes (§5.22, §5.15).
+     * An uploadData killed while paused is listed by a client of the next process, paused and with no local file, and
+     * resumes from the staged copy its paused record names, which the store's load reads from the scope's staging
+     * directory: rebuilt paused, it sends nothing until the listed operation's resume, which checks the copy and sends
+     * it whole, and the copy goes once the upload completes (§5.22, §5.15; Swift's
+     * testAnUploadDataWhoseCopyOutlivedADrainIsResumedByAnotherClient, with the process death in place of a drain).
      *
      * - Given: a first process whose uploadData of 100 bytes was staged, saved and sent, then paused
      * - When:
-     *    - the process dies there; a second process registers a client for the bucket and warms it up, and the upload
-     *      is then resumed
+     *    - the process dies there; a client of a second process lists the bucket's transfers, and resumes the upload
+     *      with the listed operation
      * - Then:
-     *    - the paused record named the copy, with no local file; the second process sent nothing until the resume, then
-     *      one PutObject of the whole copy, saved its resume and its completion, and deleted the copy
+     *    - the paused record named the copy, with no local file; the list has the upload, paused, with its key and no
+     *      local file; nothing was sent until the resume, then one PutObject of the whole copy, with the listing
+     *      client's context; its result is the object, and its record and the copy are then gone
      */
     @Test
-    fun `an uploadData killed while paused resumes from its staged copy in the next process`() =
+    fun `an uploadData whose copy outlived its process is listed and resumed by the next process's client`() =
         runTest(timeout = 50.seconds) {
             // Given
             val stores = folder.newFolder()
@@ -293,16 +301,21 @@ class ReattachRestartTest {
             harness.kill(first)
             val atTheKill = savedRecord(stores)
             val second = harness.start()
-            second.register(second.context)
+            val client = testContext()
             second.transport.script(PUT, putSucceeds("\"etag-1\""))
-            second.coordinator.warmStart()
+            val listed = second.coordinator.listTransfers(client).shouldBeSuccess().data
             advanceUntilIdle()
             val sentWhilePaused = second.transport.calls.size
             val copyWhilePaused = copy.exists()
-            second.coordinator.control.send(id, TransferCommand.RESUME)
-            advanceUntilIdle()
-            val kept = second.coordinator.snapshot().keptResults
+            val operation = (listed.single().kind as S3Transfer.Kind.Upload).operation
+            val stateWhenListed = operation.state
+            operation.resume()
+            val result = operation.result()
+            second.coordinator.quiesce()
             harness.killAll()
+            val store = sqliteStore(stores)
+            val left = store.load()
+            store.close()
 
             // Then
             atTheKill.run {
@@ -311,15 +324,19 @@ class ReattachRestartTest {
                 stagedName shouldBe copy.name
                 localPath shouldBe null
             }
+            listed.single().run {
+                transferId shouldBe id.value
+                path shouldBe "public/notes.txt"
+                localFile shouldBe null
+            }
+            stateWhenListed shouldBe S3TransferState.PAUSED
             sentWhilePaused shouldBe 0
             copyWhilePaused.shouldBeTrue()
             val put = second.transport.puts("public/notes.txt").single()
             (put.body as UploadBody.FileRegion).run { Triple(file, start, endInclusive) } shouldBe Triple(copy, 0L, 99L)
-            val done = savedRecord(stores)
-            done.status shouldBe TransferStatus.COMPLETED
-            done.revision shouldBe atTheKill.revision + 2
-            done.resultETag shouldBe "\"etag-1\""
-            kept.getValue(id).shouldBeInstanceOf<Result.Success<*>>()
+            second.transportContexts.single() shouldBeSameInstanceAs client
+            result.shouldBeSuccess().data.item.eTag shouldBe "\"etag-1\""
+            left.shouldBeEmpty()
             copy.exists().shouldBeFalse()
         }
 
@@ -369,18 +386,20 @@ class ReattachRestartTest {
         }
 
     /**
-     * A record no machine can go on from is failed once: the process that loads it saves it failed, and the next
-     * keeps it as a finished result no handle got, with the error it saved, writing nothing, so listTransfers lists it
-     * once (MC 26; Swift's testTheFailureOfARecordItCannotRebuildIsSavedForALaterCoordinator, up to the hand-out).
+     * A record no machine can go on from is failed once: the process that loads it saves it failed, and a later one
+     * keeps it as a finished result no handle got, with the error it saved, writing nothing, until a list of one hands
+     * it out once, when its record goes (MC 26; Swift's
+     * testTheFailureOfARecordItCannotRebuildIsSavedForALaterCoordinator).
      *
      * - Given: a store an earlier version left with an upload in a state this version doesn't know
      * - When:
-     *    - a first process warms the bucket up and dies, and a second does too
+     *    - a first process warms the bucket up and dies, a second does too, and a third lists its transfers
      * - Then:
-     *    - the first saved it failed at revision 4; the second kept it, failed with the same texts, and left it at 4
+     *    - the first saved it failed at revision 4; the second kept it, failed with the same texts, and left it at 4;
+     *      the third's list has it once, failed with those texts, and the store then holds nothing
      */
     @Test
-    fun `a record no machine can go on from is failed by one process and kept by the next`() =
+    fun `a record no machine can go on from is failed by one process and listed once by a later one`() =
         runTest(timeout = 50.seconds) {
             // Given
             val stores = folder.newFolder()
@@ -401,7 +420,17 @@ class ReattachRestartTest {
             second.coordinator.warmStart()
             advanceUntilIdle()
             val kept = second.coordinator.snapshot().undelivered
+            harness.kill(second)
+            val keptAt = savedRecord(stores).revision
+            val third = harness.start()
+            val listed = third.coordinator.listTransfers(third.context).shouldBeSuccess().data
+            val listedOperation = (listed.single().kind as S3Transfer.Kind.Upload).operation
+            val listedError = listedOperation.result().shouldBeFailure().error
+            third.coordinator.quiesce()
             harness.killAll()
+            val store = sqliteStore(stores)
+            val left = store.load()
+            store.close()
 
             // Then
             failed.status shouldBe TransferStatus.FAILED
@@ -411,7 +440,67 @@ class ReattachRestartTest {
             val error = (kept.single().outcome as Result.Failure).error
             error.shouldBeInstanceOf<AmplifyS3TransferException>()
             error.message shouldBe ReattachErrors.cannotResume(saved).message
-            savedRecord(stores).revision shouldBe 4
-            second.transport.calls.shouldBeEmpty()
+            keptAt shouldBe 4
+            listed.map { it.transferId } shouldBe listOf(saved.id.value)
+            listedError.shouldBeInstanceOf<AmplifyS3TransferException>()
+            (listedError.message to listedError.recoverySuggestion) shouldBe
+                ReattachErrors.cannotResume(saved).run { message to recoverySuggestion }
+            left.shouldBeEmpty()
+            (second.transport.calls + third.transport.calls).shouldBeEmpty()
+        }
+
+    /**
+     * An upload paused in a process that then dies is listed by a client of the next process, paused, with its ID, key
+     * and file; that client's resume, through the listed operation, sends it whole with that client's context, and it
+     * completes: the unit counterpart of the device test (Swift's
+     * testAClosedClientsPausedUploadIsListedByANewClientAndCompletes, with the process death in place of a drain).
+     *
+     * - Given: a first process whose upload of a 100-byte file is paused while its PutObject runs, and which then dies
+     * - When:
+     *    - a client of a second process lists the bucket's transfers, and resumes the upload with the listed operation
+     * - Then:
+     *    - the record was saved paused; the list has the upload, paused, with its ID, key and file; the resume's one
+     *      PutObject went with the listing client's context and sent the whole file, and the result is the object
+     */
+    @Test
+    fun `an upload paused in a process that died is listed by the next process's client, whose resume completes it`() =
+        runTest(timeout = 50.seconds) {
+            // Given
+            val stores = folder.newFolder()
+            val local = folder.newFile("photo.jpg").apply { writeBytes(ByteArray(100) { it.toByte() }) }
+            val harness = ProcessDeathHarness(stores, testScheduler)
+            val first = harness.start()
+            first.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()))
+            val upload = first.submitUpload(local, key = "public/photo.jpg")
+            advanceUntilIdle()
+            upload.operation.pause()
+            advanceUntilIdle()
+            first.coordinator.quiesce()
+            harness.kill(first)
+            val atTheKill = savedRecord(stores)
+
+            // When
+            val second = harness.start()
+            val client = testContext()
+            second.transport.script(PUT, putSucceeds("\"etag-1\""))
+            val listed = second.coordinator.listTransfers(client).shouldBeSuccess().data
+            val operation = (listed.single().kind as S3Transfer.Kind.Upload).operation
+            val stateWhenListed = operation.state
+            operation.resume()
+            val result = operation.result()
+            harness.killAll()
+
+            // Then
+            atTheKill.status shouldBe TransferStatus.PAUSED
+            listed.single().run {
+                transferId shouldBe upload.id.value
+                path shouldBe "public/photo.jpg"
+                localFile shouldBe local
+            }
+            stateWhenListed shouldBe S3TransferState.PAUSED
+            second.transportContexts.single() shouldBeSameInstanceAs client
+            val put = second.transport.puts().single()
+            (put.body as UploadBody.FileRegion).run { start to endInclusive } shouldBe (0L to 99L)
+            result.shouldBeSuccess().data.item.eTag shouldBe "\"etag-1\""
         }
 }

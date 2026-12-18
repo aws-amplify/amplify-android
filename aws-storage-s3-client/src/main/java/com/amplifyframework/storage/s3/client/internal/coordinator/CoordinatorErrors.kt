@@ -16,6 +16,7 @@ package com.amplifyframework.storage.s3.client.internal.coordinator
 
 import com.amplifyframework.storage.s3.client.AmplifyS3ConfigurationException
 import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
+import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import java.io.IOException
@@ -72,10 +73,33 @@ internal object CoordinatorErrors {
     )
 
     /** A persisted transfer refused before it started, since WorkManager's `getInstance` threw [error] (D53, Q23). */
-    fun workManagerUnavailable(error: Throwable) = AmplifyS3ConfigurationException(
+    fun workManagerUnavailable(error: Throwable) = workManagerError(error, then = "start the transfer again")
+
+    /** A listTransfers call refused, as its bucket's persisted transfers are, since `getInstance` threw [error] (D53). */
+    fun workManagerUnavailableToList(error: Throwable) = workManagerError(error, then = "list the transfers again")
+
+    /**
+     * A listTransfers call while its bucket's transfer store can't be read, as before the device's first unlock (D37):
+     * the store's own text, which names no key or path, and its redacted cause. The SQLite store retries a locked
+     * user's open at the first call after the unlock, and any other failed open only 30 s after it.
+     */
+    fun storeOutOfReach(error: AmplifyS3TransferException) = AmplifyS3TransferException(
+        error.message ?: "The transfer store can't be read now.",
+        "Call listTransfers again later, such as once the device is unlocked or after half a minute.",
+        error.cause
+    )
+
+    /** A bug in listing the transfers, which fails that call alone. */
+    fun listDefect(error: Throwable) = AmplifyS3UnknownException(
+        "The transfers could not be listed because of an internal error.",
+        "Call listTransfers again; if this happens again, report it with the error's cause.",
+        RedactedCause(error)
+    )
+
+    private fun workManagerError(error: Throwable, then: String) = AmplifyS3ConfigurationException(
         "WorkManager is not initialized: saved transfers can't continue in the background without it.",
         "Let WorkManager's initializer run, or call WorkManager.initialize in Application.onCreate, or implement " +
-            "Configuration.Provider in your Application; then start the transfer again.",
+            "Configuration.Provider in your Application; then $then.",
         RedactedCause(error)
     )
 }

@@ -19,17 +19,24 @@ import com.amplifyframework.storage.s3.client.AmplifyS3CancelledException
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.S3DownloadDataResult
 import com.amplifyframework.storage.s3.client.S3DownloadResult
+import com.amplifyframework.storage.s3.client.S3Operation
+import com.amplifyframework.storage.s3.client.S3Transfer
 import com.amplifyframework.storage.s3.client.S3TransferProgress
 import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.OperationRef
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
+import com.amplifyframework.storage.s3.client.internal.TransferControl
+import com.amplifyframework.storage.s3.client.internal.TransferDelivery
 import com.amplifyframework.storage.s3.client.internal.TransferHandle
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.MachineContext
+import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
+import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
 import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
@@ -41,19 +48,24 @@ import java.io.File
 
 /**
  * A transfer its coordinator drives: confined to the pump. It holds the handle strongly until the transfer is
- * delivered and forgotten, the operation weakly, and the submitting client's context strongly, with one of its users
- * until its delivery (T3), so the transfer keeps its credentials and SDK clients after that client is closed (§5.16).
- * One rebuilt from the store has no handle until listTransfers makes one (PR 29), and no context until a client's binds
- * it, which it then keeps, with one of its users until its delivery (§5.10).
+ * delivered and forgotten, the operation weakly, and the submitting client's context strongly, with one of its users,
+ * until its delivery (T3), so the transfer keeps its credentials and SDK clients after that client is closed (§5.16);
+ * kept past it for listTransfers, it holds neither. One rebuilt from the store has no handle until a listing makes it
+ * one, which it then reports to, and no context until a client's binds it, which it then keeps, with one of its users,
+ * until its delivery (§5.10).
  */
 internal class TransferEntry(
     val id: TransferId,
     /** The kind its records are written as; null for one that is never persisted. */
     val kind: TransferKind?,
-    val machine: TransferMachine,
-    /** Its handle; null for one rebuilt from the store, whose result waits for listTransfers. */
-    val handle: HandleRef<*>?,
-    /** The context of the client it runs with; null for one rebuilt from the store until a client's binds it. */
+    /** Its machine; once its result is kept, untaken, for listTransfers, a [FinishedMachine]. */
+    var machine: TransferMachine,
+    /** Its handle; null for one rebuilt from the store until its first listing makes it one (§5.17). */
+    var handle: HandleRef<*>?,
+    /**
+     * The context of the client it runs with; null for one rebuilt from the store until a client's binds it, and once
+     * its result is kept for listTransfers.
+     */
     var context: ServiceContext?,
     /** Its place in the order the coordinator took its transfers in, from 1. */
     val sequence: Long,
@@ -87,8 +99,8 @@ internal class TransferEntry(
     var outcome: TransferOutcome? = null
 
     /**
-     * Whether its handle has its result. D35's delivery is apart: its own handle's `result()` call returning it, or,
-     * from the listTransfers PR on, a listing's hand-out; either settles its record in `closeRecord`, as the end of its
+     * Whether its handle has its result. D35's delivery is apart: its own handle's `result()` call returning it, or a
+     * listing's hand-out, which marks the handle taken; either settles its record in `closeRecord`, as the end of its
      * abort does.
      */
     var deliveredToHandle = false
@@ -100,7 +112,10 @@ internal class TransferEntry(
      */
     var holdsUser = context != null
 
-    /** Whether it finished with no handle, as one rebuilt from the store may, its result kept for listTransfers. */
+    /**
+     * Whether it finished with no handle, as one rebuilt from the store may, its result kept for listTransfers, whose
+     * first listing of it makes its handle and finishes it at once.
+     */
     var resultKept = false
 
     /**
@@ -108,6 +123,9 @@ internal class TransferEntry(
      * pause or resume after, in order; heard once bound.
      */
     val heldCommands = mutableListOf<TransferCommand>()
+
+    /** The listTransfers call its finished result is offered to, until that call settles (§5.17); null for none. */
+    var offeredTo: Long? = null
 
     /** Whether its machine threw: it is failed, and given nothing again. */
     var broken = false
@@ -211,17 +229,39 @@ internal class AttemptState(val effect: EffectId, val request: AttemptRequest, v
         get() = request is AttemptRequest.Put || request is AttemptRequest.UploadPart
 }
 
-/** A transfer's handle, whatever its result type: the coordinator publishes to it and finishes it with an outcome. */
+/**
+ * A transfer's handle, whatever its result type: the coordinator publishes to it, finishes it with an outcome, and
+ * lists its transfer with an operation onto it.
+ */
 internal class HandleRef<T : Any> private constructor(
     val handle: TransferHandle<T>,
-    private val unwrap: (TransferValue) -> T?
+    private val unwrap: (TransferValue) -> T?,
+    // The kind listTransfers lists its transfer as; null for downloadData's, which is never listed.
+    private val listedAs: ((S3Operation<T>) -> S3Transfer.Kind)?
 ) {
     /** Publishes a non-terminal snapshot. */
     fun publish(progress: S3TransferProgress) = handle.publish(progress)
 
-    /** Whether this handle's result() has told the control, so a taken notice of its ID is its own. */
+    /**
+     * Whether its result is delivered (D35): this handle's result() told the control, so a taken notice of its ID is
+     * its own, or a listing's hand-out marked it.
+     */
     val taken: Boolean
         get() = handle.isTaken
+
+    /** Marks the result delivered for a listing's hand-out; false if a result() call took it first. */
+    fun markTaken(): Boolean = handle.markTaken()
+
+    /** A new operation onto this handle, for a listing of a transfer whose operation was released. */
+    fun newOperation(): S3Operation<T> = S3Operation(handle)
+
+    /** The kind its transfer is listed as, with [operation] onto this handle; null for downloadData's. */
+    fun listedKind(operation: S3Operation<*>): S3Transfer.Kind? {
+        // Sound: the entry tracks only operations onto this handle, its submit's or a listing's, of its result type.
+        @Suppress("UNCHECKED_CAST")
+        val own = operation as S3Operation<T>
+        return listedAs?.invoke(own)
+    }
 
     /**
      * Fails a handle whose transfer was never taken in, at the bytes and total it shows, without its machine; returns
@@ -239,24 +279,63 @@ internal class HandleRef<T : Any> private constructor(
                 ?: Result.Failure(CoordinatorErrors.mismatchedResult())
             is Result.Failure -> outcome
         }
-        val state = when (result) {
-            is Result.Success -> S3TransferState.COMPLETED
-            is Result.Failure ->
-                if (result.error is AmplifyS3CancelledException) S3TransferState.CANCELLED else S3TransferState.FAILED
-        }
-        return handle.finish(result, S3TransferProgress(last.transferredBytes, last.totalBytes, state))
+        return handle.finish(result, finalSnapshot(result, last))
     }
 
     companion object {
         /** An uploadFile or uploadData handle. */
-        fun upload(handle: TransferHandle<S3UploadResult>) = HandleRef(handle) { (it as? TransferValue.Upload)?.result }
+        fun upload(handle: TransferHandle<S3UploadResult>) =
+            HandleRef(handle, { (it as? TransferValue.Upload)?.result }) { S3Transfer.Kind.Upload(it) }
 
         /** A downloadFile handle. */
         fun download(handle: TransferHandle<S3DownloadResult>) =
-            HandleRef(handle) { (it as? TransferValue.Download)?.result }
+            HandleRef(handle, { (it as? TransferValue.Download)?.result }) { S3Transfer.Kind.Download(it) }
 
-        /** A downloadData handle. */
+        /** A downloadData handle, never listed. */
         fun data(handle: TransferHandle<S3DownloadDataResult>) =
-            HandleRef(handle) { (it as? TransferValue.Data)?.result }
+            HandleRef(handle, { (it as? TransferValue.Data)?.result }, listedAs = null)
+
+        /**
+         * A listing's new handle of transfer [id] of [kind], showing [initial]: one rebuilt from the store gets it at
+         * its first listing, and a finished one no handle got to hold its result (Swift's `operation(of:)`).
+         */
+        fun of(
+            kind: TransferKind,
+            id: TransferId,
+            initial: S3TransferProgress,
+            control: TransferControl,
+            delivery: TransferDelivery
+        ): HandleRef<*> = when (kind) {
+            TransferKind.UPLOAD_FILE, TransferKind.UPLOAD_DATA ->
+                upload(TransferHandle(id, initial, control, delivery))
+            TransferKind.DOWNLOAD_FILE -> download(TransferHandle(id, initial, control, delivery))
+        }
     }
+}
+
+/**
+ * The final snapshot of a transfer that ended with [result]: [last]'s bytes and total, completed, cancelled for
+ * [AmplifyS3CancelledException], else failed.
+ */
+internal fun finalSnapshot(result: Result<*, AmplifyS3Exception>, last: S3TransferProgress): S3TransferProgress {
+    val state = when (result) {
+        is Result.Success -> S3TransferState.COMPLETED
+        is Result.Failure ->
+            if (result.error is AmplifyS3CancelledException) S3TransferState.CANCELLED else S3TransferState.FAILED
+    }
+    return S3TransferProgress(last.transferredBytes, last.totalBytes, state)
+}
+
+/**
+ * What an entry holds in place of its machine once its result is kept, untaken, for listTransfers, whether its handle
+ * has it (`deliveredToHandle`) or it finished with none (`resultKept`), as Swift keeps an `UndeliveredTransfer` with no
+ * machine: its final snapshot, and nothing it can do.
+ */
+internal class FinishedMachine(override val progress: S3TransferProgress) : TransferMachine {
+    override val deadline: Long?
+        get() = null
+
+    override fun transition(event: TransferEvent, context: MachineContext): List<TransferAction> = emptyList()
+
+    override fun deepCopy(): TransferMachine = this
 }

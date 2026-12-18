@@ -457,6 +457,10 @@ class DownloadDataTest {
             val coordinator = engine.runtime.registry.coordinator(defaultScope)
             coordinator.snapshot().transfers.map { it.value } shouldBe listOf(paused.transferId)
             coordinator.snapshot().pendingWrites shouldBe 0
+
+            // And: listTransfers lists neither, never a downloadData (D37); its call reads the store, as any call does
+            client.listTransfers().shouldBeSuccess().data.shouldBeEmpty()
+            engine.store.writes.shouldBeEmpty()
             paused.cancel()
         }
 
