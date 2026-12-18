@@ -211,6 +211,45 @@ class UploadHeadersTest {
     }
 
     @Test
+    fun `the multipart route gives the error Swift's loop meets first, its names sorted as Swift sorts them`() {
+        // Given: metadata each of whose errors Swift's headerFailure, run on it, gives: names sorted as Swift compares
+        // strings, by their NFC forms' code points, so a Kelvin sign sorts as "K", a Greek question mark as ";" and a
+        // varia as "`", each between "Camera" and "camera"; U+FF1A before U+1F4F7, whose surrogates String.compareTo
+        // sorts first; "a" and a combining acute, as "á", after "b;"; and an empty name, which Swift's loop passes,
+        // beside the pair and beside each of Swift's later checks failing
+        val case = "Two metadata names differ only in case"
+        val pair = mapOf("Camera" to "X100", "camera" to "Z9")
+        val cases: List<Pair<Triple<Map<String, String>, String?, S3ServerSideEncryption?>, String>> = listOf(
+            Triple(pair + ("\u212Aelvin" to "1"), null, null) to "character U+212A",
+            Triple(pair + ("\u037Ex" to "1"), null, null) to "character U+037E",
+            Triple(pair + ("\u1FEF" to "1"), null, null) to "character U+1FEF",
+            Triple(mapOf("\uFF1A" to "1", "\uD83D\uDCF7" to "2"), null, null) to "character U+FF1A",
+            Triple(mapOf("Z;" to "1", "\u212A" to "2"), null, null) to "character U+212A",
+            Triple(mapOf("a\u0301" to "1", "b;" to "2"), null, null) to "character U+003B",
+            Triple(pair + ("" to "x"), null, null) to case,
+            Triple(mapOf("" to "x", "lens;" to "35"), null, null) to "character U+003B",
+            Triple(mapOf("" to "x"), "image/jpég", null) to "The content type has the character U+00E9",
+            Triple(mapOf("" to "x"), null, S3ServerSideEncryption.awsKms("")) to "The KMS key ID is empty.",
+            Triple(mapOf("" to "x".repeat(2_049)), null, null) to "The metadata is 2049 bytes"
+        )
+
+        // When / Then: the multipart route reports Swift's error for each
+        cases.forEachIndexed { row, (headers, text) ->
+            val (metadata, contentType, sse) = headers
+            withClue("row $row: $text") {
+                UploadHeaders.failure(metadata, contentType, sse, refuseCaseDuplicates = true).shouldNotBeNull()
+                    .message.orEmpty() shouldContain text
+            }
+        }
+
+        // And: an empty name with nothing else to refuse still fails, on either route: Android's own rule (PR 19)
+        listOf(true, false).forEach { refused ->
+            UploadHeaders.failure(mapOf("" to "x"), null, null, refused).shouldNotBeNull().message shouldBe
+                "A metadata name is empty, and metadata is sent as headers, whose names can't be empty."
+        }
+    }
+
+    @Test
     fun `the names are checked sorted, before the content type, so the same metadata reports the same name`() {
         // Given: two bad names, inserted in either order, and a bad content type
         val first = linkedMapOf("z z" to "1", "a:a" to "2")

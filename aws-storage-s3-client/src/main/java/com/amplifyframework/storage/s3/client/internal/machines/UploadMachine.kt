@@ -107,7 +107,8 @@ internal class UploadMachine private constructor(
     private var transferred: Long,
     private var item: S3Item?,
     private val stopped: MutableSet<AttemptTag>,
-    // The multipart upload a file larger than the threshold went to, which gets every event from then on.
+    // The multipart upload a file larger than the threshold went to, which gets every event from then on, the gate's
+    // changes among them, which its parts' watchdog follows.
     private var multipart: MultipartUploadMachine?
 ) : TransferMachine {
     /**

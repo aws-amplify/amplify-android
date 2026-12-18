@@ -17,6 +17,7 @@ package com.amplifyframework.storage.s3.client.internal.transport
 import aws.smithy.kotlin.runtime.text.encoding.encodeBase64String
 import com.amplifyframework.storage.s3.client.AmplifyS3ValidationException
 import com.amplifyframework.storage.s3.client.S3ServerSideEncryption
+import java.text.Normalizer
 import java.util.Locale
 
 /**
@@ -46,13 +47,15 @@ internal object UploadHeaders {
     fun contentType(contentType: String?): String = contentType ?: DEFAULT_CONTENT_TYPE
 
     /**
-     * The validation error for what an upload can't send as headers, the first in this order: a metadata name, the
-     * names sorted so the same metadata always reports the same one, the content type, [sse]'s KMS key ID, then the
-     * metadata's size, as [MAXIMUM_METADATA_BYTES] says it is counted; null if all can be sent. With
-     * [refuseCaseDuplicates], a name equal but for case to one sorted before it fails too, checked right after its
-     * characters, where Swift's multipart route checks it (c7588e4c4), so before the content type, the KMS key ID and
-     * the size: only a multipart upload passes it, since its Create would send one of the two ([encoded]). One
-     * PutObject sends that one, since Swift's, whose presign gives each name a query item of its own, refuses neither.
+     * The validation error for what an upload can't send as headers, the first Swift's multipart route meets, in this
+     * order: a metadata name, the names in Swift's order ([nameOrder]) so the same metadata always reports the same
+     * one, the content type, [sse]'s KMS key ID, then the metadata's size, as [MAXIMUM_METADATA_BYTES] says it is
+     * counted; then an empty name, Android's own rule, which Swift's loop passes, so it never hides Swift's error; null
+     * if all can be sent. With [refuseCaseDuplicates], a name equal but for case to one sorted before it fails too,
+     * checked right after its characters, where Swift's multipart route checks it (c7588e4c4), so before a later
+     * name's, the content type, the KMS key ID and the size: only a multipart upload passes it, since its Create would
+     * send one of the two ([encoded]). One PutObject sends that one, since Swift's, whose presign gives each name a
+     * query item of its own, refuses neither.
      */
     fun failure(
         metadata: Map<String, String>,
@@ -61,13 +64,7 @@ internal object UploadHeaders {
         refuseCaseDuplicates: Boolean = false
     ): AmplifyS3ValidationException? {
         val lowercased = HashSet<String>()
-        for (name in metadata.keys.sorted()) {
-            if (name.isEmpty()) {
-                return AmplifyS3ValidationException(
-                    "A metadata name is empty, and metadata is sent as headers, whose names can't be empty.",
-                    NAME_SUGGESTION
-                )
-            }
+        for (name in metadata.keys.sortedWith(nameOrder)) {
             name.firstCodePoint { !it.isTokenCharacter() }?.let { codePoint ->
                 return AmplifyS3ValidationException(
                     "A metadata name has the character ${codePoint.asCodePoint()}, which a header name can't hold, " +
@@ -106,6 +103,13 @@ internal object UploadHeaders {
                     "its UTF-8 bytes plus 12, so ASCII values take the fewest."
             )
         }
+        // Android's own rule, last: Swift's loop passes an empty name, so this never hides Swift's error.
+        if (metadata.containsKey("")) {
+            return AmplifyS3ValidationException(
+                "A metadata name is empty, and metadata is sent as headers, whose names can't be empty.",
+                NAME_SUGGESTION
+            )
+        }
         return null
     }
 
@@ -133,7 +137,7 @@ internal object UploadHeaders {
     fun encoded(metadata: Map<String, String>): Map<String, String> {
         val sent = LinkedHashMap<String, String>()
         val names = HashSet<String>()
-        for (name in metadata.keys.sorted()) {
+        for (name in metadata.keys.sortedWith(nameOrder)) {
             // A token is ASCII, so this is its ASCII lower case, as a header's name is compared.
             if (names.add(name.lowercase(Locale.ROOT))) sent[name] = headerValue(metadata.getValue(name))
         }
@@ -153,6 +157,25 @@ internal object UploadHeaders {
 
     private const val NAME_SUGGESTION =
         "Use metadata names of ASCII letters, digits and hyphens, such as \"camera-model\"."
+
+    // By code point, as Swift compares; String.compareTo puts a character past U+FFFF before U+E000 to U+FFFF.
+    private val codePointOrder = Comparator<String> { a, b ->
+        var i = 0
+        var j = 0
+        while (i < a.length && j < b.length) {
+            val x = a.codePointAt(i)
+            val y = b.codePointAt(j)
+            if (x != y) return@Comparator x.compareTo(y)
+            i += Character.charCount(x)
+            j += Character.charCount(y)
+        }
+        (a.length - i).compareTo(b.length - j)
+    }
+
+    // Swift's sort of names, by NFC form, so a Kelvin sign sorts as "K"; then as given, for names Swift holds as one key.
+    private val nameOrder: Comparator<String> =
+        compareBy(codePointOrder) { name: String -> Normalizer.normalize(name, Normalizer.Form.NFC) }
+            .then(codePointOrder)
 
     // RFC 9110's tchar: an ASCII letter or digit, or one of 15 symbols.
     private const val TOKEN_SYMBOLS = "!#$%&'*+-.^_`|~"

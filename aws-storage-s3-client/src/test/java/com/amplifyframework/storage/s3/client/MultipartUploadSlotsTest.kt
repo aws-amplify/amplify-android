@@ -18,6 +18,7 @@ import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.coordinator.TransferCoordinator
 import com.amplifyframework.storage.s3.client.internal.policy.GrantState
+import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
@@ -33,6 +34,7 @@ import com.amplifyframework.storage.s3.client.support.completed
 import com.amplifyframework.storage.s3.client.support.created
 import com.amplifyframework.storage.s3.client.support.engineTest
 import com.amplifyframework.storage.s3.client.support.objectBytes
+import com.amplifyframework.storage.s3.client.support.partUploaded
 import com.amplifyframework.storage.s3.client.support.partsMade
 import com.amplifyframework.storage.s3.client.support.serves
 import com.amplifyframework.storage.s3.client.support.sparseFile
@@ -61,11 +63,12 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 /**
- * Multipart uploads through a client in the scope's one cap of four data-request slots (D45): how their parts share
- * the slots with each other and with a downloadData, a pause that frees its slots at once (MC 23), the stops a paused
- * upload takes as ended at 30 s, which the coordinator then forgets (T6), and a gate that closes, which leaves the
- * parts in flight running (§5.8 rule 2). Swift's PartSlotTests ported by name where they port, with the real machine,
- * which inspects the file before each part's want (D47). Robolectric, since a client builds an SDK client.
+ * Multipart uploads through a client in the scope's one cap of four data-request slots (D45): how their parts share the
+ * slots with each other and with a downloadData, a pause that frees its slots at once (MC 23), the stops a paused
+ * upload takes as ended at 30 s, which the coordinator then forgets (T6), those of parts a block cut short too, and a
+ * gate that closes, which leaves the parts in flight running (§5.8 rule 2). Swift's PartSlotTests ported by name where
+ * they port, with the real machine, which inspects the file before each part's want (D47). Robolectric, since a client
+ * builds an SDK client.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -77,6 +80,7 @@ class MultipartUploadSlotsTest {
     val folder = TemporaryFolder()
 
     private val bucketScope = ScopeKey.of(testConfiguration.bucket, testConfiguration.region)
+    private val usable = NetworkState(available = true, validated = true, blocked = false, epoch = 0)
 
     private fun EngineHarness.client() =
         testClient(options = AmplifyS3ClientOptions { multipartUploadThreshold = 100 }, runtime = runtime)
@@ -280,6 +284,49 @@ class MultipartUploadSlotsTest {
     }
 
     @Test
+    fun `parts a block cut short and a pause then stopped are forgotten at 30 seconds, as any stop is`() =
+        engineTest { engine ->
+            // Given: an upload of two parts whose parts run on past a cancel and don't end, as writes blocked in the
+            // engine's socket would, and whose next attempts S3 takes
+            val stuck = PartGates(holdThroughCancel = true)
+            engine.transport.script(CREATE, created())
+            engine.transport.script(UPLOAD_PART, stuck.answer, stuck.answer, partUploaded, partUploaded)
+            engine.transport.script(COMPLETE, completed())
+            val operation = engine.upload("video.mov", 2)
+            runCurrent()
+            val id = TransferId(operation.transferId)
+
+            // When: Data Saver blocks the network at 1 s, so the cut at 3 s stops both parts' attempts, which run on;
+            // the upload is paused at 4 s
+            advanceTo(1.0)
+            engine.bucketCoordinator.network(usable.copy(blocked = true, epoch = 1))
+            advanceTo(3.0)
+            val atTheCut = operation.state
+            advanceTo(4.0)
+            operation.pause()
+            runCurrent()
+
+            // Then: the cut showed the upload waiting; the pause stopped the parts the cut had, which the upload awaits
+            // as stops until 34 s, then takes as ended, so the coordinator forgets them (T6), the upload paused
+            atTheCut shouldBe S3TransferState.WAITING
+            advanceTo(33.999)
+            engine.bucketCoordinator.snapshot().attempts.getValue(id).size shouldBe 2
+            advanceTo(34.0)
+            engine.bucketCoordinator.snapshot().attempts.getValue(id).shouldBeEmpty()
+            operation.state shouldBe S3TransferState.PAUSED
+
+            // And: their ETags, which then come, are dropped; once the block ends and the upload resumes, both parts
+            // are sent again and it completes
+            (1..2).forEach { stuck.upload(VIDEO, it) }
+            runCurrent()
+            operation.progress.first().transferredBytes shouldBe 0
+            engine.bucketCoordinator.network(usable.copy(epoch = 1))
+            operation.resume()
+            operation.result().shouldBeSuccess()
+            partsMade(engine.transport).size shouldBe 4
+        }
+
+    @Test
     fun `the slots are shared fairly between uploads and downloads`() = engineTest { engine ->
         // Given: an upload A of six parts, whose parts 1 to 4 run, then a downloadData D of the same bucket (PR 21),
         // then an upload B of three parts, which both wait for a slot
@@ -359,6 +406,7 @@ class MultipartUploadSlotsTest {
         const val B = "public/b.mov"
         const val C = "public/c.mov"
         const val D = "public/d.mov"
+        const val VIDEO = "public/video.mov"
         const val PART_SIZE = 5L * 1_024 * 1_024
     }
 }

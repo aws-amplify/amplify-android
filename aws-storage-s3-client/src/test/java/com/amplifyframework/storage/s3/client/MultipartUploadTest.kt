@@ -25,18 +25,23 @@ import com.amplifyframework.storage.s3.client.internal.transport.CompletedPart
 import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
+import com.amplifyframework.storage.s3.client.support.Answer
 import com.amplifyframework.storage.s3.client.support.EngineHarness
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.COMPLETE
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.CREATE
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.UPLOAD_PART
 import com.amplifyframework.storage.s3.client.support.PartGates
 import com.amplifyframework.storage.s3.client.support.RecordingTransferStore
+import com.amplifyframework.storage.s3.client.support.aborted
+import com.amplifyframework.storage.s3.client.support.abortedUploads
 import com.amplifyframework.storage.s3.client.support.callsOf
 import com.amplifyframework.storage.s3.client.support.complete
 import com.amplifyframework.storage.s3.client.support.completed
 import com.amplifyframework.storage.s3.client.support.create
 import com.amplifyframework.storage.s3.client.support.created
 import com.amplifyframework.storage.s3.client.support.engineTest
+import com.amplifyframework.storage.s3.client.support.fixedRandom
 import com.amplifyframework.storage.s3.client.support.moves
 import com.amplifyframework.storage.s3.client.support.part
 import com.amplifyframework.storage.s3.client.support.partUploaded
@@ -55,11 +60,16 @@ import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.io.File
+import kotlin.math.roundToLong
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.TestResult
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import org.junit.Rule
 import org.junit.Test
@@ -71,7 +81,8 @@ import org.robolectric.RobolectricTestRunner
 /**
  * uploadFile's multipart route through a client, on the engine's coordinator with a fake transport and virtual time
  * (§5.15): the Create's headers and none on the parts, each part a region of the file sent in place, the client's
- * part size, progress, the value, the checks before any request, and no part before the upload ID's write is done.
+ * part size, progress, the value, the checks before any request, no part before the upload ID's write is done, PR 20's
+ * hold, and the run gate's moves, which the parts' watchdog follows through the upload's machine (gate 0c).
  * Swift's MultipartUploadTests ported by name where they port; part copies, presigned URLs and the SSE route don't
  * (D41, D47, D16). Robolectric, since a client builds an SDK client.
  */
@@ -87,6 +98,11 @@ class MultipartUploadTest {
     private val bucketScope = ScopeKey.of(testConfiguration.bucket, testConfiguration.region)
     private val path = S3Path.fromString(KEY)
     private val target = ObjectTarget(bucketScope, KEY, accelerate = false)
+    private val twenty = S3StallTimeout.Interval(20.seconds)
+    private val usable = NetworkState(available = true, validated = true, blocked = false, epoch = 0)
+
+    // A hidden process whose hold run is attached, so the gate is open (§5.8).
+    private val underHold = RunGate(GrantState(visible = false, holdAttached = true, epoch = 0), usable)
 
     // A client on the engine whose threshold is 100 bytes, its transfers through the engine's fake transport.
     private fun EngineHarness.client(options: AmplifyS3ClientOptions = AmplifyS3ClientOptions { threshold() }) =
@@ -111,6 +127,19 @@ class MultipartUploadTest {
     }
 
     private suspend fun S3Operation<*>.snapshot(): S3TransferProgress = progress.first()
+
+    // An upload of two parts of 5 MiB, watched for 20 s.
+    private fun EngineHarness.uploadTwoParts(): S3Operation<S3UploadResult> =
+        client().uploadFile(path, file(10 * MIB), S3UploadFileOptions { progressStallTimeout = twenty })
+
+    // An UploadPart that moves no byte and never answers, unless it is cancelled.
+    private fun quiet(): Answer = waitsFor(CompletableDeferred(), partUploaded)
+
+    // Moves virtual time to [seconds] from the test's start, and runs what is due then.
+    private fun TestScope.advanceTo(seconds: Double) {
+        advanceTimeBy((seconds * 1_000).roundToLong() - currentTime)
+        runCurrent()
+    }
 
     // MARK: The requests
 
@@ -497,6 +526,141 @@ class MultipartUploadTest {
             engine.transport.callsOf(UPLOAD_PART).map { it.cancelled } shouldBe listOf(false, false)
             result.shouldBeSuccess()
             engine.transport.callsOf(COMPLETE).size shouldBe 1
+        }
+
+    // MARK: The run gate (gate 0c)
+
+    @Test
+    fun `a block a second before quiet parts' window ends holds their watchdog, so the cut, not a stall, ends them`() =
+        engineTest(gate = { underHold }, random = fixedRandom(0.5)) { engine ->
+            // Given: a background upload of two parts under a hold run, with a 20 s stall timeout, whose UploadParts
+            // move no byte, so its watchdog's window, open from 10 s, ends at 20 s
+            engine.transport.script(CREATE, created())
+            engine.transport.script(UPLOAD_PART, quiet(), quiet(), partUploaded, partUploaded)
+            engine.transport.script(COMPLETE, completed())
+            val coordinator = engine.runtime.registry.coordinator(bucketScope)
+            val operation = engine.uploadTwoParts()
+            runCurrent()
+            engine.transport.callsOf(UPLOAD_PART).size shouldBe 2
+
+            // When: at 19 s Data Saver blocks the network, and WorkManager stops the hold run 6 ms later, as on the 34
+            // image (spike S6)
+            advanceTo(19.0)
+            coordinator.network(usable.copy(blocked = true, epoch = 1))
+            advanceTo(19.006)
+            coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 1))
+
+            // Then: the upload's machine gave the change to its multipart upload, whose watchdog the closed gate held,
+            // so the window's end at 20 s, which would fail the upload with the stall error and abort it, stalled
+            // nothing
+            advanceTo(20.999)
+            operation.state shouldBe S3TransferState.IN_PROGRESS
+            engine.transport.callsOf(UPLOAD_PART).map { it.cancelled } shouldBe listOf(false, false)
+
+            // When: the block reaches 2 s
+            advanceTo(21.0)
+
+            // Then: the cut stopped both UploadParts, uncounted, and the upload waits for the gate, sending nothing for
+            // a minute
+            engine.transport.callsOf(UPLOAD_PART).map { it.cancelled } shouldBe listOf(true, true)
+            operation.state shouldBe S3TransferState.WAITING
+            advanceTo(81.0)
+            engine.transport.callsOf(UPLOAD_PART).size shouldBe 2
+
+            // When: Data Saver is turned off, and the hold run starts again
+            coordinator.network(usable.copy(epoch = 1))
+            coordinator.grant(GrantState(visible = false, holdAttached = true, epoch = 1))
+
+            // Then: both parts were sent again, each after its file check, and the Complete completed the upload, with
+            // nothing aborted
+            operation.result().shouldBeSuccess().data.item.eTag shouldBe "\"etag-mpu\""
+            engine.transport.calls.map { it.operation } shouldBe
+                listOf(CREATE, UPLOAD_PART, UPLOAD_PART, UPLOAD_PART, UPLOAD_PART, COMPLETE)
+        }
+
+    @Test
+    fun `a dead connection after a thaw stalls the parts as an uncounted interruption, and they are sent again`() =
+        engineTest(random = fixedRandom(0.5)) { engine ->
+            // Given: a visible upload of two parts with a 20 s stall timeout, whose UploadParts each send 1 MiB at 1 s
+            engine.transport.script(CREATE, created())
+            engine.transport.script(UPLOAD_PART, quiet(), quiet(), partUploaded, partUploaded)
+            engine.transport.script(COMPLETE, completed())
+            val coordinator = engine.runtime.registry.coordinator(bucketScope)
+            val operation = engine.uploadTwoParts()
+            runCurrent()
+            val counters = engine.transport.callsOf(UPLOAD_PART).map { checkNotNull(it.counter) }
+            advanceTo(1.0)
+            counters.forEach { it.add(MIB) }
+            runCurrent()
+
+            // When: at 2 s the app goes HOME with no hold run, which closes the gate but, on Android 14, blocks no
+            // network, so the parts run on; each sends 1 MiB more behind the closed gate at 5 s, and then the process
+            // is frozen until 100 s
+            advanceTo(2.0)
+            coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 1))
+            advanceTo(5.0)
+            counters.forEach { it.add(MIB) }
+            advanceTo(100.0)
+
+            // Then: though no byte moved for 95 s, nothing stalled behind the closed gate, which held the watchdog
+            engine.transport.callsOf(UPLOAD_PART).map { it.cancelled } shouldBe listOf(false, false)
+            operation.state shouldBe S3TransferState.IN_PROGRESS
+
+            // When: at the thaw each part pushes 1 MiB more, still below its 5 MiB, into a connection that died
+            // meanwhile, and 16 ms later a hold run attaches, which opens the gate; then nothing more moves, as in
+            // s6-api34-datasaver-plan's fourth stall
+            counters.forEach { it.add(MIB) }
+            runCurrent()
+            advanceTo(100.016)
+            coordinator.grant(GrantState(visible = false, holdAttached = true, epoch = 1))
+            runCurrent()
+
+            // Then: the reopening armed a full interval, so nothing stalls before 120.016 s
+            advanceTo(120.015)
+            operation.state shouldBe S3TransferState.IN_PROGRESS
+
+            // When: that interval passes with the gate open
+            advanceTo(120.016)
+
+            // Then: the stall, of parts the gate had closed on, was an uncounted interruption, not the stall error:
+            // both UploadParts were cancelled, and the upload waits out each part's uncounted backoff
+            engine.transport.callsOf(UPLOAD_PART).map { it.cancelled } shouldBe listOf(true, true)
+            operation.state shouldBe S3TransferState.WAITING
+
+            // And: once those backoffs' 0.375 s are over, not a counted one's 0.25 s, the file is checked and both
+            // parts are sent again, and the Complete completes the upload, with nothing aborted
+            advanceTo(120.390)
+            engine.transport.callsOf(UPLOAD_PART).size shouldBe 2
+            advanceTo(120.391)
+            engine.transport.callsOf(UPLOAD_PART).size shouldBe 4
+            operation.result().shouldBeSuccess().data.item.eTag shouldBe "\"etag-mpu\""
+            engine.transport.calls.last().operation shouldBe COMPLETE
+        }
+
+    @Test
+    fun `the same 20 s with the gate open, and no epoch changed, is a stall that fails the upload and aborts it`() =
+        engineTest(gate = { underHold }) { engine ->
+            // Given: the same background upload, under a hold run, whose UploadParts move no byte
+            engine.transport.script(CREATE, created())
+            engine.transport.script(UPLOAD_PART, quiet(), quiet())
+            engine.transport.script(ABORT, aborted)
+            val operation = engine.uploadTwoParts()
+            runCurrent()
+
+            // When: 20 s pass with the gate open and neither epoch changed
+            advanceTo(19.999)
+            operation.state shouldBe S3TransferState.IN_PROGRESS
+            advanceTo(20.0)
+
+            // Then: the upload stalled: it stopped both UploadParts and, once they ended, failed with the stall error
+            // (§5.19) and aborted the upload
+            val error = operation.result().shouldBeFailure().error
+            error.shouldBeInstanceOf<AmplifyS3TransferException>()
+            error.message shouldBe "The upload made no progress for 20 seconds, so it was stopped."
+            operation.state shouldBe S3TransferState.FAILED
+            engine.transport.callsOf(UPLOAD_PART).map { it.cancelled } shouldBe listOf(true, true)
+            runCurrent()
+            engine.transport.abortedUploads shouldBe listOf("mpu-1")
         }
 
     private companion object {

@@ -561,6 +561,35 @@ class UploadMachineTest {
     }
 
     @Test
+    fun `a multipart upload reports the header failure Swift's loop meets first, its names sorted as Swift's are`() =
+        pumpTest {
+            // Given: Swift's names of c7588e4c4 beside a name Swift sorts between them, a Kelvin sign's, which sorts as
+            // "K" by its NFC form, and beside an empty name, which Swift's loop passes; machines whose threshold is
+            // 100 bytes
+            val pair = mapOf("Camera" to "X100", "camera" to "Z9")
+            fun failure(metadata: Map<String, String>, size: Long): AmplifyS3Exception {
+                val machine = machine(request(threshold = 100, metadata = metadata))
+                machine.transition(TransferEvent.Start, context)
+                return machine.transition(TransferEvent.Inspected(identity(size)), context).error()
+            }
+
+            // When: the files are inspected at 101 bytes, and the one beside the empty name also at 10
+            val kelvin = failure(pair + ("\u212Aelvin" to "1"), 101)
+            val empty = failure(pair + ("" to "1"), 101)
+            val emptyPut = failure(pair + ("" to "1"), 10)
+
+            // Then: each fails as Swift's loop meets it: the Kelvin sign's character before "camera"'s case, and the
+            // pair's case before the empty name, Android's own rule (PR 19), which fails only the one PUT, as it
+            // refuses no names equal but for case
+            kelvin.message shouldBe "A metadata name has the character U+212A, which a header name can't hold, " +
+                "and metadata is sent as headers."
+            empty.message shouldBe "Two metadata names differ only in case, and a multipart upload sends its " +
+                "metadata as headers, whose names ignore case, so it would send only one of them."
+            emptyPut.message shouldBe
+                "A metadata name is empty, and metadata is sent as headers, whose names can't be empty."
+        }
+
+    @Test
     fun `a multipart upload gets every event, and its progress, deadline, stops and copies are its own`() = pumpTest {
         // Given: a machine with a 60 s stall timeout whose file of 101 bytes went to a multipart upload, part 1
         // running from 0 s
@@ -1150,6 +1179,44 @@ class UploadMachineTest {
         describe(last) shouldBe listOf("save failed for TERMINAL", "finish failed")
         last.error().shouldBeInstanceOf<AmplifyS3ServiceException>().statusCode shouldBe 503
     }
+
+    @Test
+    fun `a multipart upload gets the gate's changes, which hold its watchdog, and a stall after one sends again`() =
+        pumpTest {
+            // Given: a machine with a 60 s stall timeout whose file of 101 bytes went to a multipart upload, part 1
+            // running from 0 s, watched until 50 s
+            val machine = multipartMachine(machine(request(threshold = 100), watchdog = StallWatchdog.of(sixty)))
+            machine.transition(TransferEvent.SlotGranted(partTag(1)), context)
+            val armed = machine.deadline
+
+            // When: the gate closes under the part at 10 s, and 40 bytes come at 20 s
+            val closed = machine.describe(TransferEvent.GateChanged(GateChange.CLOSED), at(10.0))
+            val held = machine.deadline
+            machine.transition(TransferEvent.Progress(partTag(1), 40), at(20.0))
+
+            // Then: the change reached the multipart upload, whose watchdog the closed gate holds, so the bytes arm none
+            armed shouldBe nanos(50.0)
+            closed.shouldBeEmpty()
+            held.shouldBeNull()
+            machine.deadline.shouldBeNull()
+
+            // When: the gate opens again at 30 s, which arms a full interval, and nothing more comes
+            machine.transition(TransferEvent.GateChanged(GateChange.OPENED), at(30.0))
+            val reopened = machine.deadline
+            val window = machine.describe(TransferEvent.Due, at(80.0))
+            val stalled = machine.describe(TransferEvent.Due, at(90.0))
+
+            // Then: the window opened at 80 s, and its end at 90 s, a stall of a part the gate changed under, is an
+            // uncounted interruption, not the stall error: the part is cancelled, nothing is saved or aborted, and it
+            // backs off three quarters of 0.5 s; then the file is inspected again, and the part wants its slot
+            reopened shouldBe nanos(80.0)
+            window.shouldBeEmpty()
+            stalled shouldBe listOf("cancel 1.1")
+            machine.progress.state shouldBe S3TransferState.WAITING
+            machine.deadline shouldBe nanos(90.375)
+            machine.describe(TransferEvent.Due, at(90.375)) shouldBe listOf("inspect")
+            machine.describe(TransferEvent.Inspected(identity(101)), at(90.375)) shouldBe listOf("want 1.2")
+        }
 
     // MARK: Attempts and retries
 

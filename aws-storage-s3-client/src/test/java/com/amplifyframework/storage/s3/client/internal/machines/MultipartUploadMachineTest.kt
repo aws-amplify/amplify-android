@@ -2602,6 +2602,35 @@ class MultipartUploadMachineTest {
     }
 
     @Test
+    fun `a part the block cut inspects the file again before it wants its slot, its budget untouched`() = machineTest {
+        // Given: a one-part upload of the app's file, whose part runs
+        val machine = checkingMachine(parts = 1)
+        machine.create()
+        machine.give(found(parts = 1))
+        machine.startPart(1)
+
+        // When: the coordinator cuts its first five attempts short, the network having been blocked for 2 s, each
+        // ending failed with the cut's interruption, not countable (§5.8 rule 2); each time the file is found as it
+        // was and the part's slot granted; then S3 fails the sixth with a 500
+        val cut = AttemptOutcome.Failed(AttemptInterruption.blocked())
+        val retried = (1..5).map { attempt ->
+            val asked = describe(machine.give(ended(tag(1, attempt), cut, countable = false)))
+            val deadline = machine.deadline
+            val wanted = describe(machine.give(found(parts = 1)))
+            machine.startPart(1)
+            Triple(asked, deadline, wanted)
+        }
+        val failedOnce = machine.give(ended(tag(1, 6), internalError))
+
+        // Then: each cut inspects the file again at once, with no backoff, then wants the part's slot, for the closed
+        // gate to hold (D47); the 500 is a first counted failure, backing off 0.25 s at a jitter of one half, as the
+        // cuts spent nothing of the part's budget
+        retried shouldBe (2..6).map { Triple(listOf("inspect"), null, listOf("want 1.$it")) }
+        describe(failedOnce).shouldBeEmpty()
+        machine.deadline shouldBe nanos(0.25)
+    }
+
+    @Test
     fun `once S3 holds every part, the file is inspected once more, and only the same file sends the Complete`() =
         machineTest {
             // Given: three uploads of two parts of the app's file, each with part 1 uploaded and part 2 running
