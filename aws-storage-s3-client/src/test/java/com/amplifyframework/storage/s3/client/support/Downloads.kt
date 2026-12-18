@@ -36,6 +36,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.DataSink
 import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
+import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.cancellation.CancellationException
@@ -168,7 +169,8 @@ internal class FileDownloadSubmitted(
 
 /**
  * Submits a downloadFile transfer of [path], or of [range] of it, into [local] to [coordinator] as the API does:
- * persisted, its partial file beside [local], with a handle and an operation of its own.
+ * persisted, its partial file beside [local], written by the sink [partials] makes, with a handle and an operation of
+ * its own.
  */
 internal fun EngineHarness.submitDownloadFile(
     local: File,
@@ -176,25 +178,30 @@ internal fun EngineHarness.submitDownloadFile(
     path: S3Path = S3Path.fromString("public/video.mp4"),
     accelerate: Boolean = false,
     context: ServiceContext = this.context,
-    coordinator: TransferCoordinator = this.coordinator
+    coordinator: TransferCoordinator = this.coordinator,
+    partials: (File) -> PartialFileSink = { PartialFileSink(it) }
 ): FileDownloadSubmitted {
     val id = TransferId.random()
-    val machine = DownloadMachine.toFile(id, path, coordinator.scope, accelerate, range, local)
     val partial = File(local.parentFile, DownloadDestination.partialName(local, id))
+    val destination = DownloadDestination.LocalFile(local, partial, partials(partial))
+    val machine = DownloadMachine.toFile(id, path, coordinator.scope, accelerate, range, local, destination)
     return submitFile(id, machine, local, partial, context, coordinator)
 }
 
 /**
- * Submits the file download [record] saved, rebuilt from it: a machine from the record, given [context] at once, in the
- * coordinator that goes on from the record's revision; the process-death tests' next process calls it. A test seam:
- * reattach builds its entries from the store's load instead.
+ * Submits the file download [record] saved, rebuilt from it: a machine from the record, its partial file written by
+ * the sink [partials] makes, given [context] at once, in the coordinator that goes on from the record's revision; the
+ * process-death tests' next process calls it. A test seam: reattach builds its entries from the store's load instead.
  */
 internal fun EngineHarness.resubmitDownload(
     record: TransferRecord,
     context: ServiceContext = this.context,
-    coordinator: TransferCoordinator = this.coordinator
+    coordinator: TransferCoordinator = this.coordinator,
+    partials: (File) -> PartialFileSink = { PartialFileSink(it) }
 ): FileDownloadSubmitted {
-    val machine = checkNotNull(DownloadMachine.rebuilt(record, coordinator.scope)) { "The record can't be rebuilt." }
+    val machine = checkNotNull(DownloadMachine.rebuilt(record, coordinator.scope, partials)) {
+        "The record can't be rebuilt."
+    }
     val local = checkNotNull(record.localPath)
     val partial = File(local.parentFile, checkNotNull(record.partialName))
     return submitFile(record.id, machine, local, partial, context, coordinator, record)

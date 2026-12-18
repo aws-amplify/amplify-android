@@ -14,7 +14,10 @@
  */
 package com.amplifyframework.storage.s3.client.internal.transport
 
+import android.system.ErrnoException
+import com.amplifyframework.storage.s3.client.internal.machines.PartialFileUnopenable
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -22,19 +25,36 @@ import java.nio.channels.FileChannel
 
 /**
  * downloadFile's sink (§5.15): the partial [file] beside the local file, written at its positions through one channel,
- * opened at the first use and closed by [release] at the end of the attempt or checkpoint that opened it, so a paused
- * download holds no descriptor. [truncate] cuts only a file that is there, never making one; [holding] says how many
- * kept bytes the file still has; [force] is the fsync, which makes an empty file for an object with no byte. Once
- * [discard]ed it writes nothing more. Calls are serialized, so a checkpoint's fsync and the copy loop's writes take
- * turns. [open] opens the file for writing, making it if it isn't there; a test seam.
+ * which each attempt [open]s before it sends anything, and [release] closes at the end of the attempt or checkpoint
+ * that opened it, so a paused download holds no descriptor. [truncate] cuts only a file that is there, never making
+ * one; [holding] says how many kept bytes the file still has; [force] is the fsync, which makes an empty file for an
+ * object with no byte, its open refused as [open]'s is. Once [discard]ed it writes nothing more. Calls are serialized,
+ * so a checkpoint's fsync and the copy loop's writes take turns. [openFile] opens the file for writing, making it if it
+ * isn't there; a test seam.
  */
 internal class PartialFileSink(
     val file: File,
-    private val open: (File) -> RandomAccessFile = { RandomAccessFile(it, "rw") }
+    private val openFile: (File) -> RandomAccessFile = { RandomAccessFile(it, "rw") }
 ) : DownloadSink {
     // Guarded by this: the open file, and whether the transfer let go of it.
     private var handle: RandomAccessFile? = null
     private var discarded = false
+
+    /**
+     * Opens the file for writing, making it if it isn't there, so a refusal comes before any request (spike S13): one
+     * of a new file, EPERM or EACCES as from API 30 a shared folder gives a name with a character FAT doesn't allow,
+     * or a shared media folder one not of its media type, fails with [DownloadFileErrors.refusedName]; one of the file
+     * there, as a device crash leaves a shared folder's partial with no owner, with [PartialFileUnopenable]; any other
+     * failure is the IOException.
+     */
+    @Synchronized
+    override fun open() {
+        if (discarded) return
+        refusableChannel()
+    }
+
+    /** A sink like this one, its [openFile] included, over [file], nothing opened: a download's next partial file's. */
+    fun at(file: File) = PartialFileSink(file, openFile)
 
     @Synchronized
     override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) {
@@ -55,12 +75,14 @@ internal class PartialFileSink(
     @Synchronized
     override fun holding(bytes: Long): Long = minOf(bytes, handle?.channel?.size() ?: file.length())
 
+    // With no attempt's channel open, as for a rebuilt download whose checkpoint holds every byte, the fsync is the
+    // first to open the file, which a device crash may have left unopenable (spike S13, 2b).
     @Synchronized
     override fun force() {
         if (discarded) return
         val opened = handle == null
         try {
-            channel().force(true)
+            refusableChannel().force(true)
         } finally {
             // A checkpoint after its attempt ended closes what it opened; one during an attempt leaves its channel.
             if (opened) release()
@@ -84,8 +106,24 @@ internal class PartialFileSink(
         release()
     }
 
-    private fun channel(): FileChannel = (handle ?: open(file).also { handle = it }).channel
+    private fun channel(): FileChannel = (handle ?: openFile(file).also { handle = it }).channel
+
+    // The channel, its open refused with EPERM or EACCES as [open] says.
+    private fun refusableChannel(): FileChannel = try {
+        channel()
+    } catch (e: FileNotFoundException) {
+        // Android's open gives the errno as its FileNotFoundException's cause.
+        val errno = (e.cause as? ErrnoException)?.errno
+        if (errno != EPERM && errno != EACCES) throw e
+        throw if (file.exists()) PartialFileUnopenable() else DownloadFileErrors.refusedName()
+    }
 
     // Never the path (D25).
     override fun toString(): String = "PartialFileSink"
+
+    private companion object {
+        // Linux's values, the same on every Android ABI; OsConstants' are read from native code at startup.
+        const val EPERM = 1
+        const val EACCES = 13
+    }
 }

@@ -46,6 +46,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.GetOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.support.ETAG_1
 import com.amplifyframework.storage.s3.client.support.partialObject
 import com.amplifyframework.storage.s3.client.support.photos
@@ -268,6 +269,28 @@ class DownloadFileMachineTest {
         )
         DownloadDestination.partialName(File("/x/" + "a".repeat(201)), id).toByteArray().size shouldBe 255
         DownloadDestination.partialName(File("/x/" + "a".repeat(202)), id) shouldBe ".$tag.part"
+        // With an extension the first name holds up to a 206-byte local name, so the first fallback starts at 207
+        // (spike S13, 1d)
+        DownloadDestination.partialName(File("/x/" + "a".repeat(202) + ".jpg"), id) shouldBe
+            "." + "a".repeat(202) + ".$tag.jpg"
+        DownloadDestination.partialName(File("/x/" + "a".repeat(202) + ".jpg"), id).toByteArray().size shouldBe 255
+        DownloadDestination.partialName(File("/x/" + "a".repeat(203) + ".jpg"), id) shouldBe ".$tag.jpg"
+    }
+
+    @Test
+    fun `a later generation's partial name follows the ID with its number, its extension still last`() {
+        // Given: a transfer, and local files with an extension, with none, with a name its first partial's just holds,
+        // and with an extension that its first fallback can't hold
+        val id = TransferId("0f8fad5b-d9cb-469f-a165-70867728950e")
+        val tag = "amplify-s3-0f8fad5b-d9cb-469f-a165-70867728950e"
+        val longest = "a".repeat(202) + ".jpg"
+
+        // When / Then: `-<n>` after the ID, with the same fallbacks, which the 2 bytes of `-1` reach sooner
+        DownloadDestination.partialName(File("/x/photo.jpg"), id, 1) shouldBe ".photo.$tag-1.jpg"
+        DownloadDestination.partialName(File("/x/README"), id, 12) shouldBe ".README.$tag-12.part"
+        DownloadDestination.partialName(File("/x/$longest"), id, 0) shouldBe ".${longest.dropLast(4)}.$tag.jpg"
+        DownloadDestination.partialName(File("/x/$longest"), id, 1) shouldBe ".$tag-1.jpg"
+        DownloadDestination.partialName(File("/x/a." + "b".repeat(210)), id, 3) shouldBe ".$tag-3.part"
     }
 
     @Test
@@ -828,13 +851,15 @@ class DownloadFileMachineTest {
 
     @Test
     fun `a cancel during the move's fsync waits for the move, and ends cancelled only if nothing can be moved`() {
-        // Given: three downloads whose bodies are in, their last checkpoints, the move's fsync, running
-        val drivers = List(3) { Driver().running(wholeObject(100), 100) }
+        // Given: four downloads whose bodies are in, their last checkpoints, the move's fsync, running
+        val drivers = List(4) { Driver().running(wholeObject(100), 100) }
         drivers.forEach { it.step(TransferEvent.AttemptEnded(it.tag(1), get(wholeObject(100), 100), true)) }
-        val (moves, cut, notDurable) = drivers
+        val (moves, cut, notDurable, unopenable) = drivers
+        val ending = listOf(cut, notDurable, unopenable)
 
         // When: each is paused, which changes nothing (T7), then cancelled; then the first's fsync holds every byte and
-        // its rename is made, the second's holds fewer, as when something cut the partial, and the third's fails
+        // its rename is made, the second's holds fewer, as when something cut the partial, the third's fails, and the
+        // fourth's finds the partial no longer the app's to open (spike S13, 2b)
         val paused = drivers.map { it.step(pause) }
         val cancelled = drivers.map { it.step(cancel) }
         val durable = moves.step(TransferEvent.Checkpointed(moves.tag(1), 100))
@@ -844,7 +869,8 @@ class DownloadFileMachineTest {
         val failed = notDurable.step(
             TransferEvent.CheckpointFailed(notDurable.tag(1), CoordinatorErrors.sinkFailed(IOException("EIO")))
         )
-        val deleted = listOf(cut, notDurable).map { it.step(TransferEvent.PartialDeleted(it.partial)) }
+        val refused = unopenable.step(TransferEvent.Checkpointed(unopenable.tag(1), 0, unopenable = true))
+        val deleted = ending.map { it.step(TransferEvent.PartialDeleted(it.partial)) }
 
         // Then: from the body's end the move decides (§5.13, §5.15): neither command asks for anything; the first is
         // saved as moving, renamed and completed; the others, with nothing to move, save the cancelled record, delete
@@ -854,7 +880,7 @@ class DownloadFileMachineTest {
         saved shouldBe listOf(TransferAction.Move(moves.partial, local))
         moved.finish().outcome.shouldBeInstanceOf<Result.Success<*>>()
         moves.progress.state shouldBe COMPLETED
-        listOf(short to cut, failed to notDurable).forEach { (actions, driver) ->
+        listOf(short to cut, failed to notDurable, refused to unopenable).forEach { (actions, driver) ->
             actions.persisted().map { it.reason to it.record.status } shouldBe
                 listOf(WriteReason.TERMINAL to TransferStatus.CANCELLED)
             actions.last() shouldBe TransferAction.DeletePartial(driver.partial)
@@ -864,7 +890,7 @@ class DownloadFileMachineTest {
             actions.finish().outcome.shouldBeInstanceOf<Result.Failure<*>>().error
                 .shouldBeInstanceOf<AmplifyS3CancelledException>()
         }
-        listOf(cut, notDurable).forEach { it.progress.state shouldBe CANCELLED }
+        ending.forEach { it.progress.state shouldBe CANCELLED }
     }
 
     @Test
@@ -1115,6 +1141,174 @@ class DownloadFileMachineTest {
     }
 
     @Test
+    fun `a partial the app may no longer open goes on from 0 under its next name, saved before an attempt makes it`() {
+        // Given: a rebuilt download pinned at 400 of 1,000 bytes, bound and its local file checked, whose first attempt
+        // finds its partial there but no longer the app's to open, as after a device crash (spike S13, 2b)
+        val driver = rebuild(record(TransferStatus.IN_PROGRESS, bytes = 400, pin = ETAG_1, total = 1_000))
+        driver.step(TransferEvent.Bound(testContext()))
+        driver.step(TransferEvent.DestinationChecked)
+        driver.grant(1)
+        val first = checkNotNull(driver.started).sink.shouldBeInstanceOf<PartialFileSink>().file
+
+        // When: it reports so; the record that names the next partial is saved; the next attempt gets the object, and
+        // its partial is made durable, saved as moving and renamed
+        val found = driver.step(
+            TransferEvent.AttemptEnded(driver.tag(1), AttemptOutcome.Failed(PartialFileUnopenable()), true)
+        )
+        val whileSaving = driver.progress
+        val saved = driver.step(TransferEvent.Saved(WriteReason.RESTARTED))
+        val next = driver.grant(2)
+        val sink = checkNotNull(driver.started).sink.shouldBeInstanceOf<PartialFileSink>()
+        driver.step(TransferEvent.AttemptStarted(driver.tag(2), wholeObject(1_000)))
+        driver.step(TransferEvent.SpaceChecked(Long.MAX_VALUE))
+        val ended = driver.step(TransferEvent.AttemptEnded(driver.tag(2), get(wholeObject(1_000), 1_000), true))
+        val durable = driver.step(TransferEvent.Checkpointed(driver.tag(2), 1_000))
+        val moving = driver.step(TransferEvent.Saved(WriteReason.MOVING))
+        val moved = driver.step(TransferEvent.Moved(1_000))
+
+        // Then: the old partial's delete, and a confirmed record naming the next partial, with no bytes and still
+        // pinned; no attempt until that record is saved, showing waiting and the bytes received (T9); then the whole
+        // object from byte 0 with If-Match into the next partial, which the move renames onto the local file
+        val nextPartial = File(local.parentFile, DownloadDestination.partialName(local, TransferId("rebuilt"), 1))
+        first shouldBe rebuiltPartial
+        found.size shouldBe 2
+        found.first() shouldBe TransferAction.DeletePartial(rebuiltPartial)
+        val write = found.persisted().single()
+        write.reason shouldBe WriteReason.RESTARTED
+        write.confirm shouldBe true
+        write.record.partialName shouldBe nextPartial.name
+        write.record.bytesTransferred shouldBe 0
+        write.record.pinnedETag shouldBe ETAG_1
+        write.record.status shouldBe TransferStatus.WAITING
+        whileSaving shouldBe S3TransferProgress(400, 1_000, WAITING)
+        saved shouldBe listOf(TransferAction.WantSlot(driver.tag(2)))
+        next.range.shouldBeNull()
+        next.ifMatch shouldBe ETAG_1
+        driver.started?.from shouldBe 0
+        sink.file shouldBe nextPartial
+        ended shouldBe listOf(TransferAction.Checkpoint(driver.tag(2), sink, 1_000))
+        durable.persisted().single().record.partialName shouldBe nextPartial.name
+        moving shouldBe listOf(TransferAction.Move(nextPartial, local))
+        moved.finish().outcome.shouldBeInstanceOf<Result.Success<*>>()
+        driver.progress shouldBe S3TransferProgress(1_000, 1_000, COMPLETED)
+    }
+
+    @Test
+    fun `a next partial name refused too ends the download as the local file's, once the old delete reports`() {
+        // Given: a rebuilt download that went on under its next partial name, its record saved, its old partial's
+        // delete not yet reported
+        val driver = rebuild(record(TransferStatus.IN_PROGRESS, bytes = 400, pin = ETAG_1, total = 1_000))
+        driver.step(TransferEvent.Bound(testContext()))
+        driver.step(TransferEvent.DestinationChecked)
+        driver.grant(1)
+        driver.step(TransferEvent.AttemptEnded(driver.tag(1), AttemptOutcome.Failed(PartialFileUnopenable()), true))
+        driver.step(TransferEvent.Saved(WriteReason.RESTARTED))
+        driver.grant(2)
+        val nextPartial = File(local.parentFile, DownloadDestination.partialName(local, TransferId("rebuilt"), 1))
+
+        // When: its next attempt finds that the folder refuses the next name too; then the old partial's delete
+        // reports, failed or not, then the next partial's
+        val refused = DownloadFileErrors.refusedName()
+        val ended = driver.step(TransferEvent.AttemptEnded(driver.tag(2), AttemptOutcome.Failed(refused), true))
+        val oldDeleted = driver.step(TransferEvent.PartialDeleted(rebuiltPartial))
+        val nextDeleted = driver.step(TransferEvent.PartialDeleted(nextPartial))
+
+        // Then: no retry: the end waits for the old partial's delete, then deletes the next partial, then saves the
+        // failure before the finish, the local file's error
+        ended.shouldBeEmpty()
+        oldDeleted shouldBe listOf(TransferAction.DeletePartial(nextPartial))
+        nextDeleted.persisted().single().record.status shouldBe TransferStatus.FAILED
+        nextDeleted.finish().outcome.shouldBeInstanceOf<Result.Failure<*>>().error shouldBe refused
+    }
+
+    @Test
+    fun `the old partial's delete holds back no attempt, and its report, its delete failed or not, changes nothing`() {
+        // Given: a rebuilt download whose partial the app may no longer open, gone on under its next partial name
+        val driver = rebuild(record(TransferStatus.IN_PROGRESS, bytes = 400, pin = ETAG_1, total = 1_000))
+        driver.step(TransferEvent.Bound(testContext()))
+        driver.step(TransferEvent.DestinationChecked)
+        driver.grant(1)
+        driver.step(TransferEvent.AttemptEnded(driver.tag(1), AttemptOutcome.Failed(PartialFileUnopenable()), true))
+
+        // When: the record is saved before the old partial's delete reports; the next attempt runs to 300 bytes; then
+        // that delete reports, as the coordinator reports a delete that failed too
+        val saved = driver.step(TransferEvent.Saved(WriteReason.RESTARTED))
+        driver.grant(2)
+        driver.step(TransferEvent.AttemptStarted(driver.tag(2), wholeObject(1_000)))
+        driver.step(TransferEvent.SpaceChecked(Long.MAX_VALUE))
+        driver.step(TransferEvent.Progress(driver.tag(2), 300))
+        val reported = driver.step(TransferEvent.PartialDeleted(rebuiltPartial))
+        val shown = driver.progress
+        val cancelled = driver.step(cancel)
+
+        // Then: the next attempt was wanted without waiting for the delete, whose report changes nothing; the
+        // download runs on until its cancel, which stops its attempt as any cancel does
+        saved shouldBe listOf(TransferAction.WantSlot(driver.tag(2)))
+        reported.shouldBeEmpty()
+        shown shouldBe S3TransferProgress(400, 1_000, IN_PROGRESS)
+        cancelled.first() shouldBe TransferAction.StopAttempt(driver.tag(2))
+    }
+
+    @Test
+    fun `a checkpoint of the old partial still in flight when it is found unopenable no longer counts`() {
+        // Given: a download paused at 600 bytes, whose pause's checkpoint is still running when it is resumed, and
+        // whose resumed attempt finds that the app may no longer open its partial
+        val driver = Driver().running(wholeObject(1_000), 600)
+        driver.step(pause)
+        driver.step(TransferEvent.AttemptEnded(driver.tag(1), AttemptOutcome.Interrupted, false))
+        driver.step(resume)
+        driver.grant(3)
+        driver.step(TransferEvent.AttemptEnded(driver.tag(3), AttemptOutcome.Failed(PartialFileUnopenable()), true))
+
+        // When: that checkpoint reports its 600 bytes, then the record naming the next partial is saved
+        val checkpointed = driver.step(TransferEvent.Checkpointed(driver.tag(2), 600))
+        val saved = driver.step(TransferEvent.Saved(WriteReason.RESTARTED))
+        driver.grant(4)
+
+        // Then: no record claims the old partial's bytes for the next one, and the next attempt asks from byte 0
+        checkpointed.shouldBeEmpty()
+        saved shouldBe listOf(TransferAction.WantSlot(driver.tag(4)))
+        driver.started?.from shouldBe 0
+    }
+
+    @Test
+    fun `a paused attempt that finds its partial unopenable is saved under the next name, and paused once saved`() {
+        // Given: a rebuilt download of a record naming its partial's second generation, its first attempt paused before
+        // it reports that the app may no longer open that partial
+        val second = DownloadDestination.partialName(local, TransferId("rebuilt"), 2)
+        val driver = rebuild(
+            record(TransferStatus.IN_PROGRESS, bytes = 400, pin = ETAG_1, total = 1_000).copy(partialName = second)
+        )
+        driver.step(TransferEvent.Bound(testContext()))
+        driver.step(TransferEvent.DestinationChecked)
+        driver.grant(1)
+        driver.step(pause)
+
+        // When: the stopped attempt reports so; the record is saved; the download is resumed
+        val reported = driver.step(
+            TransferEvent.AttemptEnded(driver.tag(1), AttemptOutcome.Failed(PartialFileUnopenable()), false)
+        )
+        val saved = driver.step(TransferEvent.Saved(WriteReason.RESTARTED))
+        val stateWhenSaved = driver.progress.state
+        driver.step(resume)
+        val next = driver.grant(2)
+
+        // Then: the second generation's partial is deleted and the third's named, paused, with no bytes; once saved it
+        // stays paused, and its resume asks for the whole object with If-Match into the third generation's partial
+        val third = DownloadDestination.partialName(local, TransferId("rebuilt"), 3)
+        reported.first() shouldBe TransferAction.DeletePartial(File(local.parentFile, second))
+        val write = reported.persisted().single()
+        write.record.partialName shouldBe third
+        write.record.status shouldBe TransferStatus.PAUSED
+        write.record.bytesTransferred shouldBe 0
+        saved.shouldBeEmpty()
+        stateWhenSaved shouldBe PAUSED
+        next.range.shouldBeNull()
+        next.ifMatch shouldBe ETAG_1
+        checkNotNull(driver.started).sink.shouldBeInstanceOf<PartialFileSink>().file.name shouldBe third
+    }
+
+    @Test
     fun `a final checkpoint that holds fewer bytes than the data resumes instead of moving`() {
         // Given: a download whose body is in, all 1,000 bytes
         val driver = Driver().running(wholeObject(1_000), 1_000)
@@ -1128,6 +1322,85 @@ class DownloadFileMachineTest {
         durable shouldBe listOf(TransferAction.WantSlot(driver.tag(2)))
         next.range shouldBe S3ByteRange.From(700)
         next.ifMatch shouldBe ETAG_1
+    }
+
+    @Test
+    fun `a final fsync that finds the partial unopenable goes on under the next name, an empty object's partial too`() {
+        // Given: rebuilt downloads pinned with every byte checkpointed, 1,000 of 1,000 and an empty object's 0 of 0, as
+        // a pause after its 200 leaves it, each bound and its local file checked, so the move's fsync is the first to
+        // open its partial
+        val drivers = listOf(1_000L, 0L).map { size ->
+            rebuild(record(TransferStatus.IN_PROGRESS, bytes = size, pin = ETAG_1, total = size)).apply {
+                step(TransferEvent.Bound(testContext()))
+                step(TransferEvent.DestinationChecked)
+            }
+        }
+        val (whole, empty) = drivers
+
+        // When: each fsync finds its partial there but no longer the app's to open (spike S13, 2b), and the record
+        // naming the next partial is saved; the first's next attempt is granted; the empty object's next partial is
+        // made durable, saved as moving and renamed
+        val found = drivers.map { it.step(TransferEvent.Checkpointed(it.tag(1), 0, unopenable = true)) }
+        val saved = drivers.map { it.step(TransferEvent.Saved(WriteReason.RESTARTED)) }
+        val next = whole.grant(2)
+        val durable = empty.step(TransferEvent.Checkpointed(empty.tag(2), 0))
+        val moving = empty.step(TransferEvent.Saved(WriteReason.MOVING))
+        val moved = empty.step(TransferEvent.Moved(0))
+
+        // Then: neither is saved as moving, the empty one's 0 bytes not taken for every byte: each deletes the old
+        // partial and names the next, confirmed, waiting, with no bytes and still pinned; then the first asks for the
+        // whole object from byte 0 with If-Match, and the empty object's next partial, made by its fsync, is moved onto
+        // the local file with no request
+        val nextPartial = File(local.parentFile, DownloadDestination.partialName(local, TransferId("rebuilt"), 1))
+        found.forEach { actions ->
+            actions.first() shouldBe TransferAction.DeletePartial(rebuiltPartial)
+            val write = actions.persisted().single()
+            write.reason shouldBe WriteReason.RESTARTED
+            write.confirm shouldBe true
+            write.record.status shouldBe TransferStatus.WAITING
+            write.record.partialName shouldBe nextPartial.name
+            write.record.bytesTransferred shouldBe 0
+            write.record.pinnedETag shouldBe ETAG_1
+        }
+        saved[0] shouldBe listOf(TransferAction.WantSlot(whole.tag(2)))
+        next.range.shouldBeNull()
+        next.ifMatch shouldBe ETAG_1
+        whole.started?.from shouldBe 0
+        val checkpoint = saved[1].single().shouldBeInstanceOf<TransferAction.Checkpoint>()
+        checkpoint.bytes shouldBe 0
+        checkpoint.sink.shouldBeInstanceOf<PartialFileSink>().file shouldBe nextPartial
+        durable.persisted().single().reason shouldBe WriteReason.MOVING
+        moving shouldBe listOf(TransferAction.Move(nextPartial, local))
+        moved.finish().outcome.shouldBeInstanceOf<Result.Success<*>>()
+        empty.progress shouldBe S3TransferProgress(0, 0, COMPLETED)
+    }
+
+    @Test
+    fun `a checkpoint that finds the partial unopenable before the move saves nothing, and an end waiting goes on`() {
+        // Given: a download paused at 600 bytes, its pause's checkpoint running; and one cancelled while its 8 MiB
+        // checkpoint runs, its stopped attempt already reported
+        val mib = 1024L * 1024
+        val paused = Driver().running(wholeObject(1_000), 600)
+        paused.step(pause)
+        paused.step(TransferEvent.AttemptEnded(paused.tag(1), AttemptOutcome.Interrupted, false))
+        val ending = Driver().running(wholeObject(20 * mib), 8 * mib)
+        ending.step(cancel)
+        ending.step(TransferEvent.AttemptEnded(ending.tag(1), AttemptOutcome.Interrupted, false))
+
+        // When: each checkpoint finds its partial no longer the app's to open; the first is resumed
+        val whilePaused = paused.step(TransferEvent.Checkpointed(paused.tag(2), 0, unopenable = true))
+        paused.step(resume)
+        val next = paused.grant(3)
+        val whileEnding = ending.step(TransferEvent.Checkpointed(ending.tag(2), 0, unopenable = true))
+
+        // Then: as a checkpoint that made nothing more durable, the paused one saves nothing and keeps its partial's
+        // name and its 600 bytes, which its next attempt asks after, as it finds the partial unopenable before it
+        // sends anything; the end, which waited for that checkpoint, deletes the partial
+        whilePaused.shouldBeEmpty()
+        next.range shouldBe S3ByteRange.From(600)
+        next.ifMatch shouldBe ETAG_1
+        checkNotNull(paused.started).sink.shouldBeInstanceOf<PartialFileSink>().file shouldBe paused.partial
+        whileEnding shouldBe listOf(TransferAction.DeletePartial(ending.partial))
     }
 
     @Test

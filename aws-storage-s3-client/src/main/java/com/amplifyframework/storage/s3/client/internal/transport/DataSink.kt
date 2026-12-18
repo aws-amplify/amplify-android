@@ -21,11 +21,18 @@ import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
  * downloadData's sink (D48): one array, made at the transfer's size once a response gives it, and kept across a pause;
  * grown by doubling while no response gives it, up to [MAXIMUM_SIZE]. Writes are positional; [truncate] sets how many
  * of its bytes count and keeps the array, and [force] cuts the array to them, which [data] then is, with no copy when
- * the response gave the size. A size above [MAXIMUM_SIZE], or an `OutOfMemoryError` where it allocates, is an
- * [AmplifyS3ValidationException] pointing to downloadFile, before any array of that size exists. One attempt writes at
- * a time (G10); [allocate] makes its arrays, a test seam. Once [discard]ed, it holds no array and takes no more bytes.
+ * the response gave the size. Each allocation's peak, the new array and the one it copies from while both exist, stays
+ * within [ceiling], which counts this sink's arrays alone, one download's: the device's in production ([DeviceCeiling],
+ * gate S15), and none but [MAXIMUM_SIZE] by default, for tests. A size above [MAXIMUM_SIZE], an allocation past
+ * [ceiling], or an `OutOfMemoryError` where it allocates, is an [AmplifyS3ValidationException] pointing to
+ * downloadFile, before any array of that size exists; so is an `OutOfMemoryError` anywhere else in its attempt while
+ * it [hasArray], which the attempt's effect makes [outOfMemoryDuring]. One attempt writes at a time (G10); [allocate]
+ * makes its arrays, a test seam. Once [discard]ed, it holds no array and takes no more bytes.
  */
-internal class DataSink(private val allocate: (Int) -> ByteArray = ::ByteArray) : DownloadSink {
+internal class DataSink(
+    private val ceiling: () -> Long = { Long.MAX_VALUE },
+    private val allocate: (Int) -> ByteArray = ::ByteArray
+) : DownloadSink {
     // Guarded by this: the array, how many of its bytes count, from the transfer's first byte, and whether it let go.
     private var array = EMPTY
     private var length = 0
@@ -35,11 +42,22 @@ internal class DataSink(private val allocate: (Int) -> ByteArray = ::ByteArray) 
     val data: ByteArray?
         @Synchronized get() = array.takeIf { it.size == length }
 
+    /** How many of its bytes count, from the transfer's first byte. */
+    val held: Long
+        @Synchronized get() = length.toLong()
+
+    /**
+     * Whether it holds an array, which only a response's size or body makes, in this attempt or an earlier one: never
+     * for an empty object, nor once [discard]ed.
+     */
+    val hasArray: Boolean
+        @Synchronized get() = array.isNotEmpty()
+
     /**
      * Makes the array exactly [size] bytes, keeping the bytes that count below it, unless it is that size already.
      *
-     * @throws AmplifyS3ValidationException for a size above [MAXIMUM_SIZE], before allocating, or when the array can't
-     *   be allocated.
+     * @throws AmplifyS3ValidationException for a size above [MAXIMUM_SIZE] or an allocation past the ceiling, before
+     *   allocating, or when the array can't be allocated.
      */
     @Synchronized
     override fun reserve(size: Long) {
@@ -80,9 +98,20 @@ internal class DataSink(private val allocate: (Int) -> ByteArray = ::ByteArray) 
     }
 
     // A new array of [size] bytes, with the bytes that count below it; with none, the old one goes first, so a restart
-    // for a version of another size never holds both. An OutOfMemoryError while [growing] names the bytes held.
+    // for a version of another size never holds both. Both arrays count against the ceiling, read once per allocation,
+    // since both exist while one is copied into the other. A refusal or an OutOfMemoryError while [growing] names the
+    // bytes held.
     private fun resized(size: Int, growing: Boolean = false): ByteArray {
         if (length == 0) array = EMPTY
+        val peak = size.toLong() + array.size
+        val ceiling = ceiling()
+        if (peak > ceiling) {
+            throw if (growing) {
+                aboveCeilingGrowing(length.toLong(), peak, ceiling)
+            } else {
+                aboveCeiling(size.toLong(), peak, ceiling)
+            }
+        }
         val next = try {
             allocate(size)
         } catch (e: OutOfMemoryError) {
@@ -124,6 +153,39 @@ internal class DataSink(private val allocate: (Int) -> ByteArray = ::ByteArray) 
             "The app's memory can't hold the download past its first $held bytes.",
             OUT_OF_MEMORY_SUGGESTION,
             RedactedCause(error)
+        )
+
+        /**
+         * An `OutOfMemoryError` elsewhere in a download's attempt than where its sink allocates, such as in the copy's
+         * or the SDK's buffers or the credentials provider, while the sink has an array and holds [held] bytes; the
+         * cause is the error, redacted. A retry would fail the same way.
+         */
+        fun outOfMemoryDuring(held: Long, error: OutOfMemoryError) = AmplifyS3ValidationException(
+            "The app ran out of memory during the download, after its first $held bytes.",
+            OUT_OF_MEMORY_SUGGESTION,
+            RedactedCause(error)
+        )
+
+        /**
+         * An array for a download's [size] bytes whose [peak], with the array it copies from, would pass [ceiling], the
+         * most one download may hold at once (gate S15), whatever others hold; refused before it is allocated, with no
+         * cause.
+         */
+        fun aboveCeiling(size: Long, peak: Long, ceiling: Long) = AmplifyS3ValidationException(
+            if (peak == size) {
+                "The download is $size bytes, more than the $ceiling bytes of memory one download may use in this app."
+            } else {
+                "The download's $size bytes would take $peak bytes of memory at once, more than the $ceiling bytes " +
+                    "one download may use in this app."
+            },
+            OUT_OF_MEMORY_SUGGESTION
+        )
+
+        /** The array of a download no response gave the size of can't grow past [held] bytes; as [aboveCeiling]. */
+        fun aboveCeilingGrowing(held: Long, peak: Long, ceiling: Long) = AmplifyS3ValidationException(
+            "The download can't grow past its first $held bytes: that would take $peak bytes of memory at once, more " +
+                "than the $ceiling bytes one download may use in this app.",
+            OUT_OF_MEMORY_SUGGESTION
         )
 
         private const val OUT_OF_MEMORY_SUGGESTION =

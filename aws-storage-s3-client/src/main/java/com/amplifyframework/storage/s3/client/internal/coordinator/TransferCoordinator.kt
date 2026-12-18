@@ -869,7 +869,8 @@ internal class TransferCoordinator(
             (outcome as? EffectOutcome.Staged)?.let { TransferEvent.Staged(it.file) }
                 ?: TransferEvent.StageFailed(failure(outcome))
         is EffectRequest.Checkpoint ->
-            (outcome as? EffectOutcome.Checkpointed)?.let { TransferEvent.Checkpointed(request.tag, it.bytes) }
+            (outcome as? EffectOutcome.Checkpointed)
+                ?.let { TransferEvent.Checkpointed(request.tag, it.bytes, it.unopenable) }
                 ?: TransferEvent.CheckpointFailed(request.tag, failure(outcome))
         is EffectRequest.Move ->
             (outcome as? EffectOutcome.Moved)?.let { TransferEvent.Moved(it.size) }
