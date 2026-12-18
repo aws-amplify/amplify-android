@@ -36,7 +36,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onCompletion
-import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -253,7 +253,7 @@ internal class EventsWebSocket(
     }
 
     private suspend fun getConnectResponse(onListening: () -> Unit): WebSocketMessage = events
-        .onStart { onListening.invoke() }
+        .onSubscription { onListening.invoke() } // onStart would signal before the subscriber can receive events
         .onCompletion { onListening.invoke() } // just in case. No impact of calling onListening multiple times
         .first {
             when (it) {
@@ -265,7 +265,7 @@ internal class EventsWebSocket(
         }
 
     private suspend fun getClosedResponse(onListening: () -> Unit): WebSocketMessage = events
-        .onStart { onListening.invoke() }
+        .onSubscription { onListening.invoke() } // onStart would signal before the subscriber can receive events
         .onCompletion { onListening.invoke() } // just in case. No impact of calling onListening multiple times
         .first {
             when (it) {

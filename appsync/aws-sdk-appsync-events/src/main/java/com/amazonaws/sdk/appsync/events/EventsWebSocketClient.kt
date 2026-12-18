@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -81,27 +82,24 @@ class EventsWebSocketClient internal constructor(
      */
     fun subscribe(channelName: String, authorizer: AppSyncAuthorizer = this.subscribeAuthorizer): Flow<EventsMessage> {
         val subscriptionHolder = SubscriptionHolder()
-        return createSubscriptionEventDataFlow(subscriptionHolder)
-            .onStart {
-                // block completes complete before event messages begin emitting through flow
-                // get a connected websocket
-                val newWebSocket = eventsWebSocketProvider.getConnectedWebSocket()
-                subscriptionHolder.webSocket = newWebSocket
-                // + send subscription. Returns true if successfully subscribed
-                val isSubscribed = initiateSubscription(
-                    channelName,
-                    newWebSocket,
-                    subscriptionHolder.id,
-                    authorizer
-                )
+        return createSubscriptionEventDataFlow(subscriptionHolder) { webSocket ->
+            // Runs once the data collector is subscribed, so nothing sent after subscribe_success is missed
+            val isSubscribed = initiateSubscription(
+                channelName,
+                webSocket,
+                subscriptionHolder.id,
+                authorizer
+            )
 
-                subscriptionHolder.subscriptionState = if (isSubscribed) {
-                    logger?.debug("Successfully subscribed to: $channelName")
-                    SubscriptionHolder.SubscriptionState.SUBSCRIBED
-                } else {
-                    SubscriptionHolder.SubscriptionState.CLOSED
-                }
-            }.flowOn(ioDispatcher) // io used for authorizers to pull headers asynchronously
+            subscriptionHolder.subscriptionState = if (isSubscribed) {
+                logger?.debug("Successfully subscribed to: $channelName")
+                SubscriptionHolder.SubscriptionState.SUBSCRIBED
+            } else {
+                SubscriptionHolder.SubscriptionState.CLOSED
+            }
+        }
+            .onStart { subscriptionHolder.webSocket = eventsWebSocketProvider.getConnectedWebSocket() }
+            .flowOn(ioDispatcher) // io used for authorizers to pull headers asynchronously
             .onCompletion {
                 completeSubscription(subscriptionHolder, it)
                 subscriptionHolder.webSocket = null
@@ -204,8 +202,13 @@ class EventsWebSocketClient internal constructor(
         }
     }
 
-    private fun createSubscriptionEventDataFlow(subscriptionHolder: SubscriptionHolder): Flow<EventsMessage> = flow {
-        subscriptionHolder.webSocket?.events?.collect {
+    private fun createSubscriptionEventDataFlow(
+        subscriptionHolder: SubscriptionHolder,
+        onCollecting: suspend (EventsWebSocket) -> Unit
+    ): Flow<EventsMessage> = flow {
+        val webSocket = subscriptionHolder.webSocket
+            ?: throw EventsException.unknown("EventsWebSocket was null when attempting to collect.")
+        webSocket.events.onSubscription { onCollecting(webSocket) }.collect {
             // First part of chained flow which not only receives Data message, but also detects
             // ConnectionClosed. This allows us to complete the flow when the websocket closes
             when {
@@ -226,7 +229,6 @@ class EventsWebSocketClient internal constructor(
                 else -> Unit
             }
         }
-            ?: throw EventsException.unknown("EventsWebSocket was null when attempting to collect.")
     }
 
     private suspend fun initiateSubscription(
@@ -283,7 +285,7 @@ class EventsWebSocketClient internal constructor(
         subscriptionId: String,
         onListening: () -> Unit
     ): WebSocketMessage = webSocket.events
-        .onStart { onListening.invoke() }
+        .onSubscription { onListening.invoke() } // onStart would signal before the subscriber can receive events
         .onCompletion { onListening.invoke() } // just in case. No impact of calling onListening multiple times
         .first {
             when {
@@ -299,7 +301,7 @@ class EventsWebSocketClient internal constructor(
         publishId: String,
         onListening: () -> Unit
     ): WebSocketMessage = webSocket.events
-        .onStart { onListening.invoke() }
+        .onSubscription { onListening.invoke() } // onStart would signal before the subscriber can receive events
         .onCompletion { onListening.invoke() } // just in case. No impact of calling onListening multiple times
         .first {
             when {
