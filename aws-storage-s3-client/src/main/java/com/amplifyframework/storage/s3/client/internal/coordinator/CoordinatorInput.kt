@@ -165,6 +165,9 @@ internal sealed interface LoadResult {
     /** The store keeps its records in memory for its life, so it has nothing of earlier launches. */
     data class MemoryOnly(val reason: MemoryOnlyReason) : LoadResult
 
-    /** The store can't be opened or read now; the next need asks again. */
-    data class Unreadable(val error: AmplifyS3TransferException) : LoadResult
+    /**
+     * The store can't be opened or read now; the next need asks again. [saved] is false when no store file exists, so
+     * nothing an earlier launch saved can wait in it.
+     */
+    data class Unreadable(val error: AmplifyS3TransferException, val saved: Boolean = true) : LoadResult
 }

@@ -15,7 +15,9 @@
 package com.amplifyframework.storage.s3.client
 
 import android.content.Context
+import android.os.UserManager
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.WorkManager
 import aws.smithy.kotlin.runtime.InternalApi
 import aws.smithy.kotlin.runtime.auth.awscredentials.Credentials
 import aws.smithy.kotlin.runtime.auth.awscredentials.CredentialsProvider
@@ -23,22 +25,30 @@ import aws.smithy.kotlin.runtime.collections.Attributes
 import aws.smithy.kotlin.runtime.io.SdkManaged
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.foundation.logging.LogLevel
+import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.ClientSettings
+import com.amplifyframework.storage.s3.client.internal.coordinator.EngineDispatchers
 import com.amplifyframework.storage.s3.client.internal.coordinator.EngineEnvironment
+import com.amplifyframework.storage.s3.client.internal.coordinator.Reattach
 import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRuntime
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
+import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
+import com.amplifyframework.storage.s3.client.support.TestWorkManager
 import com.amplifyframework.storage.s3.client.support.isolatedRuntime
+import com.amplifyframework.storage.s3.client.support.sqliteStore
 import com.amplifyframework.storage.s3.client.support.testClient
 import com.amplifyframework.storage.s3.client.support.testConfiguration
 import com.amplifyframework.storage.s3.client.support.testCredentials
+import com.amplifyframework.storage.s3.client.support.testRecord
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldNotContain
 import io.kotest.matchers.types.shouldBeInstanceOf
@@ -46,17 +56,29 @@ import io.kotest.matchers.types.shouldBeSameInstanceAs
 import io.mockk.confirmVerified
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.verify
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.rules.Timeout
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 
 private const val REGION = "Set AmplifyS3ClientConfiguration.region to the bucket's region, such as \"us-east-1\"."
 private const val BUCKET = "Set AmplifyS3ClientConfiguration.bucket to the bucket's name."
@@ -82,7 +104,7 @@ private val IDEOGRAPHIC_SPACE = Char(0x3000)
 private val ESC = Char(0x001B)
 
 /** The constructor's checks, in Swift's order with its texts, and what construction does and doesn't do. */
-@OptIn(ExperimentalAmplifyApi::class)
+@OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 class AmplifyS3ClientInitTest {
     @get:Rule
@@ -376,10 +398,18 @@ class AmplifyS3ClientInitTest {
 
     @Test
     fun `an SDK client that can't be built is a configuration error with a redacted cause, after the guards`() {
-        // Given: a malformed aws.frameworkMetadata, which the SDK reads when it builds a client and refuses
+        // Given: a malformed aws.frameworkMetadata, which the SDK reads when it builds a client and refuses, and the
+        // process's engine on dispatchers that hold what they are given
         val property = "aws.frameworkMetadata"
         val previous = System.getProperty(property)
-        val runtime = isolatedRuntime()
+        val held = HeldDispatcher()
+        val runtime = TransferRuntime(
+            EngineEnvironment.production(
+                ApplicationProvider.getApplicationContext(),
+                directory.newFolder("refused"),
+                dispatchers = EngineDispatchers(held, held, held)
+            )
+        )
         val registry = runtime.registry
         System.setProperty(property, "not-a-name-and-version")
         try {
@@ -397,6 +427,8 @@ class AmplifyS3ClientInitTest {
             error.stackTraceToString() shouldNotContain "not-a-name-and-version"
             guarded.message shouldBe "configureClient changed the region from \"us-east-1\" to \"eu-west-1\"."
             registry.entryCount shouldBe 0
+            // Neither launched a warm start, which comes only once a client is built
+            held.tasks shouldBe 0
         } finally {
             if (previous == null) System.clearProperty(property) else System.setProperty(property, previous)
         }
@@ -452,18 +484,27 @@ class AmplifyS3ClientInitTest {
         val engine = CapturingHttpEngine()
 
         // When / Then: with each, through contexts that answer nothing but applicationContext, and a runtime whose
-        // stores would go there, the client kept the application context and called nothing else on either, so no
-        // WorkManager or file call
+        // stores would go there, on dispatchers that hold what they are given, the client kept the application context
+        // and called nothing else on either, so no WorkManager or file call; it left its warm start to run off its
+        // thread, launched and not run (§5.4)
         listOf(base, null).forEach { baseDirectory ->
             val appContext = mockk<Context>()
             val context = mockk<Context> { every { applicationContext } returns appContext }
-            val runtime = TransferRuntime(EngineEnvironment.production(appContext, baseDirectory))
+            val held = HeldDispatcher()
+            val runtime = TransferRuntime(
+                EngineEnvironment.production(
+                    appContext,
+                    baseDirectory,
+                    dispatchers = EngineDispatchers(held, held, held)
+                )
+            )
             val client = testClient(context = context, runtime = runtime, engine = engine)
             withClue(baseDirectory) {
                 client.core.appContext shouldBeSameInstanceAs appContext
                 verify(exactly = 1) { context.applicationContext }
                 confirmVerified(context, appContext)
                 runtime.registry.all.shouldBeEmpty()
+                held.tasks shouldBe 1
             }
         }
 
@@ -471,6 +512,107 @@ class AmplifyS3ClientInitTest {
         base.list().orEmpty().toList().shouldBeEmpty()
         engine.requests.shouldBeEmpty()
     }
+
+    @Test
+    fun `a client's construction then loads each configured bucket whose store exists, and opens nothing else`() =
+        runTest(timeout = 30.seconds) {
+            // Given: a base directory where an earlier launch left the default bucket's store and the photos bucket's,
+            // a `buckets` entry, each holding a transfer, and none of the videos bucket's; WorkManager initialised;
+            // and the process's engine over that directory, on this test's scheduler
+            val files = File(directory.newFolder("base"), TransferStoreLocation.DIRECTORY_NAME)
+            val default = ScopeKey.of(testConfiguration.bucket, testConfiguration.region)
+            val photos = ScopeKey.of("my-photos", "eu-west-1")
+            val videos = ScopeKey.of("my-videos", "eu-west-1")
+            listOf(default to "saved", photos to "saved-photo").forEach { (scope, id) ->
+                val earlier = sqliteStore(files, scope)
+                earlier.upsert(testRecord(id))
+                earlier.close()
+            }
+            val work = TestWorkManager()
+            val lanes = StandardTestDispatcher(testScheduler)
+            val runtime = TransferRuntime(
+                EngineEnvironment.production(
+                    ApplicationProvider.getApplicationContext(),
+                    files.parentFile,
+                    dispatchers = EngineDispatchers(lanes, lanes, lanes)
+                )
+            )
+            try {
+                // When: a client of the three buckets is built, then what it launched runs, short of the startup
+                // cleanup's re-run, which production's engine arms 24 h on
+                val buckets = mapOf(
+                    "photos" to S3BucketInfo("my-photos", "eu-west-1"),
+                    "videos" to S3BucketInfo("my-videos", "eu-west-1")
+                )
+                // Kept, as the runtime holds the client and its context only weakly (D36).
+                val client = testClient(testConfiguration.copy(buckets = buckets), runtime = runtime)
+                val builtByTheConstructor = runtime.registry.all
+                runCurrent()
+
+                // Then: the constructor built nothing; its warm start built the default bucket's coordinator and the
+                // photos bucket's, each of which loaded its store and ran its startup cleanup with the client's
+                // context, the next run armed, and opened or made nothing of the videos bucket's
+                builtByTheConstructor.shouldBeEmpty()
+                runtime.registry.all.map { it.scope } shouldBe listOf(default, photos)
+                runtime.registry.coordinator(default).snapshot().reattach shouldBe
+                    Reattach.Done(epoch = 1, loaded = listOf(TransferId("saved")))
+                runtime.registry.coordinator(photos).snapshot().reattach shouldBe
+                    Reattach.Done(epoch = 1, loaded = listOf(TransferId("saved-photo")))
+                listOf(default, photos).forEach { scope ->
+                    runtime.registry.coordinator(scope).snapshot().cleanup.run {
+                        phase shouldBe "Done"
+                        nextRunAt.shouldNotBeNull()
+                    }
+                }
+                files.list().orEmpty().filter { videos.hash16.value in it }.shouldBeEmpty()
+                client.close()
+            } finally {
+                runtime.shutdownForTests()
+                work.close()
+            }
+        }
+
+    @Test
+    fun `before the device's first unlock a client's construction looks for no store and loads nothing`() =
+        runTest(timeout = 30.seconds) {
+            // Given: the default bucket's store an earlier launch left, a user not yet unlocked, and the process's
+            // engine over that directory, on this test's scheduler, with WorkManager's getInstance watched
+            val files = File(directory.newFolder("base"), TransferStoreLocation.DIRECTORY_NAME)
+            val earlier = sqliteStore(files, ScopeKey.of(testConfiguration.bucket, testConfiguration.region))
+            earlier.upsert(testRecord("saved"))
+            earlier.close()
+            val before = files.list().orEmpty().toSet()
+            val appContext = ApplicationProvider.getApplicationContext<Context>()
+            shadowOf(appContext.getSystemService(UserManager::class.java)).setUserUnlocked(false)
+            val lanes = StandardTestDispatcher(testScheduler)
+            val logger = RecordingLogger()
+            val runtime = TransferRuntime(
+                EngineEnvironment.production(
+                    appContext,
+                    files.parentFile,
+                    logger = logger,
+                    dispatchers = EngineDispatchers(lanes, lanes, lanes)
+                )
+            )
+            try {
+                mockkObject(WorkManager.Companion) {
+                    // When: a client is built, then what it launched runs
+                    testClient(runtime = runtime)
+                    advanceUntilIdle()
+
+                    // Then: its warm start asked for nothing, WorkManager included, and built no coordinator, and
+                    // the directory is as it was
+                    val skipped = "A client's warm start asks for nothing before the device's first unlock; its " +
+                        "buckets' stores load at their first need after the unlock."
+                    logger.messages shouldContain (LogLevel.Debug to skipped)
+                    verify(exactly = 0) { WorkManager.getInstance(any<Context>()) }
+                    runtime.registry.all.shouldBeEmpty()
+                    files.list().orEmpty().toSet() shouldBe before
+                }
+            } finally {
+                runtime.shutdownForTests()
+            }
+        }
 
     @Test
     fun `a context with no application context is the one the client keeps`() {
@@ -624,5 +766,18 @@ private class SharedOnceCredentials : CredentialsProvider, SdkManaged {
     override fun unshare(): Boolean {
         unshares++
         return true
+    }
+}
+
+// A dispatcher that keeps what it is given and runs none of it, so a test sees what a constructor left to run.
+private class HeldDispatcher : CoroutineDispatcher() {
+    private val held = AtomicInteger()
+
+    /** How many tasks it was given. */
+    val tasks: Int
+        get() = held.get()
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        held.incrementAndGet()
     }
 }

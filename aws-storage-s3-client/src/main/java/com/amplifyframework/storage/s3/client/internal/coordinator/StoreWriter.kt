@@ -58,7 +58,9 @@ internal class StoreWriter(
     // The scope's staging directory, which reads the app's directory: read here, off the pump, by a load that needs it.
     private val stagingDirectory: () -> File = { error("This store's scope stages nothing.") },
     /** Where a read for startup cleanup's re-run goes (§5.18). */
-    private val reread: (run: Int, result: LoadResult) -> Unit = { _, _ -> }
+    private val reread: (run: Int, result: LoadResult) -> Unit = { _, _ -> },
+    /** Whether the store's file exists, read on the lane only after a load that couldn't reach the store. */
+    private val storeExists: () -> Boolean = { true }
 ) {
     /** One write of one transfer. */
     sealed interface Write {
@@ -259,7 +261,14 @@ internal class StoreWriter(
         }
     } catch (e: Throwable) {
         if (e is CancellationException && !currentCoroutineContext().isActive) throw e
-        LoadResult.Unreadable(e as? AmplifyS3TransferException ?: TransferStoreFailure.read(e))
+        LoadResult.Unreadable(e as? AmplifyS3TransferException ?: TransferStoreFailure.read(e), saved = saved())
+    }
+
+    // A check that throws counts as a file, which something saved may wait in.
+    private fun saved(): Boolean = try {
+        storeExists()
+    } catch (e: Exception) {
+        true
     }
 
     // Read only for an unfinished uploadData's staged copy; one that can't be read loads the records with none.

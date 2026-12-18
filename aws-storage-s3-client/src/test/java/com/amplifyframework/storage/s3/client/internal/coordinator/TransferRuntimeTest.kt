@@ -15,8 +15,10 @@
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
 import android.content.Context
+import android.os.UserManager
 import androidx.sqlite.execSQL
 import com.amplifyframework.foundation.logging.LogLevel
+import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.S3TransferState.FAILED
 import com.amplifyframework.storage.s3.client.internal.monitor.PlatformMonitors
@@ -31,13 +33,16 @@ import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PU
 import com.amplifyframework.storage.s3.client.support.ForkedLock
 import com.amplifyframework.storage.s3.client.support.ProcessDeathHarness
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
+import com.amplifyframework.storage.s3.client.support.construct
 import com.amplifyframework.storage.s3.client.support.isolatedRuntime
 import com.amplifyframework.storage.s3.client.support.location
 import com.amplifyframework.storage.s3.client.support.photos
 import com.amplifyframework.storage.s3.client.support.putSucceeds
 import com.amplifyframework.storage.s3.client.support.racing
 import com.amplifyframework.storage.s3.client.support.rows
+import com.amplifyframework.storage.s3.client.support.savedUpload
 import com.amplifyframework.storage.s3.client.support.sqliteStore
+import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.storage.s3.client.support.testRecord
 import com.amplifyframework.storage.s3.client.support.videos
 import com.amplifyframework.storage.s3.client.support.waitsFor
@@ -45,8 +50,10 @@ import com.amplifyframework.storage.s3.client.support.withConnection
 import com.amplifyframework.storage.s3.client.support.withThreads
 import com.amplifyframework.testutils.assertions.shouldBeFailure
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.assertions.withClue
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
@@ -55,7 +62,9 @@ import io.kotest.matchers.types.shouldBeSameInstanceAs
 import io.mockk.confirmVerified
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
@@ -279,5 +288,302 @@ class TransferRuntimeTest {
             } finally {
                 TransferRuntime.replaceProcessRuntimeForTests(saved)
             }
+        }
+
+    @Test
+    fun `a warm start asks for WorkManager first, then warms each scope whose store file exists, and no other`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine where only the photos scope has a store file, and a WorkManager whose getInstance waits
+            val checked = CopyOnWriteArrayList<ScopeKey>()
+            val engine = EngineHarness(holds = true, scheduler = testScheduler, storeExists = { scope ->
+                checked += scope
+                scope == photos
+            })
+            val probe = CompletableDeferred<Unit>()
+            checkNotNull(engine.holds).probeGate = probe
+            engine.running {
+                // When: a client of both scopes is built, and WorkManager then answers
+                engine.construct(scopes = setOf(photos, videos))
+                val launched = engine.runtime.registry.all
+                runCurrent()
+                val whileProbing = checked.toList()
+                probe.complete(Unit)
+                runCurrent()
+
+                // Then: the construction built nothing; nothing was looked for while WorkManager was asked, quietly;
+                // then each scope was looked for, and only photos got a coordinator, which loaded its store
+                launched.shouldBeEmpty()
+                whileProbing.shouldBeEmpty()
+                checkNotNull(engine.holds).quietProbes.get() shouldBe 2
+                checked shouldBe listOf(photos, videos)
+                engine.runtime.registry.all.map { it.scope } shouldBe listOf(photos)
+                engine.coordinator.snapshot().reattach shouldBe Reattach.Done(epoch = 1, loaded = emptyList())
+                engine.store.log shouldBe listOf("open", "load")
+                engine.logger.messages shouldContain
+                    (LogLevel.Debug to "A client's warm start loads the stores of 1 of its 2 buckets.")
+            }
+        }
+
+    @Test
+    fun `a second client built while the first's warm start loads binds, so the saved upload takes its context`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine whose scope's store holds an upload saved in progress, and whose load waits
+            val engine = EngineHarness(testScheduler, storeExists = { true })
+            val saved = savedUpload(folder.newFile("photo.jpg").apply { writeBytes(ByteArray(100) { it.toByte() }) })
+            engine.store.seed(saved)
+            engine.transport.script(PUT, putSucceeds())
+            val load = CompletableDeferred<Unit>()
+            engine.store.holding = { line -> load.takeIf { line == "load" } }
+            val first = testContext()
+            val second = testContext()
+            engine.running {
+                // When: a client is built, and its warm start builds the coordinator and starts the load; a second
+                // client is built, and the load then answers
+                engine.construct(first)
+                runCurrent()
+                val built = engine.runtime.registry.all.size
+                engine.construct(second)
+                runCurrent()
+                load.complete(Unit)
+                advanceUntilIdle()
+
+                // Then: the second's registration found the coordinator, so it bound (§5.10 step 4), and the upload
+                // took its context ahead of the first's, its PutObject sent with it; delivered, it holds none (§5.16)
+                built shouldBe 1
+                engine.transportContexts.single() shouldBeSameInstanceAs second
+                engine.coordinator.snapshot().keptResults.getValue(saved.id).shouldBeInstanceOf<Result.Success<*>>()
+            }
+        }
+
+    @Test
+    fun `a warm start's store check that throws leaves that scope to its next need, logged with no path`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine whose check of the videos scope's store file throws, its message naming a path
+            val engine = EngineHarness(testScheduler, storeExists = { scope ->
+                if (scope == videos) throw SecurityException("/data/user/0/com.example/no_backup is denied")
+                true
+            })
+            engine.running {
+                // When: a client of both scopes is built
+                engine.construct(scopes = setOf(videos, photos))
+                runCurrent()
+
+                // Then: photos was warmed and videos left alone, logged at debug by its hash and the error's class
+                engine.runtime.registry.all.map { it.scope } shouldBe listOf(photos)
+                engine.logger.messages.filter { "looked for" in it.second } shouldBe listOf(
+                    LogLevel.Debug to
+                        "Transfer store ${videos.hash16} could not be looked for: java.lang.SecurityException."
+                )
+            }
+        }
+
+    @Test
+    fun `a kill or a stop cancels a warm start still to run, and one launched after builds and asks for nothing`() =
+        runTest(timeout = 10.seconds) {
+            listOf<Pair<String, suspend (TransferRuntime) -> Unit>>(
+                "a kill" to { it.killForTests() },
+                "a stop" to { it.shutdownForTests() }
+            ).forEach { (name, stop) ->
+                // Given: an engine whose scope has a store file
+                val engine = EngineHarness(testScheduler, holds = true, storeExists = { true })
+
+                // When: a client's warm start is launched, the runtime stops before it runs, and another is launched
+                engine.construct()
+                stop(engine.runtime)
+                engine.runtime.warmStart(setOf(photos))
+                runCurrent()
+
+                // Then: neither asked for WorkManager or built a coordinator
+                withClue(name) {
+                    checkNotNull(engine.holds).probes.get() shouldBe 0
+                    engine.runtime.registry.all.shouldBeEmpty()
+                }
+                engine.checkEnd()
+            }
+        }
+
+    @Test
+    fun `a client closed before its warm start runs gets none, so nothing is asked for or loaded`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine whose scope has a store file
+            val engine = EngineHarness(testScheduler, holds = true, storeExists = { true })
+            engine.running {
+                // When: a client is built, and closed before its warm start runs
+                val closing = testContext()
+                engine.construct(closing)
+                closing.close()
+                runCurrent()
+
+                // Then: its warm start asked for no WorkManager and built no coordinator, as a closed Swift client
+                // runs nothing
+                checkNotNull(engine.holds).probes.get() shouldBe 0
+                engine.runtime.registry.all.shouldBeEmpty()
+                engine.logger.messages shouldContain
+                    (LogLevel.Debug to "A client's warm start skips a client closed before it ran.")
+            }
+        }
+
+    @Test
+    fun `a kill or a stop while a warm start asks for WorkManager ends it, logging no failed ask`() =
+        runTest(timeout = 10.seconds) {
+            listOf<Pair<String, suspend (TransferRuntime) -> Unit>>(
+                "a kill" to { it.killForTests() },
+                "a stop" to { it.shutdownForTests() }
+            ).forEach { (name, stop) ->
+                // Given: an engine whose scope has a store file, and a WorkManager whose getInstance waits
+                val engine = EngineHarness(testScheduler, holds = true, storeExists = { true })
+                checkNotNull(engine.holds).probeGate = CompletableDeferred()
+
+                // When: a client's warm start asks for WorkManager, and the runtime stops while it waits
+                engine.construct()
+                runCurrent()
+                val asked = checkNotNull(engine.holds).probes.get()
+                stop(engine.runtime)
+
+                // Then: the stop cancelled the ask, which isn't logged as one that failed, and nothing was built
+                withClue(name) {
+                    asked shouldBe 1
+                    engine.logger.messages.filter { "could not ask for WorkManager" in it.second }.shouldBeEmpty()
+                    engine.runtime.registry.all.shouldBeEmpty()
+                }
+                engine.checkEnd()
+            }
+        }
+
+    @Test
+    fun `before the device's first unlock a warm start asks for nothing, neither WorkManager nor a store`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine whose scope has a store file, on a device not yet unlocked
+            val checked = CopyOnWriteArrayList<ScopeKey>()
+            val engine = EngineHarness(
+                testScheduler,
+                holds = true,
+                storeExists = { scope ->
+                    checked += scope
+                    true
+                },
+                userUnlocked = { false }
+            )
+            engine.running {
+                // When: a client is built, and what it launched runs
+                engine.construct()
+                runCurrent()
+
+                // Then: WorkManager wasn't asked for, which would initialise it where it can't open its database, no
+                // store was looked for, and nothing was built
+                checkNotNull(engine.holds).probes.get() shouldBe 0
+                checked.shouldBeEmpty()
+                engine.runtime.registry.all.shouldBeEmpty()
+                val skipped = "A client's warm start asks for nothing before the device's first unlock; its " +
+                    "buckets' stores load at their first need after the unlock."
+                engine.logger.messages shouldContain (LogLevel.Debug to skipped)
+            }
+        }
+
+    @Test
+    fun `a warm start whose unlock check throws counts the device as locked, so it asks for nothing`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine whose scope has a store file, and whose check of the device's unlock throws, as a
+            // UserManager call the platform refuses
+            val checked = CopyOnWriteArrayList<ScopeKey>()
+            val engine = EngineHarness(
+                testScheduler,
+                holds = true,
+                storeExists = { scope ->
+                    checked += scope
+                    true
+                },
+                userUnlocked = { throw SecurityException("/data/user/0/com.example is denied") }
+            )
+            engine.running {
+                // When: a client is built, and what it launched runs
+                engine.construct()
+                runCurrent()
+
+                // Then: as before the first unlock, WorkManager wasn't asked for, which would initialise it where it
+                // may crash the process, no store was looked for and nothing was built; logged by the error's class
+                checkNotNull(engine.holds).probes.get() shouldBe 0
+                checked.shouldBeEmpty()
+                engine.runtime.registry.all.shouldBeEmpty()
+                val failed = "A client's warm start could not check the device's unlock: java.lang.SecurityException."
+                engine.logger.messages shouldContain (LogLevel.Debug to failed)
+            }
+        }
+
+    @Test
+    fun `a warm start whose process check throws counts the process as WorkManager's, so it probes and loads`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine whose scope has a store file, and whose check of the manifest's worker process throws
+            val engine = EngineHarness(testScheduler, holds = true, storeExists = { true })
+            checkNotNull(engine.holds).workersCheckFailure = SecurityException("com.example:worker is denied")
+            engine.running {
+                // When: a client is built, and what it launched runs
+                engine.construct()
+                runCurrent()
+
+                // Then: as with an unknown process name, it counted as this process: WorkManager was asked for,
+                // quietly, and the scope's store loaded; logged by the error's class
+                checkNotNull(engine.holds).quietProbes.get() shouldBe 2
+                engine.coordinator.snapshot().reattach shouldBe Reattach.Done(epoch = 1, loaded = emptyList())
+                engine.store.log shouldBe listOf("open", "load")
+                val failed = "A client's warm start could not check its process: java.lang.SecurityException."
+                engine.logger.messages shouldContain (LogLevel.Debug to failed)
+            }
+        }
+
+    @Test
+    fun `a warm start in a process that doesn't run WorkManager's workers asks for nothing`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine whose scope has a store file, in a process the manifest runs no workers in (G9)
+            val checked = CopyOnWriteArrayList<ScopeKey>()
+            val engine = EngineHarness(testScheduler, holds = true, storeExists = { scope ->
+                checked += scope
+                true
+            })
+            checkNotNull(engine.holds).workersHere = false
+            engine.running {
+                // When: a client is built, and what it launched runs
+                engine.construct()
+                runCurrent()
+
+                // Then: WorkManager wasn't asked for, which would initialise it here, and no store was looked for or
+                // loaded, so the bucket's lock is left to WorkManager's process; the first need here loads it
+                checkNotNull(engine.holds).probes.get() shouldBe 0
+                checked.shouldBeEmpty()
+                engine.runtime.registry.all.shouldBeEmpty()
+                engine.store.log.shouldBeEmpty()
+            }
+        }
+
+    @Test
+    fun `the process's environment finds a scope's store file, and looks for none before the first unlock`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a base directory whose photos store an earlier launch left, and contexts of an unlocked user and
+            // of one not yet unlocked
+            val base = folder.newFolder()
+            val directory = File(base, TransferStoreLocation.DIRECTORY_NAME)
+            val earlier = sqliteStore(directory)
+            earlier.upsert(testRecord("saved"))
+            earlier.close()
+            val unlocked = mockk<Context> { every { getSystemService(Context.USER_SERVICE) } returns null }
+            val users = mockk<UserManager> { every { isUserUnlocked } returns false }
+            val locked = mockk<Context> { every { getSystemService(Context.USER_SERVICE) } returns users }
+
+            // When: each one's environment looks for the two scopes' store files; the locked one's also with no base
+            // directory, as in production, where the store files are in noBackupFilesDir
+            val found = EngineEnvironment.production(unlocked, base).storeExists
+            val foundWhileLocked = EngineEnvironment.production(locked, base).storeExists
+            val inProductionWhileLocked = EngineEnvironment.production(locked)
+
+            // Then: an unlocked user's finds the one there; a locked one's finds none, and says the device is locked,
+            // asking the context only for its user, never for noBackupFilesDir, and neither made a file
+            found(photos).shouldBeTrue()
+            found(videos).shouldBeFalse()
+            foundWhileLocked(photos).shouldBeFalse()
+            inProductionWhileLocked.storeExists(photos).shouldBeFalse()
+            inProductionWhileLocked.userUnlocked().shouldBeFalse()
+            verify(exactly = 3) { locked.getSystemService(Context.USER_SERVICE) }
+            confirmVerified(locked)
+            location(directory, videos).storeFile.exists().shouldBeFalse()
         }
 }

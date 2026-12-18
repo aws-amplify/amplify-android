@@ -32,26 +32,36 @@ import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
 import androidx.work.testing.TestListenableWorkerBuilder
 import com.amplifyframework.foundation.logging.LogLevel
+import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3ConfigurationException
 import com.amplifyframework.storage.s3.client.internal.coordinator.HoldControl
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeHoldScheduler
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
 import com.amplifyframework.storage.s3.client.support.TestWorkManager
+import com.amplifyframework.storage.s3.client.support.construct
 import com.amplifyframework.storage.s3.client.support.photos
+import com.amplifyframework.storage.s3.client.support.putSucceeds
+import com.amplifyframework.storage.s3.client.support.puts
+import com.amplifyframework.storage.s3.client.support.register
+import com.amplifyframework.storage.s3.client.support.savedUpload
 import com.amplifyframework.storage.s3.client.support.settle
 import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.storage.s3.client.support.waitingTransfer
+import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.storage.s3.client.support.workManagerTest
 import com.amplifyframework.testutils.assertions.shouldBeFailure
 import io.kotest.assertions.withClue
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContainAll
+import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.lang.ref.WeakReference
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.CompletableDeferred
@@ -64,6 +74,7 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.rules.Timeout
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -80,6 +91,9 @@ import org.robolectric.shadows.ShadowNetwork
 class TransferHoldWorkerTest {
     @get:Rule
     val timeout: Timeout = Timeout.seconds(60)
+
+    @get:Rule
+    val folder = TemporaryFolder()
 
     private lateinit var work: TestWorkManager
 
@@ -554,6 +568,158 @@ class TransferHoldWorkerTest {
             // Then: getInstance was asked again and succeeded, and the hold work was enqueued
             calls.get() shouldBe 3
             work.infos().single().state shouldBe ENQUEUED
+        }
+    }
+
+    // On API 31, where the REPLACE a bind makes is expedited.
+    @Test
+    @Config(sdk = [31])
+    fun `a headless run with no client retries at its bind wait's end, and a later client's bind replaces the work`() =
+        workManagerTest(work) { engine ->
+            // Given: an upload an earlier process saved, no client of its bucket, and the scope's hold work that
+            // WorkManager kept, which it starts, building the worker by its class name
+            val saved = savedUpload(folder.newFile("photo.jpg").apply { writeBytes(ByteArray(100)) })
+            engine.store.seed(saved)
+            work.workManager.enqueueUniqueWork(
+                HoldWorkData.uniqueName(photos.hash16),
+                ExistingWorkPolicy.REPLACE,
+                holdRequest(photos, expedited = false)
+            ).result.get()
+            val kept = work.infos().single().id
+            work.driver.setAllConstraintsMet(kept)
+            settle()
+            val attached = engine.coordinator.snapshot().hold.runs.map { it.id }
+
+            // When: the run's 10 s bind wait passes with no client
+            advanceTimeBy(10_000)
+            settle()
+
+            // Then: the worker returned retry, so WorkManager keeps the work ENQUEUED, one attempt counted, its next
+            // run 30 s on by WorkManager's own clock, and nothing was sent
+            attached shouldBe listOf(kept)
+            work.infos().single().run {
+                id shouldBe kept
+                state shouldBe ENQUEUED
+                runAttemptCount shouldBe 1
+                nextScheduleTimeMillis shouldBe work.clock.timeMillis + 30_000
+            }
+            engine.coordinator.snapshot().hold.runs.shouldBeEmpty()
+            engine.transport.calls.shouldBeEmpty()
+
+            // When: a client of the bucket registers, and its PutObject succeeds
+            engine.transport.script(PUT, putSucceeds())
+            engine.register(engine.context)
+            settle()
+
+            // Then: the upload was sent and completed, and the bind's query found the work backing off and replaced it
+            // with a new one, expedited, its count reset
+            engine.coordinator.snapshot().keptResults.getValue(saved.id).shouldBeInstanceOf<Result.Success<*>>()
+            val replaced = work.infos().single()
+            replaced.id shouldNotBe kept
+            replaced.state shouldBe ENQUEUED
+            replaced.runAttemptCount shouldBe 0
+            checkNotNull(work.spec(replaced.id)).expedited shouldBe true
+        }
+
+    // On API 31, where the REPLACE the re-query makes is expedited.
+    @Test
+    @Config(sdk = [31])
+    fun `a warm start that resumes a saved upload before WorkManager is initialized warns of nothing, and holds it`():
+        TestResult {
+        // Given: an upload an earlier process saved, its store file there, and WorkManager that the app initializes
+        // later in Application.onCreate than its client's warm start asks for it (D53)
+        val initialized = AtomicBoolean(false)
+        val logger = RecordingLogger()
+        val scheduler = {
+            WorkManagerHoldScheduler(
+                work.context,
+                logger,
+                instance = { context ->
+                    check(initialized.get()) { "WorkManager is not initialized properly." }
+                    WorkManager.getInstance(context)
+                },
+                runsWorkers = { _, _ -> true }
+            )
+        }
+        return workManagerTest(work, scheduler, storeExists = { true }) { engine ->
+            engine.store.seed(savedUpload(folder.newFile("photo.jpg").apply { writeBytes(ByteArray(100)) }))
+            engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()))
+
+            // When: the client is built and its warm start runs, and the app then initializes WorkManager
+            engine.construct()
+            settle()
+            val afterTheWarmStart = engine.coordinator.snapshot().hold
+            initialized.set(true)
+
+            // Then: the warm start's load resumed the upload, which raised the hold; its query found no WorkManager,
+            // logged at debug as the two probes were, and asks again in 30 s
+            engine.transport.puts() shouldHaveSize 1
+            afterTheWarmStart.wanted shouldBe true
+            afterTheWarmStart.mode shouldBe HoldControl.Mode.IDLE
+            afterTheWarmStart.retryAt shouldBe 30_000_000_000L
+            logger.messages shouldBe List(3) {
+                LogLevel.Debug to "WorkManager is not initialized yet (java.lang.IllegalStateException)."
+            }
+            work.infos().shouldBeEmpty()
+
+            // When: the 30 s pass
+            advanceTimeBy(30_000)
+            settle()
+
+            // Then: the re-query found WorkManager and enqueued the hold work, expedited, and nothing warned
+            checkNotNull(work.spec(work.infos().single().id)).expedited shouldBe true
+            (logger.messages + engine.logger.messages).filter { it.first == LogLevel.Warn }.shouldBeEmpty()
+        }
+    }
+
+    @Test
+    fun `a hold query before WorkManager is found warns only at its one re-query 30 s later, which can't have it`():
+        TestResult {
+        // Given: an upload an earlier process saved, its store file there, and WorkManager that the app never
+        // initializes
+        val calls = AtomicInteger()
+        val logger = RecordingLogger()
+        val scheduler = {
+            WorkManagerHoldScheduler(
+                work.context,
+                logger,
+                instance = {
+                    calls.incrementAndGet()
+                    throw IllegalStateException("WorkManager is not initialized properly.")
+                },
+                runsWorkers = { _, _ -> true }
+            )
+        }
+        return workManagerTest(work, scheduler, storeExists = { true }) { engine ->
+            engine.store.seed(savedUpload(folder.newFile("photo.jpg").apply { writeBytes(ByteArray(100)) }))
+            engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()))
+
+            // When: the client is built and its warm start runs, and 29.999 s pass
+            engine.construct()
+            settle()
+            advanceTimeBy(29_999)
+            settle()
+            val warnedBefore = logger.messages.filter { it.first == LogLevel.Warn }
+
+            // When: 1 ms more, then 5 minutes
+            advanceTimeBy(1)
+            settle()
+            advanceTimeBy(5.minutes)
+            settle()
+
+            // Then: the re-query warned, once, failing nothing: the upload the warm start resumed still runs. The hold
+            // asked nothing more: getInstance was asked by the two probes, the query and its re-query alone
+            warnedBefore.shouldBeEmpty()
+            logger.messages.filter { it.first == LogLevel.Warn }.map { it.second } shouldBe listOf(
+                "WorkManager is not initialized (java.lang.IllegalStateException), so new persisted transfers and " +
+                    "listTransfers fail, and saved transfers can't continue in the background, until it is: let its " +
+                    "initializer run, or initialize it in Application.onCreate. Initialized any later, it can crash " +
+                    "the app whenever the system starts it in the background for saved transfers."
+            )
+            engine.transport.puts() shouldHaveSize 1
+            engine.coordinator.snapshot().holdRunnable shouldBe 1
+            calls.get() shouldBe 4
+            engine.coordinator.snapshot().hold.retryAt shouldBe null
         }
     }
 

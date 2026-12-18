@@ -42,10 +42,10 @@ import org.junit.runner.RunWith
 
 /**
  * Reattach on a device (§5.17): an upload whose transfer engine dies mid-PutObject, as a process death ends it, is
- * rebuilt from its SQLite record by the next engine's first need for the store, here the next client's first upload,
- * and sent again whole, with that client's credentials, with no call of the app's for it. The engine's death is
- * `TransferRuntime.killForTests()`, as a real kill and relaunch stays a manual procedure (§7 rule 7). Every object the
- * test stores is under its own TestPrefix.
+ * rebuilt from its SQLite record by the next engine's load, which the next client's construction (its warm start) or
+ * its first upload starts, whichever reaches the coordinator first, and sent again whole, with that client's
+ * credentials, with no call of the app's for it. The engine's death is `TransferRuntime.killForTests()`, as a real
+ * kill and relaunch stays a manual procedure (§7 rule 7). Every object the test stores is under its own TestPrefix.
  */
 @OptIn(ExperimentalAmplifyApi::class)
 @RunWith(AndroidJUnit4::class)

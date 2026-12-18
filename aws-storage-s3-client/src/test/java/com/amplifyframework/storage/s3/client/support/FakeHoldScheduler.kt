@@ -176,9 +176,13 @@ internal class FakeHoldScheduler(
     @Volatile
     var unavailable: Throwable? = null
 
-    /** Whether this process runs WorkManager's workers. */
+    /** Whether this process runs WorkManager's workers, by its manifest and by WorkManager's configuration alike. */
     @Volatile
     var workersHere = true
+
+    /** What the manifest's process check throws while set, as a PackageManager call the platform refuses. */
+    @Volatile
+    var workersCheckFailure: Throwable? = null
 
     /** While set, each probe waits for it. */
     @Volatile
@@ -229,7 +233,16 @@ internal class FakeHoldScheduler(
     )
 
     val probes = AtomicInteger()
+
+    /** The probes among [probes] that were quiet, a warm start's. */
+    val quietProbes = AtomicInteger()
     val queries = CopyOnWriteArrayList<ScopeKey>()
+
+    /**
+     * The queries among [queries] that were quiet: asked before the coordinator found WorkManager, other than the one
+     * re-query after it couldn't be had.
+     */
+    val quietQueries = AtomicInteger()
     val enqueues = CopyOnWriteArrayList<Enqueued>()
 
     private class Run(val work: FakeWorkDatabase.Work, var job: Job? = null) {
@@ -251,16 +264,23 @@ internal class FakeHoldScheduler(
     // The resets of stopped runs' works that wait for the next query to read them first.
     private val lateResets = ConcurrentLinkedQueue<() -> Unit>()
 
-    override suspend fun probe(): Throwable? {
+    override suspend fun probe(quiet: Boolean): Throwable? {
         probes.incrementAndGet()
+        if (quiet) quietProbes.incrementAndGet()
         val failure = unavailable
         probeGate?.await()
         return failure
     }
 
+    override fun runsWorkersHere(): Boolean {
+        workersCheckFailure?.let { throw it }
+        return workersHere
+    }
+
     // Read first, then held at the gate, so a held answer can be one a race outdated.
-    override suspend fun query(scope: ScopeKey): HoldAnswer {
+    override suspend fun query(scope: ScopeKey, quiet: Boolean): HoldAnswer {
         queries += scope
+        if (quiet) quietQueries.incrementAndGet()
         queryFailure?.let { failure ->
             queryFailure = null
             throw failure

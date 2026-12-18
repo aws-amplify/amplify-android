@@ -210,8 +210,7 @@ class ReattachTest {
      *
      * - Given: an upload saved in progress at revision 3, of a 100-byte file, and a client registered for its bucket
      * - When:
-     *    - a warm start, as a client's construction sends once PR 31 wires it, warms the bucket up, and S3 answers
-     *      the PutObject 200
+     *    - a warm start, as a client's construction sends, warms the bucket up, and S3 answers the PutObject 200
      * - Then:
      *    - its restart is saved waiting at revision 4, dated from this launch with its record's creation and order;
      *      its file is inspected, then one PutObject sends the whole file with the record's request and the client's
@@ -2836,12 +2835,12 @@ class ReattachTest {
 
     /**
      * A hold run in a process with no client loads the store and keeps its rebuilt transfer, which waits for a
-     * client's context, runnable, so the run holds; once a client registers, the transfer runs, and the run ends idle
-     * once nothing is runnable for 5 s.
+     * client's context, runnable for the run's 10 s bind wait, so the run holds; once a client registers within it, the
+     * transfer runs, and the run ends idle once nothing is runnable for 5 s. TransferBindWaitTest has the wait's end.
      *
      * - Given: hold work an earlier process left, a store holding an upload saved in progress, and no client
      * - When:
-     *    - WorkManager starts the run, 10 s pass, and a client registers
+     *    - WorkManager starts the run, 5 s pass, and a client registers
      * - Then:
      *    - the run attached and holds, the upload waiting with no context; then the upload is sent and completes, and
      *      the work SUCCEEDED
@@ -2859,7 +2858,7 @@ class ReattachTest {
             // When
             fake.start()
             runCurrent()
-            advanceTimeBy(10_000)
+            advanceTimeBy(5_000)
             runCurrent()
             val holding = engine.snapshot()
             engine.register(engine.context)

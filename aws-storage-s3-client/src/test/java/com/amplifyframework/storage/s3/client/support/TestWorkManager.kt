@@ -128,15 +128,17 @@ private const val SETTLE_ROUNDS = 5
 
 /**
  * Runs [body] with an engine that holds through [scheduler], over [work]'s WorkManager, installed as the process's
- * runtime so the worker WorkManager builds finds its coordinators; bounded at 30 s, then the runtime stops, what its
- * stop let go settles, and the engine's end is checked as every engine test's is.
+ * runtime so the worker WorkManager builds finds its coordinators, its store files where [storeExists] says; bounded
+ * at 30 s, then the runtime stops, what its stop let go settles, and the engine's end is checked as every engine
+ * test's is.
  */
 internal fun workManagerTest(
     work: TestWorkManager,
     scheduler: () -> HoldScheduler = { work.scheduler() },
+    storeExists: (ScopeKey) -> Boolean = { false },
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = 30.seconds) {
-    val engine = EngineHarness(testScheduler, workManager = scheduler())
+    val engine = EngineHarness(testScheduler, workManager = scheduler(), storeExists = storeExists)
     TransferRuntime.install(engine.runtime)
     try {
         body(engine)
