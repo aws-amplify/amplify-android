@@ -916,4 +916,45 @@ class SQLiteTransferStoreTest {
             "Transfer store $hash could not read its records: SQLite error 1."
         )
     }
+
+    @Test
+    fun `deleteAll deletes every transfer in one transaction, and none when one of its deletes fails`() = test {
+        // Given: a store holding three transfers, and a driver that counts the transactions begun
+        val directory = folder.newFolder()
+        val driver = TestDriver()
+        val store = store(directory, driver = driver)
+        listOf("a", "b", "c").forEachIndexed { index, id -> store.upsert(testRecord(id, created = index.toLong())) }
+        var transactions = 0
+        driver.failing = { sql ->
+            if (sql == "BEGIN IMMEDIATE") transactions += 1
+            null
+        }
+
+        // When: two are deleted at once
+        store.deleteAll(listOf(TransferId("a"), TransferId("b")))
+        val begun = transactions
+
+        // Then: in one transaction
+        begun shouldBe 1
+        store.load().map { it.record.id.value } shouldBe listOf("c")
+
+        // When: a batch whose second delete fails as a full disk does
+        store.upsert(testRecord("d", created = 3))
+        var deletes = 0
+        driver.failing = { sql ->
+            if (sql == "DELETE FROM transfers WHERE id = ?") deletes += 1
+            IllegalStateException("Error code: 13, message: database or disk is full").takeIf {
+                deletes == 2 && sql == "DELETE FROM transfers WHERE id = ?"
+            }
+        }
+        val failure = shouldThrow<AmplifyS3TransferException> {
+            store.deleteAll(listOf(TransferId("c"), TransferId("d")))
+        }
+        driver.failing = { null }
+
+        // Then: the first delete rolled back with the second, and the failure is a delete's, counted in the log
+        failure.message shouldBe "The transfer store could not delete the transfer."
+        store.load().map { it.record.id.value } shouldBe listOf("c", "d")
+        warnings() shouldBe listOf("Transfer store $hash could not delete 2 transfers: SQLite error 13.")
+    }
 }

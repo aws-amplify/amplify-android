@@ -114,7 +114,17 @@ internal class SQLiteTransferStore(
 
     override suspend fun delete(id: TransferId): Long = onLane {
         val connection = opened()?.connection ?: return@onLane memory.delete(id)
-        attempt(TransferStoreFailure::delete, "could not delete transfer ${id.value}") { deleteRow(connection, id) }
+        attempt(TransferStoreFailure::delete, "could not delete transfer ${id.value}") {
+            connection.immediateTransaction { deleteRow(connection, id) }
+        }
+    }
+
+    // All or none: one that fails rolls back the others.
+    override suspend fun deleteAll(ids: List<TransferId>): List<Long> = onLane {
+        val connection = opened()?.connection ?: return@onLane ids.map { memory.delete(it) }
+        attempt(TransferStoreFailure::delete, "could not delete ${ids.size} transfers") {
+            connection.immediateTransaction { ids.map { deleteRow(connection, it) } }
+        }
     }
 
     override suspend fun close() = onLane {
@@ -412,12 +422,13 @@ internal class SQLiteTransferStore(
         }
     }
 
-    private fun deleteRow(connection: SQLiteConnection, id: TransferId): Long = connection.immediateTransaction {
+    // Inside the caller's transaction.
+    private fun deleteRow(connection: SQLiteConnection, id: TransferId): Long {
         val newest = storedRevision(connection, id)?.revision ?: tombstone(connection, id) ?: 0
         connection.exec("DELETE FROM parts WHERE transfer_id = ?", id.value)
         connection.exec("DELETE FROM transfers WHERE id = ?", id.value)
         connection.exec("INSERT OR REPLACE INTO tombstones (id, revision) VALUES (?, ?)", id.value, newest + 1)
-        newest + 1
+        return newest + 1
     }
 
     private class StoredRevision(val revision: Long, val uploadId: String?)

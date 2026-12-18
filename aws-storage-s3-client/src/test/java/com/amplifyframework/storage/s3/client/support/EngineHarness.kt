@@ -70,6 +70,7 @@ import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.shouldBe
 import io.mockk.mockk
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
@@ -116,8 +117,9 @@ internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = Servi
  * coordinators get the GC's own release queues instead of manual ones. Its file downloads' local files are checked and
  * renamed by [files], the JVM's, with their fake free space. Each scope's files, its staging directory among them, are
  * in [directory], a test's own, and the room staging finds is [stagingFiles]'; an engine without [directory] stages
- * nothing that succeeds. A file download reattach rebuilds writes its partial through [partialFiles]' sink. Nothing
- * runs until the test advances the scheduler.
+ * nothing that succeeds, and startup cleanup sweeps nothing. A file download reattach rebuilds writes its partial
+ * through [partialFiles]' sink. The cleanup runs again only with a [cleanupInterval]. Nothing runs until the test
+ * advances the scheduler.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class EngineHarness(
@@ -142,7 +144,9 @@ internal class EngineHarness(
     private val transports: EngineHarness.(ServiceContext) -> TransferTransport = { transport },
     partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) },
     /** Where handles resume their waiters: the test's dispatcher unless a test passes one, as an unconfined lane. */
-    delivery: TransferDelivery? = null
+    delivery: TransferDelivery? = null,
+    // Off unless a test asks: every other engine test's advanceUntilIdle would reach a 24 h re-run.
+    cleanupInterval: Long? = null
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
@@ -154,8 +158,15 @@ internal class EngineHarness(
     /** The release queues the runtime gave its coordinators, one each, oldest first. */
     val releaseQueues = CopyOnWriteArrayList<ManualReleaseQueue>()
 
-    /** The client context each request's transport was made for, oldest first: one per attempt and abort. */
-    val transportContexts = CopyOnWriteArrayList<ServiceContext>()
+    // Weakly, so a test can see a context collected that only its transfers' requests held.
+    private val madeFor = CopyOnWriteArrayList<WeakReference<ServiceContext>>()
+
+    /**
+     * The client context each request's transport was made for, oldest first: one per attempt and abort; null for one
+     * collected since.
+     */
+    val transportContexts: List<ServiceContext?>
+        get() = madeFor.map { it.get() }
 
     /** The fake WorkManager the engine keeps its hold through; null for an engine that keeps none. */
     val holds: FakeHoldScheduler? =
@@ -163,6 +174,10 @@ internal class EngineHarness(
 
     // Real WorkManager's scheduler, if a test passes one, counting the enqueues made off the pump (G6).
     private val realHolds: PumpCheckedScheduler? = workManager?.let(::PumpCheckedScheduler)
+
+    // The scopes' files, if a test passes them, counting the lookups made on the pump, which makes none.
+    private val checkedLocations: PumpCheckedLocations? =
+        directory?.let { root -> PumpCheckedLocations { scope -> TransferStoreLocation(root, scope.hash16) } }
 
     val environment = EngineEnvironment(
         dispatchers = EngineDispatchers(io = dispatcher, default = dispatcher, wake = dispatcher),
@@ -173,9 +188,9 @@ internal class EngineHarness(
         holds = realHolds ?: this.holds,
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
-        locations = { scope -> location(scope) },
+        locations = checkedLocations ?: { error("This engine keeps no files.") },
         transports = { context ->
-            transportContexts += context
+            madeFor += WeakReference(context)
             transports(context)
         },
         inspector = inspector,
@@ -185,7 +200,8 @@ internal class EngineHarness(
         releaseQueues = {
             if (gcReleases) GcReleaseQueue() else ManualReleaseQueue(timedReleases).also { releaseQueues += it }
         },
-        runEffect = runEffect
+        runEffect = runEffect,
+        cleanupInterval = cleanupInterval
     )
 
     /** Where [scope]'s uploadData stages its files. */
@@ -255,8 +271,8 @@ internal class EngineHarness(
 
     /**
      * What every engine test checks once its runtime has stopped: no machine call ran off its pump (§7 rule 4), no
-     * transport call was unscripted, and every hold enqueue, to the fake WorkManager or a real one, was made on the
-     * pump (G6).
+     * transport call was unscripted, every hold enqueue, to the fake WorkManager or a real one, was made on the pump
+     * (G6), and no pump looked up a scope's files, as the first lookup reads the app's directory, which creates it.
      */
     fun checkEnd() {
         withClue("machine calls off the pump") { log.offPumpCount shouldBe 0 }
@@ -265,6 +281,7 @@ internal class EngineHarness(
             holds?.enqueues.orEmpty().filterNot { it.onPump }.shouldBeEmpty()
             (realHolds?.offPump?.get() ?: 0) shouldBe 0
         }
+        withClue("scope files looked up on the pump") { (checkedLocations?.onPump?.get() ?: 0) shouldBe 0 }
     }
 
     /**
@@ -293,9 +310,9 @@ internal class EngineHarness(
  * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, its sources inspected by
  * [inspector], its coordinators hearing [monitors] if a test passes them, its releases the GC's with [gcReleases], its
  * file downloads' local files on [files], its scopes' files in [directory] with the room [stagingFiles] gives, its
- * rebuilt file downloads' partials through [partialFiles]' sinks, bounded at [timeout] (D67), then stops the engine's
- * runtime and checks what every engine test must ([EngineHarness.checkEnd]); a body that fails kills the runtime instead
- * ([EngineHarness.running]).
+ * rebuilt file downloads' partials through [partialFiles]' sinks, its cleanup run again every [cleanupInterval],
+ * bounded at [timeout] (D67), then stops the engine's runtime and checks what every engine test must
+ * ([EngineHarness.checkEnd]); a body that fails kills the runtime instead ([EngineHarness.running]).
  */
 internal fun engineTest(
     store: RecordingTransferStore = RecordingTransferStore(),
@@ -313,6 +330,7 @@ internal fun engineTest(
     directory: File? = null,
     stagingFiles: JvmStagingFiles = JvmStagingFiles(),
     partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) },
+    cleanupInterval: Long? = null,
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = timeout) {
     val engine = EngineHarness(
@@ -330,7 +348,8 @@ internal fun engineTest(
         files = files,
         directory = directory,
         stagingFiles = stagingFiles,
-        partialFiles = partialFiles
+        partialFiles = partialFiles,
+        cleanupInterval = cleanupInterval
     )
     engine.running { body(it) }
 }
@@ -342,6 +361,17 @@ private class PumpCheckedScheduler(private val delegate: HoldScheduler) : HoldSc
     override fun enqueue(scope: ScopeKey, policy: ExistingWorkPolicy, expedited: Boolean, done: (Throwable?) -> Unit) {
         if (!PumpDispatcher.isCurrent) offPump.incrementAndGet()
         delegate.enqueue(scope, policy, expedited, done)
+    }
+}
+
+/** [delegate], where the scopes' files are, counting the lookups made on a coordinator's pump, which makes none. */
+private class PumpCheckedLocations(private val delegate: (ScopeKey) -> TransferStoreLocation) :
+    (ScopeKey) -> TransferStoreLocation {
+    val onPump = AtomicInteger()
+
+    override fun invoke(scope: ScopeKey): TransferStoreLocation {
+        if (PumpDispatcher.isCurrent) onPump.incrementAndGet()
+        return delegate(scope)
     }
 }
 

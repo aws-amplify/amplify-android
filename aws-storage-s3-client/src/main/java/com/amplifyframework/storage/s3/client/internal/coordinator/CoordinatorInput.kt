@@ -55,6 +55,9 @@ internal sealed interface CoordinatorInput {
     /** The store's records as load [epoch] read them, through the writer, in order with its writes. */
     data class Loaded(val epoch: Int, val result: LoadResult) : CoordinatorInput
 
+    /** The store's records as startup cleanup's re-run [run] read them, in order with the writes (§5.18). */
+    data class CleanupRead(val run: Int, val result: LoadResult) : CoordinatorInput
+
     /**
      * A listTransfers call [token] of [context]'s client, the list trigger (§5.17): it binds [context], and [reply]
      * gets the scope's transfers once WorkManager has answered and the store's load is applied, or what fails the

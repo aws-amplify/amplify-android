@@ -14,6 +14,8 @@
  */
 package com.amplifyframework.storage.s3.client.support
 
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.amplifyframework.storage.s3.client.internal.coordinator.EffectOutcome
 import com.amplifyframework.storage.s3.client.internal.coordinator.EffectRequest
 import com.amplifyframework.storage.s3.client.internal.coordinator.perform
@@ -42,16 +44,22 @@ internal class ProcessDeathHarness(private val directory: File, private val sche
 
     /**
      * Starts the next process: an engine whose stores are the scope's SQLite files in the directory, which holds its
-     * staging directories too, its effects run as [runEffect] does.
+     * staging directories too, its effects run as [runEffect] does, its cleanup run again every [cleanupInterval] if a
+     * test passes one, its stores opened through [driver].
      */
-    fun start(runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform): EngineHarness {
+    fun start(
+        runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform,
+        cleanupInterval: Long? = null,
+        driver: SQLiteDriver = BundledSQLiteDriver()
+    ): EngineHarness {
         val engine = EngineHarness(
             scheduler,
-            stores = { scope, lane -> store(scope, lane) },
+            stores = { scope, lane -> store(scope, lane, driver) },
             runEffect = runEffect,
             holds = true,
             work = work,
-            directory = directory
+            directory = directory,
+            cleanupInterval = cleanupInterval
         )
         running += engine
         return engine
@@ -81,11 +89,13 @@ internal class ProcessDeathHarness(private val directory: File, private val sche
 
     // On the writer's lane and behind the engine's log guard, as in production, so its calls run when the test advances
     // the scheduler, and a sink that throws changes nothing they do.
-    private fun EngineHarness.store(scope: ScopeKey, lane: CoroutineDispatcher) = SQLiteTransferStore(
-        scope = scope,
-        directory = { this@ProcessDeathHarness.directory },
-        lane = lane,
-        clock = clock,
-        logger = environment.logger
-    )
+    private fun EngineHarness.store(scope: ScopeKey, lane: CoroutineDispatcher, driver: SQLiteDriver) =
+        SQLiteTransferStore(
+            scope = scope,
+            directory = { this@ProcessDeathHarness.directory },
+            lane = lane,
+            clock = clock,
+            logger = environment.logger,
+            driver = driver
+        )
 }

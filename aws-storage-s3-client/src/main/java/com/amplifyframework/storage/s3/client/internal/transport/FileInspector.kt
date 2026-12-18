@@ -38,12 +38,31 @@ internal interface FileInspector {
      */
     fun inspect(file: File): SourceIdentity
 
+    /**
+     * [file]'s identity whatever it is, as startup cleanup checks it (§5.18): null when nothing is there; it throws
+     * when the file can't be reached now. The default inspects it, so it finds no file missing.
+     */
+    fun attributes(file: File): SourceIdentity? = inspect(file)
+
+    /**
+     * Whether [file] is itself a directory, by `lstat`, so a symbolic link to one is not, as startup cleanup's sweep
+     * asks before it deletes what one holds; false when nothing is there or it can't be read. The default says false,
+     * so a sweep with it deletes no directory's entries.
+     */
+    fun isDirectoryItself(file: File): Boolean = false
+
     /** Whether [now], read from [file], is still the file [stored] identified, by [SourceIdentity.isSameFile]. */
     fun isSameFile(stored: SourceIdentity, now: SourceIdentity, file: File): Boolean
 }
 
-/** The device's inspector: `Os.stat`, which follows a symbolic link as an open would; [stat] is a test seam. */
-internal class AndroidFileInspector(private val stat: (String) -> StructStat = Os::stat) : FileInspector {
+/**
+ * The device's inspector: `Os.stat`, which follows a symbolic link as an open would, and `Os.lstat`, which doesn't;
+ * [lstat] and [stat] are test seams.
+ */
+internal class AndroidFileInspector(
+    private val lstat: (String) -> StructStat = Os::lstat,
+    private val stat: (String) -> StructStat = Os::stat
+) : FileInspector {
     override fun inspect(file: File): SourceIdentity {
         val status = try {
             stat(file.path)
@@ -51,16 +70,35 @@ internal class AndroidFileInspector(private val stat: (String) -> StructStat = O
             val missing = e.errno == ENOENT || e.errno == ENOTDIR
             throw if (missing) UploadSourceErrors.missing(e) else UploadSourceErrors.unreadable(e)
         }
-        val identity = SourceIdentity(
-            size = status.st_size,
-            mtimeNs = status.mtimeNs(),
-            ctimeNs = status.ctimeNs(),
-            inode = status.st_ino,
-            device = status.st_dev,
-            mode = status.st_mode
-        )
-        return identity.checkedReadable(file)
+        return identity(status).checkedReadable(file)
     }
+
+    // Swift's attributes(of:): the same stat, without the readability check, which needs no open either.
+    override fun attributes(file: File): SourceIdentity? {
+        val status = try {
+            stat(file.path)
+        } catch (e: ErrnoException) {
+            if (e.errno == ENOENT || e.errno == ENOTDIR) return null
+            throw UploadSourceErrors.unreadable(e)
+        }
+        return identity(status)
+    }
+
+    // API 21's lstat, so the sweep needs no java.nio.file, which API 26 brings.
+    override fun isDirectoryItself(file: File): Boolean = try {
+        (lstat(file.path).st_mode and S_IFMT) == S_IFDIR
+    } catch (e: ErrnoException) {
+        false
+    }
+
+    private fun identity(status: StructStat) = SourceIdentity(
+        size = status.st_size,
+        mtimeNs = status.mtimeNs(),
+        ctimeNs = status.ctimeNs(),
+        inode = status.st_ino,
+        device = status.st_dev,
+        mode = status.st_mode
+    )
 
     override fun isSameFile(stored: SourceIdentity, now: SourceIdentity, file: File): Boolean =
         stored.isSameFile(now, Build.VERSION.SDK_INT, SourceVolume.of(file.path))
@@ -114,6 +152,10 @@ internal fun storedIdentity(size: Long, mtimeNs: Long, ctimeNs: Long, inode: Lon
 /** Whether it is a regular file: `S_ISREG` by its mask, so the JVM's tests need no `OsConstants`. */
 internal val SourceIdentity.isRegularFile: Boolean
     get() = (mode and S_IFMT) == S_IFREG
+
+/** Whether it is a directory: `S_ISDIR` by its mask. */
+internal val SourceIdentity.isDirectory: Boolean
+    get() = (mode and S_IFMT) == S_IFDIR
 
 /**
  * Whether [device] is a block device's: its major number, decoded as bionic's `major()` does, isn't 0, which a FUSE or
@@ -199,7 +241,7 @@ internal object UploadSourceErrors {
  */
 internal fun SourceIdentity.checkedReadable(file: File): SourceIdentity {
     when {
-        (mode and S_IFMT) == S_IFDIR -> throw UploadSourceErrors.directory()
+        isDirectory -> throw UploadSourceErrors.directory()
         !isRegularFile -> throw UploadSourceErrors.notRegular()
         !file.canRead() -> throw UploadSourceErrors.unreadable()
     }

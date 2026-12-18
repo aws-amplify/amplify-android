@@ -607,6 +607,148 @@ class StoreWriterTest {
             writerRuns shouldBe 0
         }
 
+    @Test
+    fun `a batched delete is one store call, acknowledged once, in order with the writes`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a store holding three transfers
+            val store = RecordingTransferStore()
+            store.seed(testRecord("a"), testRecord("b", created = 1), testRecord("c", created = 2))
+            val writer = writer(store)
+
+            // When: an upsert, a batch of two deletes, and another upsert
+            writer.enqueue(upsert("c", 2), token("c", 1))
+            writer.enqueue(StoreWriter.Write.DeleteAll(listOf(TransferId("a"), TransferId("b"))), token("a", 2))
+            writer.enqueue(upsert("c", 3), token("c", 3))
+            writer.flush()
+
+            // Then: one call for the batch, between the upserts, and one acknowledgement each
+            store.writes shouldBe listOf("upsert c 2 in_progress", "delete-all a b", "upsert c 3 in_progress")
+            acknowledged.map { it.write } shouldBe listOf(1L, 2L, 3L)
+            store.stored.map { it.record.id.value } shouldBe listOf("c")
+        }
+
+    @Test
+    fun `a batched delete that fails deletes each alone, and keeps the one that fails pending`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a store whose batched deletes fail, and whose first delete of b fails too
+            val store = RecordingTransferStore()
+            store.seed(testRecord("a"), testRecord("b", created = 1), testRecord("c", created = 2))
+            var failsB = true
+            store.failing =
+                { line -> line.startsWith("delete-all") || (line == "delete b" && failsB.also { failsB = false }) }
+            val writer = writer(store)
+
+            // When: the three are deleted at once, then another transfer is written
+            writer.enqueue(StoreWriter.Write.DeleteAll(listOf("a", "b", "c").map(::TransferId)), token("a", 1))
+            writer.enqueue(upsert("d", 1), token("d", 2))
+            writer.flush()
+
+            // Then: each went alone once the batch failed, and b again once the next write succeeded
+            store.writes shouldBe listOf(
+                "delete-all a b c",
+                "delete a",
+                "delete b",
+                "delete c",
+                "upsert d 1 in_progress",
+                "delete b"
+            )
+            store.stored.map { it.record.id.value } shouldBe listOf("d")
+            acknowledged.map { it.write } shouldBe listOf(1L, 2L)
+        }
+
+    @Test
+    fun `a batched delete skips a transfer its failed write deleted, and retries one whose delete is pending`() =
+        runTest(timeout = 10.seconds) {
+            // Given: two transfers whose upserts fail; the delete after x's fails too, and y's succeeds
+            val store = RecordingTransferStore()
+            var failsDelete = true
+            store.failing = { line ->
+                line.startsWith("upsert") || (line == "delete x" && failsDelete.also { failsDelete = false })
+            }
+            val writer = writer(store)
+            writer.enqueue(upsert("x", 1), token("x", 1))
+            writer.enqueue(upsert("y", 1), token("y", 2))
+
+            // When: both are deleted at once
+            writer.enqueue(StoreWriter.Write.DeleteAll(listOf(TransferId("x"), TransferId("y"))), token("x", 3))
+            writer.flush()
+
+            // Then: the batch held x alone, whose delete was pending; y's record was already gone
+            store.writes shouldBe listOf(
+                "upsert x 1 in_progress",
+                "delete x",
+                "upsert y 1 in_progress",
+                "delete y",
+                "delete-all x"
+            )
+        }
+
+    @Test
+    fun `a read for startup cleanup's re-run comes to its own callback, in order with the writes`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a writer whose re-run reads are recorded apart from its loads
+            val store = InMemoryTransferStore()
+            val reads = CopyOnWriteArrayList<Pair<Int, LoadResult>>()
+            val writer = StoreWriter(
+                store = store,
+                scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler).limitedParallelism(1)),
+                hash16 = photos.hash16,
+                logger = RecordingLogger(),
+                acknowledge = { acknowledged += it },
+                loaded = { epoch, result -> loads += epoch to result },
+                reread = { run, result -> reads += run to result }
+            )
+
+            // When: a record is written, the store is read for run 3, and another record is written
+            writer.enqueue(upsert("a", 1), token("a", 1))
+            writer.read(run = 3)
+            writer.enqueue(upsert("b", 1), token("b", 2))
+            writer.flush()
+
+            // Then: the read had the first record alone, and no load came
+            reads.single().first shouldBe 3
+            reads.single().second.shouldBeInstanceOf<LoadResult.Records>().transfers.map { it.record.id.value } shouldBe
+                listOf("a")
+            loads.shouldBeEmpty()
+        }
+
+    @Test
+    fun `files to delete given as a function are found when their turn comes, and one that throws costs its item`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a store that holds a's write at a gate, and behind it the delete of a file found only then, the
+            // delete of files whose finding throws, and b's write
+            val gate = CompletableDeferred<Unit>()
+            val store = RecordingTransferStore()
+            store.holding = { line -> gate.takeIf { line == "upsert a 1 in_progress" } }
+            val file = folder.newFile("a.data")
+            var found = 0
+            val writer = writer(store)
+            writer.enqueue(upsert("a", 1), token("a", 1))
+            writer.deleteFiles(TransferId("a")) {
+                found += 1
+                listOf(file)
+            }
+            writer.deleteFiles(TransferId("c")) { error("The test's files can't be found.") }
+            writer.enqueue(upsert("b", 1), token("b", 2))
+
+            // When: the writer reaches a's held write
+            runCurrent()
+
+            // Then: the file wasn't looked for yet, and is there
+            found shouldBe 0
+            file.exists() shouldBe true
+
+            // When: a's write goes
+            gate.complete(Unit)
+            writer.flush()
+
+            // Then: the file was found once, after a's write, and went; the throw cost only its own item
+            found shouldBe 1
+            file.exists().shouldBeFalse()
+            store.writes shouldBe listOf("upsert a 1 in_progress", "upsert b 1 in_progress")
+            acknowledged.map { it.write } shouldBe listOf(1L, 2L)
+        }
+
     // Four transfers' upsert 1, upsert 2 and delete, in a random interleaving that keeps each transfer's order.
     private fun interleaved(random: Random): List<Pair<String, StoreWriter.Write>> {
         val pending = List(4) { index ->

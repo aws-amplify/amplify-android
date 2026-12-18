@@ -56,6 +56,7 @@ import io.mockk.confirmVerified
 import io.mockk.every
 import io.mockk.mockk
 import java.io.File
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -102,12 +103,13 @@ class TransferRuntimeTest {
         // When: the process's environment is built over it
         val environment = EngineEnvironment.production(context)
 
-        // Then: its coordinators hear the platform's monitors, whose gate is closed until their first reads, and
-        // keep their hold through WorkManager, reading nothing yet
+        // Then: its coordinators hear the platform's monitors, whose gate is closed until their first reads, keep
+        // their hold through WorkManager, reading nothing yet, and run startup cleanup again every 24 h (§5.18)
         val monitors = environment.monitors.shouldBeInstanceOf<PlatformMonitors>()
         monitors.gate.isOpen shouldBe false
         monitors.gate.grant.known shouldBe false
         environment.holds.shouldBeInstanceOf<WorkManagerHoldScheduler>()
+        environment.cleanupInterval shouldBe 24.hours.inWholeNanoseconds
         confirmVerified(context)
     }
 

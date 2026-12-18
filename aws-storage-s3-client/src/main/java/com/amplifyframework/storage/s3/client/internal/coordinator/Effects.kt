@@ -131,6 +131,20 @@ internal sealed interface EffectRequest {
 
     /** WorkManager's `getInstance` through [holds], which keeps its first success (§5.9). */
     data class ProbeWorkManager(val holds: HoldScheduler) : EffectRequest
+
+    /** Startup cleanup's check of rebuilt uploads' files with [inspector], opening none (§5.18). */
+    data class CheckSources(val sources: List<CheckedSource>, val inspector: FileInspector) : EffectRequest
+
+    /** Lists the scope's staging directory, which [directory] reads off the pump, for startup cleanup's sweep. */
+    class ListStaging(val directory: () -> File) : EffectRequest {
+        override fun toString(): String = "ListStaging"
+    }
+
+    /** Deletes the staging directory's entries [names], which no transfer needs, each level read with [inspector]. */
+    class DeleteStaged(val directory: () -> File, val names: List<String>, val inspector: FileInspector) :
+        EffectRequest {
+        override fun toString(): String = "DeleteStaged(${names.size} entries)"
+    }
 }
 
 /** What an effect came back with: [Cancelled] when its job was cancelled before it had a result, started or not. */
@@ -171,6 +185,15 @@ internal sealed interface EffectOutcome {
 
     /** [failure] is null when WorkManager can be had, or isn't needed in this process, where its workers don't run. */
     data class WorkManagerProbed(val failure: Throwable?) : EffectOutcome
+
+    /** The uploads whose file failed startup cleanup's check, in the order checked. */
+    data class SourcesChecked(val failures: List<SourceFailure>) : EffectOutcome
+
+    /** The staging directory's entries' names: none for one that isn't there. */
+    data class StagingListed(val names: List<String>) : EffectOutcome
+
+    /** The sweep deleted [deleted] entries, and [left] it couldn't: one it may not delete, or a folder holding one. */
+    data class Swept(val deleted: Int, val left: Int) : EffectOutcome
 }
 
 /**
@@ -198,6 +221,9 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
         is EffectRequest.FreeSpace -> EffectOutcome.SpaceChecked(request.files.availableBytes(request.directory))
         is EffectRequest.Move -> EffectOutcome.Moved(request.files.move(request.partial, request.destination))
         is EffectRequest.Stage -> EffectOutcome.Staged(stageData(request.source, request.file(), request.files))
+        is EffectRequest.CheckSources -> checkSources(request)
+        is EffectRequest.ListStaging -> listStaging(request)
+        is EffectRequest.DeleteStaged -> deleteStaged(request)
     }
 } catch (e: Throwable) {
     rethrowIfOwnCancellation(e)

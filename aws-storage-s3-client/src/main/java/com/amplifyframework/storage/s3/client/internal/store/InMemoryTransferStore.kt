@@ -39,6 +39,8 @@ internal class InMemoryTransferStore(private val mode: StoreMode = StoreMode.Per
 
     override suspend fun delete(id: TransferId): Long = locked { table.delete(id) }
 
+    override suspend fun deleteAll(ids: List<TransferId>): List<Long> = locked { ids.map { table.delete(it) } }
+
     override suspend fun close() {
         lock.withLock {
             closed = true
