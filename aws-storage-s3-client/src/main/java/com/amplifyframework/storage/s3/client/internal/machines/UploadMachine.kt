@@ -767,7 +767,7 @@ internal class UploadMachine private constructor(
          * the client's copy its record names, which it still owns. Its key, request and file identity are the
          * record's, its progress starts at 0 (T9), and its budget is new. A paused one stays paused. Null for a record
          * it can't go on from: of another kind, finished or of a status it doesn't know, a multipart upload's, or
-         * without its file, its file's identity or an encryption this version knows.
+         * without its file or its file's identity, or with an encryption this version can't send.
          */
         fun rebuilt(
             record: TransferRecord,

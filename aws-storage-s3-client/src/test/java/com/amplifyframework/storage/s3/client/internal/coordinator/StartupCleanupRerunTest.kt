@@ -273,6 +273,89 @@ class StartupCleanupRerunTest {
     }
 
     @Test
+    fun `a delivered record's abort that ends while a re-run's read is out isn't sent again from that read`() =
+        engineTest(
+            cleanupInterval = DAY_NANOS,
+            gate = { RunGate(GrantState(visible = false, holdAttached = false, epoch = 0), usable) }
+        ) { engine ->
+            // Given: a hidden process with no hold run, and a cancelled multipart upload's record, 3 days old and
+            // delivered, so no list keeps it, whose abort waits behind the gate; S3 answers it only once the test lets
+            // it, and would refuse a second
+            engine.store.seed(
+                earlierRecord("cancelled", status = CANCELLED, ageMs = days(3), delivered = true, uploadId = "mpu-1")
+            )
+            val answered = CompletableDeferred<Unit>()
+            engine.transport.script(
+                ABORT,
+                waitsFor(answered, returning(Unit)),
+                throwing(s3Failure(403, "AccessDenied"))
+            )
+            engine.startCleanup()
+            runCurrent()
+
+            // When: just before the re-run the process becomes visible, so the abort goes, and the re-run's read is
+            // held; S3 clears the abort while the read is out, and the read then returns the record as it was before
+            advanceNanos(DAY_NANOS - 1_000_000)
+            engine.coordinator.grant(GrantState(visible = true, holdAttached = false, epoch = 0))
+            runCurrent()
+            val read = CompletableDeferred<Unit>()
+            engine.store.holding = { line -> read.takeIf { line == "load" } }
+            advanceNanos(1_000_000)
+            answered.complete(Unit)
+            runCurrent()
+            read.complete(Unit)
+            runCurrent()
+
+            // Then: the abort went once and its settle deleted the record once: the read, older than that delete, sent
+            // none again, and nothing warned
+            engine.store.log.count { it == "load" } shouldBe 2
+            engine.transport.abortsSent shouldBe listOf("mpu-1")
+            engine.store.writes shouldBe listOf("delete-all cancelled")
+            engine.logger.messages.filter { it.first == LogLevel.Warn }.shouldBeEmpty()
+        }
+
+    @Test
+    fun `a delivered record's abort that ends while a re-run waits for a context isn't sent again at a bind`() =
+        engineTest(cleanupInterval = DAY_NANOS) { engine ->
+            // Given: a cancelled multipart upload's record, 3 days old and delivered, so no list keeps it, cleaned up
+            // with a client's context that closes while the abort runs; S3 answers it only once the test lets it, and
+            // would refuse a second
+            engine.store.seed(
+                earlierRecord("cancelled", status = CANCELLED, ageMs = days(3), delivered = true, uploadId = "mpu-1")
+            )
+            val answered = CompletableDeferred<Unit>()
+            engine.transport.script(
+                ABORT,
+                waitsFor(answered, returning(Unit)),
+                throwing(s3Failure(403, "AccessDenied"))
+            )
+            engine.coordinator.warmStart()
+            runCurrent()
+            val client = testContext()
+            engine.coordinator.bind(client)
+            runCurrent()
+            val sent = engine.transport.abortsSent
+            client.close()
+
+            // When: the re-run reads the store with no context available; then S3 clears the abort, and a client binds
+            advanceNanos(DAY_NANOS)
+            val waiting = engine.coordinator.snapshot().cleanup.phase
+            answered.complete(Unit)
+            runCurrent()
+            engine.coordinator.bind(engine.context)
+            runCurrent()
+
+            // Then: the run the bind started went from the read, older than the settle's delete, and sent no abort
+            // again, and nothing warned
+            sent shouldBe listOf("mpu-1")
+            waiting shouldBe "Due"
+            engine.transport.abortsSent shouldBe listOf("mpu-1")
+            engine.store.writes shouldBe listOf("delete-all cancelled")
+            engine.logger.messages.filter { it.first == LogLevel.Warn }.shouldBeEmpty()
+            engine.coordinator.snapshot().cleanup.phase shouldBe "Done"
+        }
+
+    @Test
     fun `a result of this process no one took for 7 days is forgotten at a re-run`() = engineTest(
         cleanupInterval = DAY_NANOS
     ) { engine ->

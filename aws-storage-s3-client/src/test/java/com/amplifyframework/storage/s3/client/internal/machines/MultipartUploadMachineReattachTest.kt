@@ -736,6 +736,57 @@ class MultipartUploadMachineReattachTest {
     }
 
     /**
+     * A ListParts cut from outside, ended as a foreign cancellation or interrupted though nothing stopped it, is a
+     * counted failure on the check's own budget, its attempt uncountable: it is sent again within that budget, and
+     * past it the check is skipped, the stored parts standing, rather than sent again for good (§5.5).
+     *
+     * - Given: in each of two rounds, a bound upload with parts 1 and 2 stored, checking its parts
+     * - When:
+     *    - its ListParts ends four times, not countable, as a foreign cancellation in one round and interrupted in the
+     *      other, each of the first three ends followed by Due at its deadline
+     * - Then:
+     *    - each of the first three asks for nothing, keeps the upload waiting and counts on the check's budget, with
+     *      backoffs of 0.25, 0.5 and 1 s, and its Due asks for ListParts again; the fourth skips the check, and the
+     *      upload inspects its file before part 3, parts 1 and 2 still uploaded
+     */
+    @Test
+    fun `a ListParts cut from outside is sent again within its budget, then the check is skipped`() = machineTest {
+        listOf(
+            "a foreign cancellation" to AttemptOutcome.Failed(ForeignCancellation(null)),
+            "an interruption" to AttemptOutcome.Interrupted
+        ).forEach { (name, outcome) ->
+            withClue(name) {
+                // Given
+                val machine = rebuilt(part(1, "\"etag-1\""), part(2, "\"etag-2\"")).apply { give(bound) }
+
+                // When
+                var now = 0L
+                val waits = List(RetryPolicy.TRANSIENT_RETRIES) { failure ->
+                    val asked = describe(machine.answer(outcome, at = now / 1e9, countable = false))
+                    val deadline = checkNotNull(onPump { machine.deadline }) { "Expected ListParts' backoff" }
+                    val wait = deadline - now
+                    now = deadline
+                    withClue("failure ${failure + 1}") {
+                        asked.shouldBeEmpty()
+                        onPump { machine.progress.state } shouldBe S3TransferState.WAITING
+                        machine.view.controlBudgets[CHECK] shouldBe RetryBudget(transient = failure + 1)
+                        describe(machine.give(TransferEvent.Due, at = now / 1e9)) shouldBe listOf("list parts")
+                    }
+                    wait
+                }
+                val skipped = machine.answer(outcome, at = now / 1e9, countable = false)
+
+                // Then
+                waits shouldBe listOf(0.25, 0.5, 1.0).map(::nanos)
+                describe(skipped) shouldBe listOf("inspect")
+                machine.phaseName shouldBe "uploading"
+                machine.parts.all.map { it.state } shouldBe
+                    listOf(PartState.Uploaded("\"etag-1\""), PartState.Uploaded("\"etag-2\""), PartState.Pending)
+            }
+        }
+    }
+
+    /**
      * A pause while the parts are checked keeps ListParts' retries (Swift's
      * testAPausedCheckSendsListPartsAgainAndBoundsItsStoppedTasks, with no stopped task, since none runs while the
      * parts are checked here).

@@ -349,7 +349,8 @@ class RetryPolicyTest {
      * - Then:
      *    - within its tier each is decided as the request's own decision would be, its budget counted the same; past
      *      it each is sent again after 10 to 20 s, counted; the refusals fail at once, counting nothing; the skew fails
-     *      after two free retries, and the cancellation at its fourth
+     *      after two free retries; the cancellation, counted though uncountable, backs off three times and fails at
+     *      its fourth
      */
     @Test
     fun `a ListParts that may pass is sent again every 10 to 20 seconds once its budget is spent`() {
@@ -409,7 +410,8 @@ class RetryPolicyTest {
                 .map { it.javaClass.simpleName } shouldBe listOf("RetryNow", "RetryNow", "Fail")
             val cancelled = RetryBudget()
             List(4) { policy.checkDecision(failed(ForeignCancellation(null)), false, cancelled) }
-                .last().shouldBeInstanceOf<RetryDecision.Fail>()
+                .map { it.javaClass.simpleName } shouldBe listOf("RetryAfter", "RetryAfter", "RetryAfter", "Fail")
+            cancelled shouldBe RetryBudget(transient = 4)
         }
     }
 
