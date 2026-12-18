@@ -335,6 +335,84 @@ class RetryPolicyTest {
         refusedBudget shouldBe RetryBudget()
     }
 
+    /**
+     * The ListParts that checks a rebuilt multipart upload's parts counts its failures as any request does, but once a
+     * tier is spent a failure that may pass is sent again after 10 to 20 s, as often as it comes; a refusal fails at
+     * once, counting nothing (Swift's testAListPartsThatMayPassIsSentAgainEveryTenToTwentySecondsOnceItsBudgetIsSpent).
+     * Clock skew fails after its free retries, and a foreign cancellation after its 1 + 3, a defect's.
+     *
+     * - Given: policies whose jitter is 0, and 0.999
+     * - When:
+     *    - ListParts times out, gets a 503 SlowDown, a 500 or S3's RequestTimeout, its credentials provider can't reach
+     *      its service, or its session token expired, each three times past its tier; and it gets a 403, a 404
+     *      NoSuchUpload, a provider's refusal, clock skew three times, or a foreign cancellation four times
+     * - Then:
+     *    - within its tier each is decided as the request's own decision would be, its budget counted the same; past
+     *      it each is sent again after 10 to 20 s, counted; the refusals fail at once, counting nothing; the skew fails
+     *      after two free retries, and the cancellation at its fourth
+     */
+    @Test
+    fun `a ListParts that may pass is sent again every 10 to 20 seconds once its budget is spent`() {
+        val unreachable = IllegalStateException("Cognito is unreachable", UnknownHostException("cognito-identity"))
+        val refused = IllegalStateException("The user is signed out.")
+        listOf(0.0, 0.999).forEach { random ->
+            val policy = RetryPolicy(fixedRandom(random))
+            listOf(
+                Triple("a timeout", failed(socketTimeout()), RetryPolicy.TRANSIENT_RETRIES),
+                Triple("SlowDown", failed(s3Failure(503, "SlowDown")), RetryPolicy.THROTTLED_RETRIES),
+                Triple("a 500", failed(s3Failure(500, "InternalError")), RetryPolicy.TRANSIENT_RETRIES),
+                Triple("S3's RequestTimeout", failed(s3Failure(400, "RequestTimeout")), RetryPolicy.TRANSIENT_RETRIES),
+                Triple(
+                    "an unreachable provider",
+                    failed(unreachable, providerFailure = unreachable),
+                    RetryPolicy.TRANSIENT_RETRIES
+                ),
+                Triple("an expired token", failed(s3Failure(400, "ExpiredToken")), RetryPolicy.TRANSIENT_RETRIES + 1)
+            ).forEach { (name, failure, retries) ->
+                withClue("$name at $random") {
+                    // When
+                    val checked = RetryBudget()
+                    val asked = RetryBudget()
+                    val decisions = List(retries + 3) {
+                        policy.checkDecision(failure, countable = true, checked) to
+                            policy.decide(failure, S3Action.LIST_PARTS, countable = true, asked)
+                    }
+
+                    // Then
+                    decisions.take(retries).forEach { (check, request) ->
+                        if (request is RetryDecision.Fail) error("The tier should still retry")
+                        check shouldBe request
+                    }
+                    decisions.drop(retries).forEach { (check, request) ->
+                        request.shouldBeInstanceOf<RetryDecision.Fail>()
+                        val again = check.shouldBeInstanceOf<RetryDecision.RetryAfter>()
+                        again.counted shouldBe true
+                        again.delay shouldBeGreaterThanOrEqual 10 * second
+                        again.delay shouldBeLessThan 20 * second
+                    }
+                    checked shouldBe asked
+                }
+            }
+            listOf(
+                "a 403" to failed(s3Failure(403, "AccessDenied")),
+                "NoSuchUpload" to failed(s3Failure(404, "NoSuchUpload")),
+                "a provider's refusal" to failed(refused, refused)
+            ).forEach { (name, failure) ->
+                withClue("$name at $random") {
+                    val budget = RetryBudget()
+                    policy.checkDecision(failure, countable = true, budget).shouldBeInstanceOf<RetryDecision.Fail>()
+                    budget shouldBe RetryBudget()
+                }
+            }
+            val skewed = RetryBudget()
+            List(3) { policy.checkDecision(failed(s3Failure(403, "RequestTimeTooSkewed")), true, skewed) }
+                .map { it.javaClass.simpleName } shouldBe listOf("RetryNow", "RetryNow", "Fail")
+            val cancelled = RetryBudget()
+            List(4) { policy.checkDecision(failed(ForeignCancellation(null)), false, cancelled) }
+                .last().shouldBeInstanceOf<RetryDecision.Fail>()
+        }
+    }
+
     @Test
     fun `a failure with no response counts only when its attempt was countable, else it never fails`() {
         // Given: a fresh budget

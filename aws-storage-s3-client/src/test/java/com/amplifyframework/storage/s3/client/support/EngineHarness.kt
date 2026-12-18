@@ -60,6 +60,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
@@ -115,7 +116,8 @@ internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = Servi
  * coordinators get the GC's own release queues instead of manual ones. Its file downloads' local files are checked and
  * renamed by [files], the JVM's, with their fake free space. Each scope's files, its staging directory among them, are
  * in [directory], a test's own, and the room staging finds is [stagingFiles]'; an engine without [directory] stages
- * nothing that succeeds. Nothing runs until the test advances the scheduler.
+ * nothing that succeeds. A file download reattach rebuilds writes its partial through [partialFiles]' sink. Nothing
+ * runs until the test advances the scheduler.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class EngineHarness(
@@ -137,7 +139,8 @@ internal class EngineHarness(
     val files: JvmDownloadFiles = JvmDownloadFiles(),
     val directory: File? = null,
     val stagingFiles: JvmStagingFiles = JvmStagingFiles(),
-    private val transports: EngineHarness.(ServiceContext) -> TransferTransport = { transport }
+    private val transports: EngineHarness.(ServiceContext) -> TransferTransport = { transport },
+    partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) }
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
@@ -148,6 +151,9 @@ internal class EngineHarness(
 
     /** The release queues the runtime gave its coordinators, one each, oldest first. */
     val releaseQueues = CopyOnWriteArrayList<ManualReleaseQueue>()
+
+    /** The client context each request's transport was made for, oldest first: one per attempt and abort. */
+    val transportContexts = CopyOnWriteArrayList<ServiceContext>()
 
     /** The fake WorkManager the engine keeps its hold through; null for an engine that keeps none. */
     val holds: FakeHoldScheduler? =
@@ -166,9 +172,13 @@ internal class EngineHarness(
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
         locations = { scope -> location(scope) },
-        transports = { context -> transports(context) },
+        transports = { context ->
+            transportContexts += context
+            transports(context)
+        },
         inspector = inspector,
         downloadFiles = files,
+        partialFiles = partialFiles,
         stagingFiles = stagingFiles,
         releaseQueues = {
             if (gcReleases) GcReleaseQueue() else ManualReleaseQueue(timedReleases).also { releaseQueues += it }
@@ -280,9 +290,10 @@ internal class EngineHarness(
 /**
  * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, its sources inspected by
  * [inspector], its coordinators hearing [monitors] if a test passes them, its releases the GC's with [gcReleases], its
- * file downloads' local files on [files], its scopes' files in [directory] with the room [stagingFiles] gives, bounded
- * at [timeout] (D67), then stops the engine's runtime and checks what every engine test must
- * ([EngineHarness.checkEnd]); a body that fails kills the runtime instead ([EngineHarness.running]).
+ * file downloads' local files on [files], its scopes' files in [directory] with the room [stagingFiles] gives, its
+ * rebuilt file downloads' partials through [partialFiles]' sinks, bounded at [timeout] (D67), then stops the engine's
+ * runtime and checks what every engine test must ([EngineHarness.checkEnd]); a body that fails kills the runtime instead
+ * ([EngineHarness.running]).
  */
 internal fun engineTest(
     store: RecordingTransferStore = RecordingTransferStore(),
@@ -299,6 +310,7 @@ internal fun engineTest(
     files: JvmDownloadFiles = JvmDownloadFiles(),
     directory: File? = null,
     stagingFiles: JvmStagingFiles = JvmStagingFiles(),
+    partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) },
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = timeout) {
     val engine = EngineHarness(
@@ -315,7 +327,8 @@ internal fun engineTest(
         gcReleases = gcReleases,
         files = files,
         directory = directory,
-        stagingFiles = stagingFiles
+        stagingFiles = stagingFiles,
+        partialFiles = partialFiles
     )
     engine.running { body(it) }
 }

@@ -1481,6 +1481,56 @@ class TransferHoldTest {
         }
 
     @Test
+    fun `a bound client's lists and binds are no runnable transition, and a new client's list is one`() =
+        engineTest(holds = true) { engine ->
+            // Given: a run attached for a persisted transfer, and the app's cancelAllWork, which stops the run
+            engine.waiting()
+            runCurrent()
+            engine.fake.start()
+            runCurrent()
+            engine.fake.cancelByApp()
+            runCurrent()
+            engine.hold().mode shouldBe CANCELLED_BY_APP
+            val queries = engine.fake.queries.size
+
+            // When: the client that submitted lists three times, and its context is bound again, as listTransfers
+            // binds its client before its WorkManager check (§4.7)
+            repeat(3) { engine.coordinator.awaitReattach(engine.context) }
+            engine.coordinator.bind(engine.context)
+            runCurrent()
+
+            // Then: none of them binds anything, so the app's cancel stands, and nothing is asked
+            engine.hold().mode shouldBe CANCELLED_BY_APP
+            engine.fake.queries shouldHaveSize queries
+            engine.fake.enqueues shouldHaveSize 1
+            engine.states() shouldBe listOf(CANCELLED)
+
+            // When: a client not bound here lists
+            val listing = testContext()
+            engine.coordinator.awaitReattach(listing)
+            runCurrent()
+
+            // Then: its context's bind is a runnable transition, as a new client's registration is: a REPLACE
+            // enqueued the work again
+            engine.fake.enqueues shouldHaveSize 2
+            engine.fake.enqueues.last().policy shouldBe REPLACE
+            engine.states() shouldBe listOf(ENQUEUED)
+            engine.hold().mode shouldBe REQUESTED
+
+            // When: both clients list again while the work waits for its run
+            val asked = engine.fake.queries.size
+            repeat(3) {
+                engine.coordinator.awaitReattach(engine.context)
+                engine.coordinator.awaitReattach(listing)
+            }
+            runCurrent()
+
+            // Then: nothing more is asked of WorkManager
+            engine.fake.queries shouldHaveSize asked
+            engine.fake.enqueues shouldHaveSize 2
+        }
+
+    @Test
     fun `a requested work found succeeded or failed is replaced at regained visibility, a bind or a resume`() =
         engineTest(holds = true) { engine ->
             // Given: a persisted upload that runs, its hold work requested
@@ -1753,7 +1803,7 @@ class TransferHoldTest {
         // When: WorkManager starts it, and 5 s pass with nothing runnable
         engine.fake.start()
         runCurrent()
-        engine.coordinator.snapshot().reattach shouldBe Reattach.OutOfReach
+        engine.coordinator.snapshot().reattach.shouldBeInstanceOf<Reattach.OutOfReach>()
         advanceTimeBy(5_000)
         runCurrent()
 

@@ -20,10 +20,12 @@ import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.AmplifyS3ValidationException
 import com.amplifyframework.storage.s3.client.S3Item
+import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.S3TransferProgress
 import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
@@ -34,9 +36,11 @@ import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.policy.StallWatchdog
 import com.amplifyframework.storage.s3.client.internal.policy.plusSaturating
+import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.PartRecord
 import com.amplifyframework.storage.s3.client.internal.store.StoredError
 import com.amplifyframework.storage.s3.client.internal.store.StoredSse
+import com.amplifyframework.storage.s3.client.internal.store.StoredTransfer
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
@@ -52,6 +56,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
 import com.amplifyframework.storage.s3.client.internal.transport.TransportErrors
 import com.amplifyframework.storage.s3.client.internal.transport.UploadDataErrors
+import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
 import com.amplifyframework.storage.s3.client.internal.transport.UploadSourceErrors
 import java.io.File
 import java.security.MessageDigest
@@ -84,13 +89,16 @@ import java.security.MessageDigest
  * - it writes its record at the key, the upload ID, each pause and resume, its terminal record once the outcome is
  *   decided and again as it finishes, with what it knows then, such as a late Create's upload ID; each part's ETag as
  *   S3 takes it. A stop of the hold run that kept the process asks for nothing ([holdStopped]): its parts are sent in
- *   place, so there is nothing to checkpoint, and the record already holds the upload ID (§5.9).
+ *   place, so there is nothing to checkpoint, and the record already holds the upload ID (§5.9);
+ * - rebuilt from its record and parts ([rebuilt]), once bound it checks its parts against S3's with ListParts before
+ *   any part starts, sent again until S3 answers or refuses it; S3's ETags win (§5.17 step 4, Swift's 871acc3b3). One
+ *   saved paused with no upload ID wants no context until a resume ([wantsContext]).
  */
 internal class MultipartUploadMachine private constructor(
     // Swapped once at its finish for its array's release.
     private var upload: MultipartUpload,
-    // Armed only while a running part has bytes left to send; null for an upload with no stall timeout.
-    private val watchdog: StallWatchdog?,
+    // Armed only while a running part has bytes left to send; null for none, a rebuilt one's until its bind (D15).
+    private var watchdog: StallWatchdog?,
     /** Its parts, for tests; only the machine changes them. */
     internal val parts: MultipartParts
 ) : TransferMachine {
@@ -135,6 +143,18 @@ internal class MultipartUploadMachine private constructor(
     private var listBudget = RetryBudget()
     private var headBudget = RetryBudget()
 
+    // The reattach check's ListParts', apart from the InvalidPart relist's.
+    private var checkBudget = RetryBudget()
+
+    // Rebuilt from its record: a part's NoSuchUpload goes to HeadObject, as its check may have been skipped.
+    private var rebuilt = false
+
+    // Rebuilt from a record with no stall timeout of its own: it takes its bound client's (D15).
+    private var inheritsStallTimeout = false
+
+    // Rebuilt from a record saved paused, which its bind needn't save again.
+    private var recordPaused = false
+
     // Whether ListParts already repaired an InvalidPart: once only.
     private var relisted = false
 
@@ -152,17 +172,27 @@ internal class MultipartUploadMachine private constructor(
             return S3TransferProgress(transferred, upload.source.size, state)
         }
 
-    // It stages nothing, and owns no file.
+    // It stages nothing.
     override val wantsStaging: Boolean
         get() {
             PumpDispatcher.checkCurrent()
             return false
         }
 
+    // uploadData's staged copy, which a rebuilt one owns, as a live one's UploadMachine does; the app's file never.
     override val ownedFile: File?
         get() {
             PumpDispatcher.checkCurrent()
-            return null
+            if (upload.kind != TransferKind.UPLOAD_DATA) return null
+            return (upload.source as? PartSource.OfFile)?.file
+        }
+
+    // Saved paused with no upload ID, its bind saves and sends nothing; with one, it sends ListParts, as Swift's link.
+    override val wantsContext: Boolean
+        get() {
+            PumpDispatcher.checkCurrent()
+            val current = phase
+            return !(current is Phase.Reattaching && current.paused && recordPaused && uploadId == null)
         }
 
     override val deadline: Long?
@@ -177,8 +207,10 @@ internal class MultipartUploadMachine private constructor(
                 is Phase.CompletingBackoff -> current.until
                 is Phase.Relisting -> current.until
                 is Phase.Confirming -> current.until
+                // No part runs while its parts are checked.
+                is Phase.Reconciling -> current.until
                 Phase.Idle, is Phase.Resolving, is Phase.Creating, Phase.Checking, is Phase.Completing,
-                is Phase.Finished -> null
+                is Phase.Finished, is Phase.Reattaching -> null
             }
         }
 
@@ -195,7 +227,7 @@ internal class MultipartUploadMachine private constructor(
     internal val view: MultipartView
         get() = MultipartView(
             phase, key, uploadId, uploadIdSaved, want, control, controlAttempts,
-            listOf(createBudget, completeBudget, listBudget, headBudget).map { it.copy() }, relisted,
+            listOf(createBudget, completeBudget, listBudget, headBudget, checkBudget).map { it.copy() }, relisted,
             ending?.let(StoredError::of), item, transferred, startedAtMs, watchdog?.deadline, watchdog?.isObserving,
             watchdog?.isHeld, watchdog?.isInterrupted, sourceCheck, parts.all
         )
@@ -223,10 +255,9 @@ internal class MultipartUploadMachine private constructor(
             is TransferEvent.Fail -> fail(event.error, context)
             is TransferEvent.Inspected -> checked(event.source, error = null, context)
             is TransferEvent.InspectFailed -> checked(found = null, event.error, context)
-            // Its route checked its headers; it stages, downloads and moves nothing, and a rebuilt upload's binding is
-            // the reattach PR's.
-            is TransferEvent.Bound, TransferEvent.DestinationChecked, is TransferEvent.DestinationFailed,
-            is TransferEvent.SpaceChecked,
+            is TransferEvent.Bound -> bound(event.context)
+            // Its route checked its headers; it stages, downloads and moves nothing.
+            TransferEvent.DestinationChecked, is TransferEvent.DestinationFailed, is TransferEvent.SpaceChecked,
             is TransferEvent.Staged, is TransferEvent.StageFailed, TransferEvent.StageSkipped,
             is TransferEvent.AttemptStarted, is TransferEvent.Checkpointed, is TransferEvent.CheckpointFailed,
             is TransferEvent.Moved, is TransferEvent.MoveFailed, is TransferEvent.PartialDeleted -> emptyList()
@@ -256,6 +287,10 @@ internal class MultipartUploadMachine private constructor(
             copy.completeBudget = completeBudget.copy()
             copy.listBudget = listBudget.copy()
             copy.headBudget = headBudget.copy()
+            copy.checkBudget = checkBudget.copy()
+            copy.rebuilt = rebuilt
+            copy.inheritsStallTimeout = inheritsStallTimeout
+            copy.recordPaused = recordPaused
             copy.relisted = relisted
             copy.ending = ending
             copy.item = item
@@ -274,6 +309,9 @@ internal class MultipartUploadMachine private constructor(
             Phase.Uploading -> if (parts.isRunning) S3TransferState.IN_PROGRESS else S3TransferState.WAITING
             Phase.Checking, is Phase.Completing -> S3TransferState.IN_PROGRESS
             is Phase.Confirming -> if (current.paused) S3TransferState.PAUSED else S3TransferState.WAITING
+            // No part runs until the check is through.
+            is Phase.Reattaching -> if (current.paused) S3TransferState.PAUSED else S3TransferState.WAITING
+            is Phase.Reconciling -> if (current.paused) S3TransferState.PAUSED else S3TransferState.WAITING
             Phase.Idle, is Phase.CreatingBackoff, is Phase.CompletingBackoff, is Phase.Relisting, is Phase.Aborting ->
                 S3TransferState.WAITING
             is Phase.Finished -> current.state
@@ -318,6 +356,17 @@ internal class MultipartUploadMachine private constructor(
             if (!current.cancelRequested) phase = current.copy(paused = true)
             emptyList()
         }
+        // Its bind saves it paused; the check still runs, and no part starts after it.
+        is Phase.Reattaching -> {
+            phase = Phase.Reattaching(paused = true)
+            emptyList()
+        }
+        is Phase.Reconciling -> if (current.paused) {
+            emptyList()
+        } else {
+            phase = current.copy(paused = true)
+            persist(WriteReason.PAUSED)
+        }
         // S3 holds every part once it checks the file before the Complete, and nothing stops a Complete, in flight or
         // due, nor ListParts deciding one, nor an abort (T7).
         Phase.Idle, Phase.Paused, Phase.Checking, is Phase.Completing, is Phase.CompletingBackoff, is Phase.Relisting,
@@ -356,6 +405,18 @@ internal class MultipartUploadMachine private constructor(
             phase = current.copy(paused = false)
             emptyList()
         }
+        is Phase.Reattaching -> {
+            phase = Phase.Reattaching(paused = false)
+            emptyList()
+        }
+        // The parts start once the check is through.
+        is Phase.Reconciling -> if (current.paused) {
+            resetBudgets()
+            phase = current.copy(paused = false)
+            persist(WriteReason.RESUMED)
+        } else {
+            emptyList()
+        }
         Phase.Idle, is Phase.CreatingBackoff, Phase.Uploading, Phase.Checking, is Phase.Completing,
         is Phase.CompletingBackoff, is Phase.Relisting, is Phase.Aborting, is Phase.Finished -> emptyList()
     }
@@ -382,6 +443,9 @@ internal class MultipartUploadMachine private constructor(
         }
         // The last Complete failed, so the cancel ends the upload now.
         is Phase.Relisting -> cancelControl() + finish(Result.Failure(cancelled()))
+        // No part runs, and no Complete has been sent: the upload S3 holds, if any, is aborted at once.
+        is Phase.Reattaching -> end(cancelled(), context)
+        is Phase.Reconciling -> cancelControl() + end(cancelled(), context)
         // S3 has no such upload: HeadObject decides whether it made the object, one sent after the cancel at its first
         // failure.
         is Phase.Confirming -> {
@@ -392,11 +456,17 @@ internal class MultipartUploadMachine private constructor(
     }
 
     // Startup cleanup ends a stored upload as a cancel does, but once the Complete is sent it leaves it, in flight or
-    // waiting to be sent again, and what decides one, to S3: the source's change no longer matters.
+    // waiting to be sent again, and what decides one, to S3: the source's change no longer matters. The check's
+    // ListParts answers first (d5befa530, d9c01a2a2).
     private fun fail(error: AmplifyS3Exception, context: MachineContext): List<TransferAction> = when (phase) {
         Phase.Idle, is Phase.Resolving -> finish(Result.Failure(error))
         is Phase.Creating -> awaitCreate(error)
-        is Phase.CreatingBackoff, Phase.Uploading, Phase.Paused, Phase.Checking -> end(error, context)
+        is Phase.CreatingBackoff, Phase.Uploading, Phase.Paused, Phase.Checking, is Phase.Reattaching ->
+            end(error, context)
+        is Phase.Reconciling -> {
+            ending = error
+            emptyList()
+        }
         is Phase.Completing, is Phase.CompletingBackoff, is Phase.Relisting, is Phase.Confirming, is Phase.Aborting,
         is Phase.Finished -> emptyList()
     }
@@ -630,7 +700,12 @@ internal class MultipartUploadMachine private constructor(
             }
             is RetryDecision.Fail -> {
                 parts.set(part.number, PartState.Pending)
-                end(stagedCopyError(decision.error), context)
+                // A rebuilt upload's check may have been skipped: its part's NoSuchUpload goes to HeadObject too.
+                if (rebuilt && RetryPolicy.classify(failure) == RetryClass.NO_SUCH_UPLOAD) {
+                    confirmGone(decision.error, paused = false, cancelRequested = false, context)
+                } else {
+                    end(stagedCopyError(decision.error), context)
+                }
             }
         }
     }
@@ -765,10 +840,12 @@ internal class MultipartUploadMachine private constructor(
         when (RetryPolicy.classify(failure)) {
             // An earlier Complete whose answer was lost may have made the object (MC 22): HeadObject decides, and
             // nothing is aborted, since S3 has no such upload.
-            RetryClass.NO_SUCH_UPLOAD -> {
-                ending = RetryPolicy.mapped(failure, S3Action.COMPLETE_MULTIPART)
-                return sendHead(current.cancelRequested)
-            }
+            RetryClass.NO_SUCH_UPLOAD -> return confirmGone(
+                RetryPolicy.mapped(failure, S3Action.COMPLETE_MULTIPART),
+                paused = false,
+                current.cancelRequested,
+                context
+            )
             // A late write of an earlier attempt can replace a part S3 holds; its ETag is then S3's to give, once.
             RetryClass.INVALID_PART -> if (!current.cancelRequested && !relisted) {
                 relisted = true
@@ -847,6 +924,19 @@ internal class MultipartUploadMachine private constructor(
                 finish(Result.Failure(ending ?: decision.error))
             }
         }
+    }
+
+    // S3 has no such upload: the parts in flight stop, and HeadObject decides, else [error]; no abort (§5.7).
+    private fun confirmGone(
+        error: AmplifyS3Exception,
+        paused: Boolean,
+        cancelRequested: Boolean,
+        context: MachineContext
+    ): List<TransferAction> {
+        watchdog?.disarm()
+        ending = error
+        val stops = stopParts(context) + withdrawWant()
+        return stops + sendHead(cancelRequested, paused)
     }
 
     // Sends HeadObject; one sent after a cancel decides at its first failure.
@@ -934,6 +1024,118 @@ internal class MultipartUploadMachine private constructor(
         return finish(Result.Success(TransferValue.Upload(S3UploadResult(made))))
     }
 
+    // After a relaunch
+
+    // Takes its client's stall timeout unless its record had one (D15), saves its restart, and checks its parts, paused
+    // or not; with no upload ID it creates the upload again unless paused (§5.17 step 4).
+    private fun bound(context: ServiceContext): List<TransferAction> {
+        if (inheritsStallTimeout) {
+            inheritsStallTimeout = false
+            watchdog = StallWatchdog.of(context.settings.progressStallTimeout)
+        }
+        val current = phase as? Phase.Reattaching ?: return emptyList()
+        val next = when {
+            uploadId != null -> sendCheck(current.paused)
+            current.paused -> {
+                phase = Phase.Paused
+                emptyList()
+            }
+            else -> sendCreate()
+        }
+        val saved = when {
+            !current.paused -> persist(WriteReason.RESTARTED)
+            recordPaused -> emptyList()
+            else -> persist(WriteReason.PAUSED)
+        }
+        return saved + next
+    }
+
+    // The check's ListParts, which no part starts before.
+    private fun sendCheck(paused: Boolean): List<TransferAction> {
+        val target = target() ?: return emptyList()
+        val id = uploadId ?: return emptyList()
+        phase = Phase.Reconciling(paused, until = null)
+        val request = ListPartsRequest(target, id)
+        return listOf(TransferAction.StartAttempt(nextControl(), AttemptRequest.ListParts(request)))
+    }
+
+    private fun checkEnded(
+        current: Phase.Reconciling,
+        outcome: AttemptOutcome,
+        countable: Boolean,
+        context: MachineContext
+    ): List<TransferAction> = when (outcome) {
+        is AttemptOutcome.PartsListed -> partsListed(outcome.parts, current.paused, context)
+        is AttemptOutcome.Failed -> checkFailed(current, outcome, countable, context)
+        AttemptOutcome.Interrupted -> checkFailed(current, cancelledFromOutside(), countable, context)
+        else -> unexpected(outcome)
+    }
+
+    // Swift's partsListed: S3's ETag wins for a part of the plan's size or none, and any other part is sent again; a
+    // listing the pager ended early is S3's answer, as in Swift.
+    private fun partsListed(listed: List<ListedPart>, paused: Boolean, context: MachineContext): List<TransferAction> {
+        val held = listed.associateBy { it.number }
+        val written = (1..parts.count).flatMap { number ->
+            val part = parts[number] ?: return@flatMap emptyList()
+            val eTag = held[number]?.takeIf {
+                it.size == null || it.size == part.size
+            }?.eTag?.takeIf { it.isNotBlank() }
+            val stored = (part.state as? PartState.Uploaded)?.eTag
+            when {
+                eTag != null && eTag != stored -> {
+                    parts.set(number, PartState.Uploaded(eTag))
+                    persistPart(number, eTag)
+                }
+                eTag == null && stored != null -> {
+                    parts.set(number, PartState.Pending)
+                    emptyList()
+                }
+                else -> emptyList()
+            }
+        }
+        countProgress()
+        return written + reconciled(paused, context)
+    }
+
+    // NoSuchUpload goes to HeadObject; one that may pass is sent again, within its budget once cleanup failed the
+    // upload (d9c01a2a2); a refusal skips the check, the stored parts standing.
+    private fun checkFailed(
+        current: Phase.Reconciling,
+        failure: AttemptOutcome.Failed,
+        countable: Boolean,
+        context: MachineContext
+    ): List<TransferAction> {
+        if (RetryPolicy.classify(failure) == RetryClass.NO_SUCH_UPLOAD) {
+            val gone = RetryPolicy.mapped(failure, S3Action.LIST_PARTS)
+            return confirmGone(gone, current.paused, cancelRequested = false, context)
+        }
+        val decision = if (ending == null) {
+            context.retry.checkDecision(failure, countable, checkBudget)
+        } else {
+            context.retry.decide(failure, S3Action.LIST_PARTS, countable, checkBudget)
+        }
+        return when (decision) {
+            RetryDecision.RetryNow -> sendCheck(current.paused)
+            is RetryDecision.RetryAfter -> {
+                phase = current.copy(until = context.now.plusSaturating(decision.delay))
+                emptyList()
+            }
+            is RetryDecision.Fail -> reconciled(current.paused, context)
+        }
+    }
+
+    // Every part S3 holds completes it, the file checked unless cleanup failed it (d5befa530); else it ends or goes on.
+    private fun reconciled(paused: Boolean, context: MachineContext): List<TransferAction> {
+        if (parts.allUploaded) return if (ending == null) checkBeforeComplete() else complete()
+        ending?.let { return end(it, context) }
+        if (paused) {
+            phase = Phase.Paused
+            return emptyList()
+        }
+        phase = Phase.Uploading
+        return askSlot()
+    }
+
     // Control results
 
     private fun attemptEnded(event: TransferEvent.AttemptEnded, context: MachineContext): List<TransferAction> {
@@ -953,9 +1155,10 @@ internal class MultipartUploadMachine private constructor(
             is Phase.Completing -> completeEnded(current, event.outcome, event.countable, context)
             is Phase.Relisting -> listEnded(event.outcome, event.countable, context)
             is Phase.Confirming -> headEnded(current, event.outcome, event.countable, context)
+            is Phase.Reconciling -> checkEnded(current, event.outcome, event.countable, context)
             // No control request is in flight in these.
             Phase.Idle, is Phase.Resolving, is Phase.CreatingBackoff, Phase.Uploading, Phase.Paused, Phase.Checking,
-            is Phase.CompletingBackoff, is Phase.Finished -> createdElsewhere(event.outcome)
+            is Phase.CompletingBackoff, is Phase.Finished, is Phase.Reattaching -> createdElsewhere(event.outcome)
         }
     }
 
@@ -1017,8 +1220,10 @@ internal class MultipartUploadMachine private constructor(
         is Phase.Relisting -> if (context.reached(current.until)) sendListParts() else emptyList()
         is Phase.Confirming ->
             if (context.reached(current.until)) sendHead(current.cancelRequested, current.paused) else emptyList()
-        Phase.Idle, is Phase.Resolving, is Phase.Creating, Phase.Checking, is Phase.Completing, is Phase.Finished ->
-            emptyList()
+        // Paused or not, the check goes on.
+        is Phase.Reconciling -> if (context.reached(current.until)) sendCheck(current.paused) else emptyList()
+        Phase.Idle, is Phase.Resolving, is Phase.Creating, Phase.Checking, is Phase.Completing, is Phase.Finished,
+        is Phase.Reattaching -> emptyList()
     }
 
     // Ending
@@ -1135,6 +1340,7 @@ internal class MultipartUploadMachine private constructor(
         completeBudget = RetryBudget()
         listBudget = RetryBudget()
         headBudget = RetryBudget()
+        checkBudget = RetryBudget()
     }
 
     private fun target(): ObjectTarget? = key?.let { ObjectTarget(upload.scope, it, upload.accelerate) }
@@ -1189,6 +1395,12 @@ internal class MultipartUploadMachine private constructor(
         data class Aborting(val awaitingCreate: Boolean) : Phase
 
         data class Finished(val state: S3TransferState) : Phase
+
+        /** Rebuilt from its record, waiting for a client's context (§5.10); [paused] if saved or since paused so. */
+        data class Reattaching(val paused: Boolean) : Phase
+
+        /** Checking its parts with ListParts, which no part starts before; backing off until [until] when set. */
+        data class Reconciling(val paused: Boolean, val until: Long?) : Phase
     }
 
     companion object {
@@ -1202,6 +1414,55 @@ internal class MultipartUploadMachine private constructor(
         const val CLOCK_SKEW_ALLOWANCE_MS = 15 * 60 * 1_000L
 
         private const val HEX_DIGITS = "0123456789abcdef"
+
+        /**
+         * The upload [stored] saved unfinished, of [source], the app's file or uploadData's staged copy, which it then
+         * owns, in [scope]'s bucket (§5.17 step 4): its record's request, its plan from its part size, its stored
+         * parts and HeadObject's start from its creation. Null for a record it can't go on from: not an unfinished
+         * upload's, without a part size the plan keeps, or with an unknown SSE.
+         */
+        fun rebuilt(stored: StoredTransfer, scope: ScopeKey, source: PartSource): MultipartUploadMachine? {
+            val record = stored.record
+            val kind = record.kind as? TransferKind ?: return null
+            if (kind == TransferKind.DOWNLOAD_FILE) return null
+            val status = record.status as? TransferStatus ?: return null
+            if (status.isTerminal || status == TransferStatus.MOVING) return null
+            val partSize = record.partSize ?: return null
+            val sse = record.sse?.let { it.toOption() ?: return null }
+            val upload = MultipartUpload(
+                id = record.id,
+                kind = kind,
+                path = S3Path.fromString(record.key),
+                scope = scope,
+                accelerate = record.accelerate,
+                contentType = record.contentType ?: UploadHeaders.DEFAULT_CONTENT_TYPE,
+                metadata = record.metadata,
+                sse = sse,
+                stallTimeout = record.stallTimeout,
+                source = source,
+                partSize = partSize
+            )
+            val machine = MultipartUploadMachine(upload, record.stallTimeout?.let(StallWatchdog::of))
+            if (machine.parts.plan?.partSize != partSize) return null
+            val paused = status == TransferStatus.PAUSED
+            machine.key = record.key
+            machine.uploadId = record.uploadId
+            // Its record holds the upload ID (§5.22).
+            machine.uploadIdSaved = record.uploadId != null
+            machine.startedAtMs = record.createdAtMs
+            machine.rebuilt = true
+            machine.inheritsStallTimeout = record.stallTimeout == null
+            machine.recordPaused = paused
+            stored.parts.forEach { part ->
+                val planned = machine.parts[part.number]
+                if (planned != null && planned.size == part.size && part.eTag.isNotBlank()) {
+                    machine.parts.set(part.number, PartState.Uploaded(part.eTag))
+                }
+            }
+            machine.countProgress()
+            machine.phase = Phase.Reattaching(paused)
+            return machine
+        }
 
         /** A source that 10,000 parts of 5 GiB can't hold (§4.7). */
         fun tooLarge() = AmplifyS3ValidationException(

@@ -16,10 +16,12 @@ package com.amplifyframework.storage.s3.client
 
 import android.system.ErrnoException
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
+import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.S3TransferState.COMPLETED
 import com.amplifyframework.storage.s3.client.S3TransferState.FAILED
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.machines.DownloadDestination
+import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
@@ -57,6 +59,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Instant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -74,8 +77,8 @@ import org.robolectric.RobolectricTestRunner
  * it writes and its item, a range, acceleration, another bucket, the local file's checks before any request and at the
  * move, its check order, an empty object, the free space, and a released operation; and, on the engine harness alone,
  * a partial its folder refuses and a rebuilt download whose partial the app may no longer open, at an attempt or at the
- * move's fsync, an empty object's too (spike S13), their opens failing with the platform's `ErrnoException`. Building
- * the client reads `android.os.Build`, hence Robolectric.
+ * move's fsync, an empty object's too, and one reattach rebuilds from the store (spike S13), their opens failing with
+ * the platform's `ErrnoException`. Building the client reads `android.os.Build`, hence Robolectric.
  */
 @OptIn(ExperimentalAmplifyApi::class, ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -442,6 +445,73 @@ class DownloadFileTest {
             result.localFile shouldBe local
             directory.names() shouldBe listOf("video.mp4")
         }
+
+    @Test
+    fun `a download reattach rebuilds whose partial won't open starts from 0 under its next name, saved first`() {
+        // Each run's old partial refuses its open with the run's errno; any other file opens.
+        val refused = AtomicReference<Pair<File, Int>?>()
+        val partials = { file: File ->
+            PartialFileSink(file) { opened ->
+                val (old, errno) = refused.get() ?: (null to 0)
+                if (opened == old) throw refusal(opened, errno) else RandomAccessFile(opened, "rw")
+            }
+        }
+        listOf(EACCES, EPERM).forEach { errno ->
+            engineTest(partialFiles = partials) { engine ->
+                // Given: a record an earlier process saved pinned at 400 of 1,000 bytes, its partial there but no
+                // longer the app's to open, by EACCES or EPERM, as after a device crash in a shared folder (spike S13,
+                // 2b); a client registered for the bucket; a GetObject that notes the partial names the store holds
+                // as it is sent, and a store that notes whether the next partial is there as its record is written
+                val directory = folder.newFolder()
+                val local = File(directory, "video.mp4")
+                val bytes = objectBytes(1_000)
+                val record = rebuiltRecord(local)
+                val old = File(directory, checkNotNull(record.partialName)).apply { writeBytes(bytes.copyOf(400)) }
+                refused.set(old to errno)
+                val next = File(directory, DownloadDestination.partialName(local, record.id, 1))
+                var nextAtItsRecord: Boolean? = null
+                engine.store.failing = { line ->
+                    if (line == "upsert rebuilt 6 waiting") nextAtItsRecord = next.exists()
+                    false
+                }
+                engine.store.seed(record)
+                engine.runtime.registry.register(engine.context, setOf(defaultScope))
+                var namedAtTheRequest: List<String?>? = null
+                val serving = serves(wholeObject(1_000), bytes)
+                engine.transport.script(GET, {
+                    namedAtTheRequest = engine.store.upserted.map { it.partialName }
+                    serving(this)
+                })
+
+                // When: the bucket warms up, as a client's construction does once PR 31 wires it
+                val coordinator = engine.runtime.registry.coordinator(defaultScope)
+                coordinator.warmStart()
+                advanceUntilIdle()
+
+                // Then: it took the partial as holding nothing: its restart was saved, then a record naming the next
+                // partial with no bytes, before that file was made, and before the one GetObject, which asked for the
+                // object from the range's first byte with If-Match, into that partial, moved onto the local file; the
+                // old partial was deleted, as it can be here, and its result is kept for a list
+                withClue("errno $errno") {
+                    nextAtItsRecord shouldBe false
+                    namedAtTheRequest shouldBe listOf(old.name, next.name)
+                    engine.store.writes shouldBe listOf(
+                        "upsert rebuilt 5 waiting",
+                        "upsert rebuilt 6 waiting",
+                        "upsert rebuilt 7 moving",
+                        "upsert rebuilt 8 completed"
+                    )
+                    engine.store.upserted.map { it.partialName to it.bytesTransferred } shouldBe
+                        listOf(old.name to 400L, next.name to 0L, next.name to 1_000L, next.name to 1_000L)
+                    engine.transport.gets.map { it.range to it.ifMatch } shouldBe listOf(null to ETAG_1)
+                    local.readBytes().contentEquals(bytes).shouldBeTrue()
+                    directory.names() shouldBe listOf("video.mp4")
+                    val kept = coordinator.snapshot().keptResults.getValue(record.id)
+                    ((kept as Result.Success).data as TransferValue.Download).result.localFile shouldBe local
+                }
+            }
+        }
+    }
 
     @Test
     fun `a rebuilt download holding every byte whose partial the app may no longer open starts over, not failing`() =

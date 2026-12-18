@@ -104,6 +104,13 @@ internal fun SourceIdentity.isSameFile(now: SourceIdentity, sdkInt: Int, volume:
     }
 }
 
+/**
+ * The identity a record keeps of an upload's source, which has no mode: a regular file's, the only kind an upload
+ * inspects and goes on with.
+ */
+internal fun storedIdentity(size: Long, mtimeNs: Long, ctimeNs: Long, inode: Long, device: Long) =
+    SourceIdentity(size, mtimeNs, ctimeNs, inode, device, S_IFREG)
+
 /** Whether it is a regular file: `S_ISREG` by its mask, so the JVM's tests need no `OsConstants`. */
 internal val SourceIdentity.isRegularFile: Boolean
     get() = (mode and S_IFMT) == S_IFREG

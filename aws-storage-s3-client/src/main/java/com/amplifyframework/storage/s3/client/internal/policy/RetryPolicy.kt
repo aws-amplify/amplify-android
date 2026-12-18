@@ -60,6 +60,8 @@ import kotlinx.coroutines.TimeoutCancellationException
  * - a multipart upload's Complete counts every counted failure that may pass, throttling included, against one count of
  *   1 + 9 attempts, each backoff half to all of its bound, 45.75 to 91.5 s in all, as Swift's `completeDecision`, and
  *   its expired credentials, clock skew, uncounted failures and interruptions are as any request's;
+ * - a rebuilt multipart upload's check sends a ListParts that may pass again every 10 to 20 s past its budget
+ *   ([checkDecision]);
  * - a permanent failure, or a tier's last counted one, fails the request with that attempt's mapped error. A
  *   certificate a TLS check refused is permanent, as in Swift for the default checks' refusals, and also for a check
  *   set in `configureClient`, such as a certificate pinner, which Swift's data requests never apply.
@@ -116,6 +118,16 @@ internal class RetryPolicy(private val random: Random) {
         RetryClass.CREDENTIALS, RetryClass.CONFIGURATION, RetryClass.PRECONDITION_FAILED,
         RetryClass.RANGE_NOT_SATISFIABLE, RetryClass.NO_SUCH_UPLOAD, RetryClass.INVALID_PART, RetryClass.REFUSED,
         RetryClass.LOCAL_FILE, RetryClass.UNKNOWN -> fail(failure, action)
+    }
+
+    /**
+     * [decide] for the ListParts that checks a rebuilt multipart upload's parts, but a failure that may pass past
+     * [budget] is sent again after 10 to 20 s, as Swift's `checkDecision` (871acc3b3).
+     */
+    fun checkDecision(failure: AttemptOutcome.Failed, countable: Boolean, budget: RetryBudget): RetryDecision {
+        val decision = decide(failure, S3Action.LIST_PARTS, countable, budget)
+        if (decision !is RetryDecision.Fail || classify(failure) !in mayPass) return decision
+        return RetryDecision.RetryAfter(equalJitter(MAXIMUM_DELAY), counted = true)
     }
 
     // A counted failure that may pass: the transient tier, or a Complete's own count.
@@ -295,6 +307,16 @@ internal class RetryPolicy(private val random: Random) {
         private fun Throwable.isNetworkHttpError() = this is HttpException && errorCode != HttpErrorCode.SDK_UNKNOWN
 
         private const val NO_SUCH_FILE = "java.nio.file.NoSuchFileException"
+
+        // What a later attempt may pass; a foreign cancellation past its budget is a defect's (§5.5).
+        private val mayPass = setOf(
+            RetryClass.TRANSIENT,
+            RetryClass.THROTTLED,
+            RetryClass.REQUEST_TIMEOUT,
+            RetryClass.NO_RESPONSE,
+            RetryClass.CREDENTIALS_UNREACHABLE,
+            RetryClass.EXPIRED_CREDENTIALS
+        )
 
         /** S3's code for an upload whose bytes stopped coming for its idle timeout, as a frozen process's do (S8). */
         private const val REQUEST_TIMEOUT = "RequestTimeout"
