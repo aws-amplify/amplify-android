@@ -120,6 +120,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.pow
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -940,20 +941,22 @@ class CloseTest {
                         { Raced("public/d.jpg", client.downloadData(S3Path.fromString("public/d.jpg"))) }
                     )
 
-                    // When: four threads each call one transfer API at a time the round's racers share, and a fifth
-                    // closes the client 0 to 38 µs after it, 2 more in each of 20 rounds in turn, so that some closes
-                    // come between an API's closed check and its submit
+                    // When: four threads each call one transfer API at a time the round's racers share, and a fifth,
+                    // made first in some rounds, last in others and in between in the rest, as Swift's is, closes the
+                    // client 0 to 0.9 ms after it, each of 20 delays in turn, so that some closes come between an API's
+                    // closed check and its submit, on a slow or busy runner too
+                    val closer = (round / 20) % 5
                     val start = AtomicLong()
                     val raced = racing(threads, 5) { index ->
                         start.compareAndSet(0, System.nanoTime() + 50_000)
-                        if (index == 4) {
-                            val closeAt = start.get() + (round % 20) * 2_000L
+                        if (index == closer) {
+                            val closeAt = start.get() + CLOSE_DELAYS[round % 20]
                             while (System.nanoTime() < closeAt) Thread.onSpinWait()
                             client.close()
                             null
                         } else {
                             while (System.nanoTime() < start.get()) Thread.onSpinWait()
-                            calls[index]()
+                            calls[if (index < closer) index else index - 1]()
                         }
                     }.filterNotNull()
 
@@ -1159,8 +1162,12 @@ class CloseTest {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult>$elements</ListBucketResult>"
 
     private companion object {
-        // The race's rounds, as Swift's: each jitter of the close, 0 to 38 µs, comes ten times.
+        // The race's rounds, as Swift's: each place of the closer comes 40 times, each delay of its close ten times.
         const val RACE_ROUNDS = 200
+
+        // 0, then 5 µs up by a third each to 0.9 ms, so that on fast and slow runners alike some closes come before
+        // an API's submit and some after it.
+        val CLOSE_DELAYS = List(20) { if (it == 0) 0L else (5_000 * (4.0 / 3).pow(it - 1)).toLong() }
     }
 
     private fun AmplifyS3Exception.shouldBeClosedError() {
