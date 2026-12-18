@@ -169,7 +169,8 @@ import kotlinx.coroutines.selects.select
  *   being rebuilt; once a client's context is available, it settles the rest of what earlier launches left, and again
  *   every 24 h of process life while the store has records ([StartupCleanup]). At most [StartupCleanup.ABORT_LIMIT]
  *   aborts are in flight, a transfer's own and the cleanup's alike; each of the cleanup's holds a user of its context
- *   from its launch until its last try is answered, and one whose client closed meanwhile waits for a later run.
+ *   from its launch until its last try is answered, and one whose client closed or was collected before its launch
+ *   is dropped, its records left for a later run.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */

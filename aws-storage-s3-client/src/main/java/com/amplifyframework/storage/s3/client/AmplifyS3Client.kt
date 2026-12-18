@@ -256,10 +256,11 @@ class AmplifyS3Client internal constructor(
      * removes it. One call hands such a result out, as it returns: a caller cancelled before then leaves it for the
      * next call, but one cancelled after, as under `withContext`, `withTimeout` or `async`, loses it, so call this
      * directly in the coroutine that uses the list. A referenced operation comes back as the same instance; never a
-     * downloadData. An earlier process's transfer that [uploadFile] and [downloadFile] say fails after a restart, for
-     * its age or its file, is listed failed. Past 1,000 finished ones in memory, one whose operation the app let go of waits in the store for a
-     * later launch. An earlier launch's upload whose file, or uploadData's staged copy, is missing or no longer the
-     * same file fails with [AmplifyS3LocalFileException] before its next PutObject, UploadPart or
+     * downloadData. An earlier process's transfer that [uploadFile] and [downloadFile] say fails after a restart for
+     * its age is listed failed; one that fails for its file is listed as it stood, and its operation fails once the
+     * file is checked. Past 1,000 finished ones in memory, one whose operation the app let go of waits in the store
+     * for a later launch. An earlier launch's upload whose file, or uploadData's staged copy, is missing or no longer
+     * the same file fails with [AmplifyS3LocalFileException] before its next PutObject, UploadPart or
      * CompleteMultipartUpload. Fails with [AmplifyS3TransferException] while the bucket's transfer store can't be
      * read, as before the device's first unlock, with [AmplifyS3ConfigurationException] where WorkManager isn't
      * initialized, and with [AmplifyS3ValidationException] for a bucket `clientConfiguration.buckets` lacks or whose

@@ -118,8 +118,8 @@ internal class StartupCleanup(private val host: Host) {
     }
 
     // What a run acts on besides the transfers the coordinator runs: the finished records the store held when it was
-    // read, the rebuilt uploads whose files it checks, and the staged copies of the records that failed as stale,
-    // which the writer deletes after their failed records, so the sweep spares them.
+    // read, the rebuilt uploads whose files it checks, and the staged copies of the records reattach failed at this
+    // load, which the sweep spares: the writer deletes a stale record's, or an uploadData's, after its failed record.
     private class Work(
         val finished: List<Finished>,
         val uploads: List<TransferId>,
@@ -170,8 +170,8 @@ internal class StartupCleanup(private val host: Host) {
      * Keeps what a run acts on of [records], a read of the store as reattach left it, each record it failed as its
      * failed copy, but for the records of the transfers here: of those, the [rebuilt] ones' files are checked. The
      * records of [failed] were failed as they were applied, those of [stale] for their age, so this run's sweep spares
-     * their staged copies, which the writer deletes after their failed records. An unfinished record is its
-     * transfer's, or the next load's.
+     * their staged copies; the writer deletes a stale record's, or an uploadData's, after its failed record. An
+     * unfinished record is its transfer's, or the next load's.
      */
     fun prepare(
         records: List<TransferRecord>,
@@ -339,7 +339,8 @@ internal class StartupCleanup(private val host: Host) {
     /**
      * Deletes each entry of the staging directory, of [names], but a transfer's here, checked now, after the listing,
      * so a transfer submitted meanwhile keeps its file; unparseable names go too, and so do the copies of results kept
-     * for a list, which need none. A stale record's copy is the writer's to delete, after its failed record.
+     * for a list, which need none, but not a copy a record failed at this load names: the writer deletes a stale
+     * record's, or an uploadData's, after its failed record, and a later run sweeps any other.
      */
     fun stagingListed(names: List<String>) {
         val started = phase as? Phase.Started ?: return
