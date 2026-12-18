@@ -21,6 +21,7 @@ import com.amplifyframework.foundation.logging.LogLevel
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.S3TransferState.FAILED
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.monitor.PlatformMonitors
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.InMemoryTransferStore
@@ -33,6 +34,7 @@ import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PU
 import com.amplifyframework.storage.s3.client.support.ForkedLock
 import com.amplifyframework.storage.s3.client.support.ProcessDeathHarness
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
+import com.amplifyframework.storage.s3.client.support.collectGarbageUntil
 import com.amplifyframework.storage.s3.client.support.construct
 import com.amplifyframework.storage.s3.client.support.isolatedRuntime
 import com.amplifyframework.storage.s3.client.support.location
@@ -64,6 +66,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
@@ -424,6 +427,53 @@ class TransferRuntimeTest {
         }
 
     @Test
+    fun `a client closed while its warm start asks for WorkManager gets no coordinator, so no store is loaded`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine whose scope has a store file, and a WorkManager whose getInstance waits
+            val engine = EngineHarness(testScheduler, holds = true, storeExists = { true })
+            val probe = CompletableDeferred<Unit>()
+            checkNotNull(engine.holds).probeGate = probe
+            engine.running {
+                // When: a client is built, its warm start asks for WorkManager, and the client is closed before
+                // WorkManager answers
+                val closing = testContext()
+                engine.construct(closing)
+                runCurrent()
+                val asked = checkNotNull(engine.holds).probes.get()
+                closing.close()
+                probe.complete(Unit)
+                runCurrent()
+
+                // Then: having asked, it built no coordinator, so the store wasn't opened
+                asked shouldBe 1
+                engine.runtime.registry.all.shouldBeEmpty()
+                engine.store.log.shouldBeEmpty()
+                engine.logger.messages shouldContain
+                    (LogLevel.Debug to "A client's warm start skips a client closed before it ran.")
+            }
+        }
+
+    @Test
+    fun `a client the GC collects before its warm start runs gets none, so nothing is asked for or loaded`() =
+        runTest(timeout = 10.seconds) {
+            // Given: an engine whose scope has a store file
+            val engine = EngineHarness(testScheduler, holds = true, storeExists = { true })
+            engine.running {
+                // When: a client nothing references is built, and the GC collects it before its warm start runs
+                val client = constructUnreferenced(engine)
+                collectGarbageUntil { client.get() == null }
+                runCurrent()
+
+                // Then: as for a closed client, nothing was asked for, built or opened
+                checkNotNull(engine.holds).probes.get() shouldBe 0
+                engine.runtime.registry.all.shouldBeEmpty()
+                engine.store.log.shouldBeEmpty()
+                engine.logger.messages shouldContain
+                    (LogLevel.Debug to "A client's warm start skips a client closed before it ran.")
+            }
+        }
+
+    @Test
     fun `a kill or a stop while a warm start asks for WorkManager ends it, logging no failed ask`() =
         runTest(timeout = 10.seconds) {
             listOf<Pair<String, suspend (TransferRuntime) -> Unit>>(
@@ -586,4 +636,11 @@ class TransferRuntimeTest {
             confirmVerified(locked)
             location(directory, videos).storeFile.exists().shouldBeFalse()
         }
+
+    // Builds a client nothing references, returned weakly; not suspending, so no frame of the test keeps it.
+    private fun constructUnreferenced(engine: EngineHarness): WeakReference<ServiceContext> {
+        val context = testContext()
+        engine.construct(context)
+        return WeakReference(context)
+    }
 }

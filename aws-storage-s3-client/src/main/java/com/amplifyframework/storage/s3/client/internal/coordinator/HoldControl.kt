@@ -90,8 +90,9 @@ internal class HoldControl(
     private val runs = LinkedHashSet<HoldRun>()
     private val finishing = HashSet<HoldRun>()
 
-    // The finishing runs let go to retry, until each detaches; then the work of each that retried, or was stopped
-    // unwanted or with nothing runnable, with WorkManager's count while it ran, for the next query, until it re-runs.
+    // The finishing runs let go to retry, until each detaches; then the work of each that retried, was stopped or
+    // cancelled unwanted, or stopped with nothing runnable, with WorkManager's count while it ran, for the next query,
+    // until it re-runs.
     private val retrying = HashSet<HoldRun>()
     private val unreset = LinkedHashMap<UUID, Int>()
     private var call: Call? = null

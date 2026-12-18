@@ -114,8 +114,8 @@ internal class WorkManagerHoldScheduler(
     private val loggedUnavailable = AtomicBoolean(false)
     private val loggedFactory = AtomicBoolean(false)
 
-    // Read once each, by the first query that finds WorkManager or the first call that can't: a PackageManager call,
-    // and below API 28 an ActivityManager one, so never on the pump.
+    // Read once each, workersHere by the first query that finds WorkManager, declaredHere by the warm start's process
+    // check or the first call that can't: a PackageManager call, and below API 28 an ActivityManager one, off the pump.
     @Volatile
     private var workersHere: Boolean? = null
 

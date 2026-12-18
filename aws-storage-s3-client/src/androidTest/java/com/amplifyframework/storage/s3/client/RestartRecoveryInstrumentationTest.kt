@@ -132,7 +132,7 @@ class RestartRecoveryInstrumentationTest : S3DeviceTestBase() {
                 // resend writes after the prefix's cleanup; then the scope's hold work goes, so the retry rule's next
                 // attempt in this process finds none of it (as ReattachInstrumentationTest's does).
                 withContext(NonCancellable + Dispatchers.Default) {
-                    withTimeoutOrNull(TestPrefix.CLEANUP_TIMEOUT) {
+                    withTimeoutOrNull(ENGINE_TEARDOWN_TIMEOUT) {
                         val runtime = TransferRuntime.get(context)
                         runtime.registry.all.forEach {
                             it.control.send(id, TransferCommand.CANCEL)
@@ -144,5 +144,10 @@ class RestartRecoveryInstrumentationTest : S3DeviceTestBase() {
                 workManager.cancelUniqueWork(HoldWorkData.uniqueName(scope.hash16))
             }
         }
+    }
+
+    private companion object {
+        // Within the 30 s S3DeviceTestBase's hard bound leaves past runTest's bound and the prefix's cleanup.
+        val ENGINE_TEARDOWN_TIMEOUT = 10.seconds
     }
 }
