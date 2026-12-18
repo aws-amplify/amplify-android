@@ -162,6 +162,9 @@ internal class EngineHarness(
     // Real WorkManager's scheduler, if a test passes one, counting the enqueues made off the pump (G6).
     private val realHolds: PumpCheckedScheduler? = workManager?.let(::PumpCheckedScheduler)
 
+    // The calls that located a scope's files on a pump, which reads the app's directory (EngineEnvironment.locations).
+    private val locatedOnPump = AtomicInteger()
+
     val environment = EngineEnvironment(
         dispatchers = EngineDispatchers(io = dispatcher, default = dispatcher, wake = dispatcher),
         delivery = delivery,
@@ -171,7 +174,10 @@ internal class EngineHarness(
         holds = realHolds ?: this.holds,
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
-        locations = { scope -> location(scope) },
+        locations = { scope ->
+            if (PumpDispatcher.isCurrent) locatedOnPump.incrementAndGet()
+            location(scope)
+        },
         transports = { context ->
             transportContexts += context
             transports(context)
@@ -253,8 +259,8 @@ internal class EngineHarness(
 
     /**
      * What every engine test checks once its runtime has stopped: no machine call ran off its pump (§7 rule 4), no
-     * transport call was unscripted, and every hold enqueue, to the fake WorkManager or a real one, was made on the
-     * pump (G6).
+     * transport call was unscripted, every hold enqueue, to the fake WorkManager or a real one, was made on the pump
+     * (G6), and no pump located a scope's files, since that reads the app's directory.
      */
     fun checkEnd() {
         withClue("machine calls off the pump") { log.offPumpCount shouldBe 0 }
@@ -263,6 +269,7 @@ internal class EngineHarness(
             holds?.enqueues.orEmpty().filterNot { it.onPump }.shouldBeEmpty()
             (realHolds?.offPump?.get() ?: 0) shouldBe 0
         }
+        withClue("scope files located on the pump") { locatedOnPump.get() shouldBe 0 }
     }
 
     /**
