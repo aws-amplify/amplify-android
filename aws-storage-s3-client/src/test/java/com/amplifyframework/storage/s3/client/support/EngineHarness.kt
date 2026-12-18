@@ -175,9 +175,8 @@ internal class EngineHarness(
     // Real WorkManager's scheduler, if a test passes one, counting the enqueues made off the pump (G6).
     private val realHolds: PumpCheckedScheduler? = workManager?.let(::PumpCheckedScheduler)
 
-    // The scopes' files, if a test passes them, counting the lookups made on the pump, which makes none.
-    private val checkedLocations: PumpCheckedLocations? =
-        directory?.let { root -> PumpCheckedLocations { scope -> TransferStoreLocation(root, scope.hash16) } }
+    // The scopes' files, counting each lookup made on the pump, which makes none, with a [directory] or without.
+    private val checkedLocations = PumpCheckedLocations(::location)
 
     val environment = EngineEnvironment(
         dispatchers = EngineDispatchers(io = dispatcher, default = dispatcher, wake = dispatcher),
@@ -188,7 +187,7 @@ internal class EngineHarness(
         holds = realHolds ?: this.holds,
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
-        locations = checkedLocations ?: { error("This engine keeps no files.") },
+        locations = checkedLocations,
         transports = { context ->
             madeFor += WeakReference(context)
             transports(context)
@@ -281,7 +280,7 @@ internal class EngineHarness(
             holds?.enqueues.orEmpty().filterNot { it.onPump }.shouldBeEmpty()
             (realHolds?.offPump?.get() ?: 0) shouldBe 0
         }
-        withClue("scope files looked up on the pump") { (checkedLocations?.onPump?.get() ?: 0) shouldBe 0 }
+        withClue("scope files looked up on the pump") { checkedLocations.onPump.get() shouldBe 0 }
     }
 
     /**

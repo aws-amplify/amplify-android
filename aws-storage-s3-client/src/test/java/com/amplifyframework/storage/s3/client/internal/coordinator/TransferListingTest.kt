@@ -65,12 +65,16 @@ import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.matchers.types.shouldBeSameInstanceAs
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -83,10 +87,10 @@ import org.junit.rules.Timeout
 
 /**
  * The coordinator's side of listTransfers (D35, D37, §5.17): the 1,000 results it keeps and the ones past them a
- * result() call can still take or whose abort is in flight, what a kept one holds, one whose terminal record is still
- * being saved, the two phases of a hand-out against a cancelled caller, a result() call and a second call, an owed
- * abort and a failed one, settled by closeRecord, a stopped coordinator, a bug in a listing or in a call's input, and
- * the bind and the monitors' start. The client's side is ListTransfersTest.
+ * result() call can still take, a call's offers or an abort in flight still holds, what a kept one holds, one whose
+ * terminal record is still being saved, the two phases of a hand-out against a cancelled caller, a result() call and a
+ * second call, an owed abort and a failed one, settled by closeRecord, a stopped coordinator, a bug in a listing or in
+ * a call's input, and the bind and the monitors' start. The client's side is ListTransfersTest.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class TransferListingTest {
@@ -162,6 +166,22 @@ class TransferListingTest {
     // The debug note of a result past the cap, left in the store alone.
     private fun storeOnly(transfer: Submitted) =
         "keeps transfer ${transfer.id.value}'s result in its store only: it holds 1000 that no call has taken."
+
+    // A caller's lane the test holds, as a busy main thread: what is dispatched to it runs only at drain().
+    private class HeldLane : CoroutineDispatcher() {
+        private val queue = ArrayDeque<Runnable>()
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            synchronized(queue) { queue.addLast(block) }
+        }
+
+        fun drain() {
+            while (true) {
+                val next = synchronized(queue) { queue.removeFirstOrNull() } ?: return
+                next.run()
+            }
+        }
+    }
 
     @Test
     fun `at most 1,000 finished results are kept for a list, and a newer one's record waits in the store alone`() =
@@ -239,6 +259,38 @@ class TransferListingTest {
         }
 
     @Test
+    fun `results that finish while a call's offers wait for its settle are kept past them for the next call`() =
+        engineTest(timeout = 60.seconds) { engine ->
+            // Given: 1,000 persisted transfers that completed with no result() call, and a call whose reply offers
+            // them, its caller's lane held
+            val kept = (1..TransferCoordinator.UNDELIVERED_LIMIT).map { engine.finished() }
+            advanceUntilIdle()
+            val lane = HeldLane()
+            var outcome: Result<List<S3Transfer>, AmplifyS3Exception>? = null
+            launch(lane, start = CoroutineStart.UNDISPATCHED) { outcome = engine.list() }
+            advanceUntilIdle()
+            val offered = engine.coordinator.snapshot().listOffers.values.single()
+
+            // When: meanwhile one transfer completes once the app let go of its operation, and another while the app
+            // holds its operation, which it then lets go of; the caller then returns
+            val released = finishedOnceReleased(engine)
+            val held = engine.finished()
+            advanceUntilIdle()
+            engine.release(held.id)
+            engine.coordinator.quiesce()
+            lane.drain()
+            advanceUntilIdle()
+
+            // Then: the call handed the 1,000 out; the two were kept, since offers hold no place, as Swift's list input
+            // frees its results' places at once, and the next call hands them out, none left in the store alone
+            offered shouldBe kept.map { it.id }
+            outcome.shouldNotBeNull().ids() shouldBe kept.map { it.id.value }
+            engine.coordinator.snapshot().untakenResults shouldBe listOf(released.id, held.id)
+            engine.list().ids() shouldBe listOf(released.id.value, held.id.value)
+            engine.logger.messages.none { (_, message) -> "in its store only" in message }.shouldBeTrue()
+        }
+
+    @Test
     fun `past the 1,000, a result whose abort is in flight stays until it ends, then waits in the store alone`() =
         engineTest(timeout = 60.seconds) { engine ->
             // Given: 1,000 persisted transfers that completed with no result() call, and S3 holding an abort
@@ -269,6 +321,45 @@ class TransferListingTest {
                 delivered.shouldBeFalse()
             }
             engine.logger.messages.count { (_, message) -> message.endsWith(storeOnly(failed)) } shouldBe 1
+            engine.list().ids() shouldBe kept.map { it.id.value }
+        }
+
+    @Test
+    fun `an offered result whose abort ends past the 1,000 after its caller returned is handed out by that call`() =
+        engineTest(timeout = 60.seconds) { engine ->
+            // Given: a multipart upload that failed once the app let go of its operation, its own abort held; a call
+            // whose reply offers it, its caller's lane held; then 1,000 transfers that completed with no result() call
+            val abort = CompletableDeferred<Unit>()
+            engine.transport.script(ABORT, waitsFor(abort, aborted))
+            val id = TransferId.random()
+            val failed =
+                endedOnceReleased(engine, id, failingWithItsAbort(id), terminal = "upsert ${id.value} 3 failed")
+            val lane = HeldLane()
+            var outcome: Result<List<S3Transfer>, AmplifyS3Exception>? = null
+            launch(lane, start = CoroutineStart.UNDISPATCHED) { outcome = engine.list() }
+            advanceUntilIdle()
+            val kept = (1..TransferCoordinator.UNDELIVERED_LIMIT).map { engine.finished() }
+            advanceUntilIdle()
+
+            // When: S3 answers the abort, then the caller returns, its settle queued behind the abort's end; the app
+            // drops the list, and the GC collects its new operation before the pump applies the abort's end
+            abort.complete(Unit)
+            var listed: List<String>? = null
+            launch(engine.dispatcher) {
+                lane.drain()
+                listed = outcome?.ids()
+                outcome = null
+                engine.release(failed.id)
+            }
+            advanceUntilIdle()
+
+            // Then: the call listed it, and its settle handed it out: its record, rid of the upload ID, then went, and
+            // isn't left undelivered for a later launch to hand out again (D35); the 1,000 stay for the next call
+            listed shouldBe listOf(failed.id.value)
+            engine.store.writes.filter { failed.id.value in it }.takeLast(2) shouldBe
+                listOf("upsert ${failed.id.value} 4 failed", "delete ${failed.id.value}")
+            engine.logger.messages.none { (_, message) -> message.endsWith(storeOnly(failed)) }.shouldBeTrue()
+            engine.coordinator.snapshot().untakenResults shouldBe kept.map { it.id }
             engine.list().ids() shouldBe kept.map { it.id.value }
         }
 
@@ -369,7 +460,7 @@ class TransferListingTest {
     }
 
     @Test
-    fun `a kept result holds its final snapshot, not its machine, which the GC then collects`() =
+    fun `a kept result holds no machine, which the GC then collects, and is still listed completed`() =
         engineTest(timeout = 30.seconds) { engine ->
             // Given: a persisted transfer that completed with no result() call, whose machine the test holds weakly
             val (upload, machine) = submitWatched(engine)
@@ -440,7 +531,8 @@ class TransferListingTest {
             val writes = engine.store.writes
 
             // When: a call is made, and its caller is cancelled once its reply is built, before it resumes: a barrier
-            // queued after the call is released after the reply completes and before the caller runs again
+            // queued after the call is released after the reply completes and before the caller runs again, so
+            // select's prompt cancellation ends the call (the next test pins the check for a reply select has at once)
             var outcome: Result<List<S3Transfer>, AmplifyS3Exception>? = null
             val caller = launch(start = CoroutineStart.UNDISPATCHED) { outcome = engine.list() }
             launch(Dispatchers.Unconfined) {
@@ -458,6 +550,28 @@ class TransferListingTest {
             engine.list().ids() shouldBe listOf(upload.id.value)
             advanceUntilIdle()
             engine.store.writes.last() shouldBe "delete ${upload.id.value}"
+        }
+
+    @Test
+    fun `a caller cancelled with its reply already complete gives its offers back, though select returns it`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a call's reply already complete, as the pump and the delivery lane can complete it on their
+            // threads before the call's select registers, where select returns it without checking for a cancel
+            val reply = CompletableDeferred(1)
+            val settles = mutableListOf<Boolean>()
+            var returned: Int? = null
+
+            // When: its caller, cancelled meanwhile, awaits it
+            val caller = launch {
+                cancel()
+                returned = awaitAndSettle(reply, Job(), nothing = 0) { taken -> settles += taken }
+            }
+            caller.join()
+
+            // Then: the caller's own check gave the offers back, and it ended cancelled, without the list
+            settles shouldBe listOf(false)
+            returned.shouldBeNull()
+            caller.isCancelled.shouldBeTrue()
         }
 
     @Test
