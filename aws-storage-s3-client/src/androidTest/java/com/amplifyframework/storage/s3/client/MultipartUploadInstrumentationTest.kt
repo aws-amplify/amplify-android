@@ -16,6 +16,7 @@ package com.amplifyframework.storage.s3.client
 
 import android.content.Context
 import android.util.Base64
+import android.util.Log
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import aws.sdk.kotlin.services.s3.S3Client
@@ -38,8 +39,10 @@ import com.amplifyframework.annotations.ExperimentalAmplifyApi
 import com.amplifyframework.foundation.result.Result
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldEndWith
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -58,10 +61,11 @@ import org.junit.runner.RunWith
 
 /**
  * uploadFile as a multipart upload against the test backend's bucket, signed as the guest: three parts, a pause and a
- * resume, a cancel that leaves no upload, SSE-KMS on the Create, a non-ASCII metadata value, and S3's multipart ETag
- * for each encryption, which the client computes to check HeadObject's object after a Complete's NoSuchUpload. Swift's
- * MultipartUploadTests ported by name where they port; an SSE upload at or below the threshold is one PutObject here
- * (D16), which UploadFileInstrumentationTest checks, and S3's 2 KB of metadata as sent is checked on both routes.
+ * resume, a cancel that leaves no upload, SSE-KMS on the Create, a non-ASCII metadata value, which S3 decodes, and
+ * S3's multipart ETag for each encryption, which the client computes to check HeadObject's object after a Complete's
+ * NoSuchUpload. Swift's MultipartUploadTests ported by name where they port; an SSE upload at or below the threshold
+ * is one PutObject here (D16), which UploadFileInstrumentationTest checks, and S3's 2 KB of metadata as sent is
+ * checked on both routes.
  * Every object a test stores is under its own TestPrefix; a multipart upload it leaves is aborted where the guest may
  * list them, a failed, cancelled or timed-out test's too, and else left to the prefix's lifecycle rule.
  */
@@ -178,7 +182,7 @@ class MultipartUploadInstrumentationTest : S3DeviceTestBase() {
             // Its checks inside too, so an upload the client failed to abort is aborted after they fail.
             abortingUploads(client.s3Client, bucket, prefix) {
                 // When: it is cancelled once its progress shows bytes; a Complete in flight then decides, so the test
-                // skips if the upload completed first
+                // skips if the upload completed first, and fails if it failed first
                 val operation = client.uploadFile(S3Path.fromString(key), local)
                 val sending = operation.reaches { it.transferredBytes > 0 }
                 assumeTrue("The upload finished before it could be cancelled.", sending)
@@ -280,6 +284,41 @@ class MultipartUploadInstrumentationTest : S3DeviceTestBase() {
         item.metadata shouldBe metadata
         decoded(stored.metadata["city"].shouldNotBeNull()) shouldBe "Zürich"
         decoded(stored.metadata["tokyo"].shouldNotBeNull()) shouldBe "東京"
+    }
+
+    /**
+     * S3 decodes an RFC 2047 encoded word in a metadata header before it stores the value, which both upload routes'
+     * metadata counts on (D17). Neither UploadFileInstrumentationTest's aNonAsciiMetadataValueRoundTrips (PutObject)
+     * nor aMultipartUploadStoresANonAsciiMetadataValue (the Create) can show it, since S3 may return a decoded value
+     * B-encoded, as the client sent it; a Q-encoded word, sent with s3Client, does: it comes back decoded, not as the
+     * word sent (Swift's 7feda649a).
+     */
+    @Test
+    fun s3DecodesAnRFC2047EncodedMetadataValue() = deviceTest {
+        // Given: the metadata "city" as a Q-encoded word of "Zürich" that encodes its "Z" too, which no encoding S3
+        // returns would give back
+        val client = IntegClients.client()
+        val bucket = IntegClients.configuration.bucket
+        val prefix = TestPrefix.create()
+        val key = prefix.key("decoded.bin")
+        val sent = "=?UTF-8?Q?=5A=C3=BCrich?="
+
+        val city = prefix.cleaningUp(client.s3Client, bucket) {
+            // When: s3Client puts a 1-byte object with it, then reads the object's headers
+            client.s3Client.putObject {
+                this.bucket = bucket
+                this.key = key
+                metadata = mapOf("city" to sent)
+                body = ByteStream.fromBytes("x".encodeToByteArray())
+            }
+            client.s3Client.head(bucket, key).metadata?.get("city")
+        }
+
+        // Then: the object's city, which the test logs, is "Zürich", verbatim or RFC 2047-encoded, and not the Q word
+        // sent
+        Log.i(TAG, "HeadObject returned the metadata value sent as $sent as: $city")
+        city.shouldNotBeNull() shouldNotBe sent
+        decoded(city) shouldBe "Zürich"
     }
 
     /**
@@ -391,13 +430,16 @@ class MultipartUploadInstrumentationTest : S3DeviceTestBase() {
     // A file of [data] in the test's own directory.
     private fun file(name: String, data: ByteArray): File = File(directory, name).apply { writeBytes(data) }
 
-    // Whether the operation's progress meets [condition] within a minute; false if it ends first, after which the
-    // result, a failure included, decides the test.
+    // Whether the operation's progress meets [condition] within a minute; false if the upload completes first. One that
+    // fails or is cancelled first fails the test with its result's error rather than letting it skip (Swift's
+    // e2768d1b0).
     private suspend fun S3Operation<*>.reaches(condition: (S3TransferProgress) -> Boolean): Boolean {
         val reached = Await.firstOrNull(timeout = 60.seconds) {
             progress.first().takeIf { condition(it) || it.state in ENDED }
         } ?: throw AssertionError("Gave up after 60 s waiting for the upload's progress.")
-        return condition(reached)
+        if (condition(reached)) return true
+        result().valueOrFail()
+        return false
     }
 
     // Runs [block], then aborts each multipart upload S3 lists under [prefix], within TestPrefix.CLEANUP_TIMEOUT of
@@ -464,18 +506,52 @@ class MultipartUploadInstrumentationTest : S3DeviceTestBase() {
     private companion object {
         const val MIB = 1_024 * 1_024
 
+        // Within logcat's 23 characters.
+        const val TAG = "S3MultipartUploadTest"
+
         val ENDED = setOf(S3TransferState.COMPLETED, S3TransferState.FAILED, S3TransferState.CANCELLED)
 
-        // RFC 2047's B encoded word, as S3 returns a metadata value that isn't ASCII.
-        val encodedWord = Regex("^=\\?(?i:utf-8)\\?[Bb]\\?([A-Za-z0-9+/=]*)\\?=$")
+        // An RFC 2047 encoded word in UTF-8, B or Q, as S3 may return a metadata value that isn't ASCII.
+        val encodedWord = Regex("^=\\?(?i:utf-8)\\?(?:[Bb]\\?([A-Za-z0-9+/=]*)|[Qq]\\?([^?]*))\\?=$")
 
         // [size] bytes in a pattern of period 251, a prime, which divides no mebibyte or part size.
         fun pattern(size: Int): ByteArray = ByteArray(size) { (it % 251).toByte() }
 
-        // The value an encoded word holds, or [value] as it is when it isn't one.
+        // The text of [value]'s encoded words, joined across the spaces between them, as Swift's decodingRFC2047 reads
+        // it, or [value] as it is when it isn't such words.
         fun decoded(value: String): String {
-            val match = encodedWord.matchEntire(value) ?: return value
-            return String(Base64.decode(match.groupValues[1], Base64.DEFAULT), Charsets.UTF_8)
+            val texts = value.split(' ').filter { it.isNotEmpty() }.map { word ->
+                val match = encodedWord.matchEntire(word) ?: return value
+                val bytes = if (match.groups[1] != null) {
+                    Base64.decode(match.groupValues[1], Base64.DEFAULT)
+                } else {
+                    quotedPrintableBytes(match.groupValues[2]) ?: return value
+                }
+                String(bytes, Charsets.UTF_8)
+            }
+            return texts.joinToString("")
+        }
+
+        // The bytes of RFC 2047's Q encoding, as Swift's: "_" is a space and "=XX" a byte in hex; null for an "="
+        // without two hex digits.
+        fun quotedPrintableBytes(text: String): ByteArray? {
+            val input = text.encodeToByteArray()
+            val bytes = ByteArrayOutputStream()
+            var index = 0
+            while (index < input.size) {
+                when (val byte = input[index].toInt()) {
+                    '_'.code -> bytes.write(' '.code)
+                    '='.code -> {
+                        if (index + 2 >= input.size) return null
+                        val hex = input.decodeToString(index + 1, index + 3)
+                        bytes.write(hex.toUByteOrNull(16)?.toInt() ?: return null)
+                        index += 2
+                    }
+                    else -> bytes.write(byte)
+                }
+                index += 1
+            }
+            return bytes.toByteArray()
         }
 
         // S3's multipart ETag of parts with [eTags], computed apart from the client's: the MD5 of their digests, then

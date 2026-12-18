@@ -155,10 +155,13 @@ internal sealed interface AbortState {
     /** Sent, waiting for the gate or to be sent again, or for another abort of [uploadId] to end. */
     data class Pending(val uploadId: String) : AbortState
 
-    /** S3 aborted the upload, or has no such upload. */
+    /**
+     * S3 aborted the upload, has no such upload, or refused it with `AccessDenied`, which a later try would be too: the
+     * record lets go of the upload either way.
+     */
     data object Cleared : AbortState
 
-    /** It failed, and the policy gave up on it: the record keeps the upload ID for startup cleanup. */
+    /** It failed otherwise, and the policy gave up on it: the record keeps the upload ID for startup cleanup. */
     data object Failed : AbortState
 }
 
