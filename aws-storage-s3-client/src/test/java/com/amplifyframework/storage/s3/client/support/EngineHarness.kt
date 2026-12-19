@@ -55,6 +55,7 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.store.TransferStore
+import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
@@ -111,7 +112,9 @@ internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = Servi
  * through a [FakeHoldScheduler] over [work], and with [workManager] through that real WorkManager scheduler; else it
  * keeps none, as the tests of PRs before the hold expect. With [gcReleases] its coordinators get the GC's own release
  * queues instead of manual ones. Its file downloads' local files are checked and renamed by [files], the JVM's, with
- * their fake free space. Nothing runs until the test advances the scheduler.
+ * their fake free space. Each scope's files, its staging directory among them, are in [directory], a test's own, and
+ * the room staging finds is [stagingFiles]'; an engine without [directory] stages nothing that succeeds. Nothing runs
+ * until the test advances the scheduler.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class EngineHarness(
@@ -130,7 +133,9 @@ internal class EngineHarness(
     /** A real WorkManager scheduler in place of the fake, for the tests that run WorkManager itself. */
     workManager: HoldScheduler? = null,
     gcReleases: Boolean = false,
-    val files: JvmDownloadFiles = JvmDownloadFiles()
+    val files: JvmDownloadFiles = JvmDownloadFiles(),
+    val directory: File? = null,
+    val stagingFiles: JvmStagingFiles = JvmStagingFiles()
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
@@ -158,14 +163,25 @@ internal class EngineHarness(
         holds = realHolds ?: this.holds,
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
+        locations = { scope -> location(scope) },
         transports = { transport },
         inspector = inspector,
         downloadFiles = files,
+        stagingFiles = stagingFiles,
         releaseQueues = {
             if (gcReleases) GcReleaseQueue() else ManualReleaseQueue(timedReleases).also { releaseQueues += it }
         },
         runEffect = runEffect
     )
+
+    /** Where [scope]'s uploadData stages its files. */
+    fun stagingDirectory(scope: ScopeKey = photos): File = location(scope).stagingDirectory
+
+    private fun location(scope: ScopeKey) =
+        TransferStoreLocation(checkNotNull(directory) { "This engine keeps no files." }, scope.hash16)
+
+    /** The names of the files [scope]'s staging directory holds, sorted; none while it doesn't exist. */
+    fun stagedFiles(scope: ScopeKey = photos): List<String> = stagingDirectory(scope).list().orEmpty().sorted()
 
     val runtime = TransferRuntime(environment)
 
@@ -262,9 +278,9 @@ internal class EngineHarness(
 /**
  * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, its sources inspected by
  * [inspector], its coordinators hearing [monitors] if a test passes them, its releases the GC's with [gcReleases], its
- * file downloads' local files on [files], bounded at [timeout] (D67), then stops the engine's runtime and checks what
- * every engine test must ([EngineHarness.checkEnd]); a body that fails kills the runtime instead
- * ([EngineHarness.running]).
+ * file downloads' local files on [files], its scopes' files in [directory] with the room [stagingFiles] gives, bounded
+ * at [timeout] (D67), then stops the engine's runtime and checks what every engine test must
+ * ([EngineHarness.checkEnd]); a body that fails kills the runtime instead ([EngineHarness.running]).
  */
 internal fun engineTest(
     store: RecordingTransferStore = RecordingTransferStore(),
@@ -279,6 +295,8 @@ internal fun engineTest(
     monitors: GateMonitors? = null,
     gcReleases: Boolean = false,
     files: JvmDownloadFiles = JvmDownloadFiles(),
+    directory: File? = null,
+    stagingFiles: JvmStagingFiles = JvmStagingFiles(),
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = timeout) {
     val engine = EngineHarness(
@@ -293,7 +311,9 @@ internal fun engineTest(
         monitors = monitors,
         holds = holds,
         gcReleases = gcReleases,
-        files = files
+        files = files,
+        directory = directory,
+        stagingFiles = stagingFiles
     )
     engine.running { body(it) }
 }
@@ -372,10 +392,12 @@ internal fun downloadRecord(id: TransferId, local: File, partialName: String) = 
 
 /**
  * A machine that answers each event with what [script] returns for it, and records each; it is finished, absorbing
- * every event, once its script has returned a Finish. It checks that it runs on its coordinator's pump.
+ * every event, once its script has returned a Finish, and with [stages] it wants its staging until then. It checks
+ * that it runs on its coordinator's pump.
  */
 internal class ScriptedMachine(
     val id: TransferId = TransferId.random(),
+    private val stages: Boolean = false,
     private val script: (TransferEvent) -> List<TransferAction>
 ) : TransferMachine {
     /** Every event it was given, oldest first; read once the coordinator is quiet. */
@@ -391,6 +413,12 @@ internal class ScriptedMachine(
 
     override val deadline: Long?
         get() = null
+
+    override val wantsStaging: Boolean
+        get() {
+            PumpDispatcher.checkCurrent()
+            return stages && state == S3TransferState.IN_PROGRESS
+        }
 
     override fun transition(event: TransferEvent, context: MachineContext): List<TransferAction> {
         PumpDispatcher.checkCurrent()

@@ -27,8 +27,10 @@ import com.amplifyframework.storage.s3.client.internal.client.ClientCore
 import com.amplifyframework.storage.s3.client.internal.client.validationError
 import com.amplifyframework.storage.s3.client.internal.coordinator.HandleRef
 import com.amplifyframework.storage.s3.client.internal.coordinator.TransferRequest
+import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
 import com.amplifyframework.storage.s3.client.internal.machines.UploadMachine
 import com.amplifyframework.storage.s3.client.internal.machines.UploadRequest
+import com.amplifyframework.storage.s3.client.internal.machines.UploadSource
 import com.amplifyframework.storage.s3.client.internal.policy.StallWatchdog
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
@@ -55,7 +57,6 @@ internal fun AmplifyS3Client.uploadFileShell(
     val upload = UploadRequest(
         id = TransferId.random(),
         path = path,
-        local = local,
         scope = scope,
         accelerate = accelerate,
         contentType = UploadHeaders.contentType(options.contentType),
@@ -68,10 +69,11 @@ internal fun AmplifyS3Client.uploadFileShell(
     )
     val machine = UploadMachine(
         upload,
+        UploadSource.AppFile(local),
         watchdog = StallWatchdog.resolve(options.progressStallTimeout, settings.progressStallTimeout),
         sameFile = core.runtime.environment.inspector::isSameFile
     )
-    core.submitUpload(upload, machine)
+    core.submitUpload(upload, TransferKind.UPLOAD_FILE, machine, totalBytes = null)
 }
 
 /** An upload's suggestion for its own stall timeout that isn't valid. */
@@ -79,19 +81,25 @@ internal const val UPLOAD_STALL_TIMEOUT_SUGGESTION =
     "Pass S3StallTimeout.Interval with a positive, finite duration (S3StallTimeout.seconds from Java), " +
         "S3StallTimeout.Disabled to turn the stall timeout off for this upload, or null to use the client's."
 
-// Hands [machine] to the coordinator of [upload]'s scope, persisted, and returns its operation; a coordinator that has
-// stopped fails it at once, and one whose WorkManager can't be had fails it before it starts (D53).
-private fun ClientCore.submitUpload(upload: UploadRequest, machine: UploadMachine): S3Operation<S3UploadResult> {
+/**
+ * Hands [machine], [upload]'s, to the coordinator of its scope, persisted as [kind], and returns its operation, its
+ * first snapshot at 0 of [totalBytes]; a coordinator that has stopped fails it at once, and one whose WorkManager can't
+ * be had fails it before it starts (D53).
+ */
+internal fun ClientCore.submitUpload(
+    upload: UploadRequest,
+    kind: TransferKind,
+    machine: TransferMachine,
+    totalBytes: Long?
+): S3Operation<S3UploadResult> {
     val coordinator = runtime.registry.coordinator(upload.scope)
     val handle = TransferHandle<S3UploadResult>(
         upload.id,
-        S3TransferProgress(0, null, S3TransferState.WAITING),
+        S3TransferProgress(0, totalBytes, S3TransferState.WAITING),
         coordinator.control,
         runtime.environment.delivery
     )
     val operation = S3Operation(handle)
-    coordinator.submit(
-        TransferRequest(upload.id, TransferKind.UPLOAD_FILE, machine, HandleRef.upload(handle), operation, context)
-    )
+    coordinator.submit(TransferRequest(upload.id, kind, machine, HandleRef.upload(handle), operation, context))
     return operation
 }

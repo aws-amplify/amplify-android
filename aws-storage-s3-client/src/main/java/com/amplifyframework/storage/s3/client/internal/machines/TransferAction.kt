@@ -27,6 +27,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.HeadRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ListPartsRequest
 import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
+import com.amplifyframework.storage.s3.client.internal.transport.StagingSource
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
 import java.io.File
 
@@ -51,11 +52,12 @@ internal sealed interface TransferAction {
     data class CheckFreeSpace(val directory: File) : TransferAction
 
     /**
-     * Stages uploadData's [data] in the scope's staging directory, 8 MiB a step while it is wanted; on a coordinator
-     * that keeps its records in memory, [TransferEvent.StageSkipped] follows instead (G9).
+     * Stages uploadData's [source] in the scope's staging directory, 8 MiB a step while it is wanted, on the scope's
+     * lock holder only; [TransferEvent.Staged] or [TransferEvent.StageFailed] follows, or, on a coordinator that keeps
+     * its records in memory or for a transfer that isn't persisted, [TransferEvent.StageSkipped] (G9).
      */
-    class Stage(val data: ByteArray) : TransferAction {
-        override fun toString(): String = "Stage(${data.size} bytes)"
+    class Stage(val source: StagingSource) : TransferAction {
+        override fun toString(): String = "Stage($source)"
     }
 
     /**

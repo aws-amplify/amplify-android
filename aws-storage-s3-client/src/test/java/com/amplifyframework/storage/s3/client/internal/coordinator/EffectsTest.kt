@@ -50,6 +50,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.internal.transport.PartsPage
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
+import com.amplifyframework.storage.s3.client.internal.transport.StagingSource
 import com.amplifyframework.storage.s3.client.internal.transport.UploadSourceErrors
 import com.amplifyframework.storage.s3.client.support.Answer
 import com.amplifyframework.storage.s3.client.support.ETAG_1
@@ -59,6 +60,7 @@ import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.AB
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.LIST_PARTS
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
+import com.amplifyframework.storage.s3.client.support.JvmStagingFiles
 import com.amplifyframework.storage.s3.client.support.objectBytes
 import com.amplifyframework.storage.s3.client.support.partialObject
 import com.amplifyframework.storage.s3.client.support.photos
@@ -69,7 +71,6 @@ import com.amplifyframework.storage.s3.client.support.testGet
 import com.amplifyframework.storage.s3.client.support.testPut
 import com.amplifyframework.storage.s3.client.support.throwing
 import com.amplifyframework.storage.s3.client.support.wholeObject
-import io.kotest.assertions.withClue
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.nulls.shouldBeNull
@@ -587,19 +588,30 @@ class EffectsTest {
     }
 
     @Test
-    fun `the effect a later PR fills fails as not implemented yet`() = runTest(timeout = 10.seconds) {
-        // Given: the effect whose body the uploadData PR writes
-        val unfilled = mapOf(EffectRequest.Stage(ByteArray(4)) { File("/data") } to "Staging uploadData's bytes")
-
-        // When / Then: it fails with its not-implemented error, which never names its path
-        unfilled.forEach { (request, what) ->
-            withClue(what) {
-                val error = perform(request).shouldBeInstanceOf<EffectOutcome.Failed>().error
-                error.message shouldBe "$what is not implemented yet."
-                listOf(error.message, error.recoverySuggestion).forEach { it.orEmpty() shouldNotContain "/data" }
+    fun `the staging effect writes its source as its name in its directory, and a short volume fails it unwritten`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a staging directory not made yet, and files with room for 4 bytes
+            val directory = File(Files.createTempDirectory("staging").toFile(), "7854079d79d63ca3")
+            val files = JvmStagingFiles { 4 }
+            val stage = { bytes: ByteArray, name: String ->
+                EffectRequest.Stage(StagingSource.Bytes(bytes), name, { directory }, files)
             }
+
+            // When: 4 bytes are staged, then 5
+            val staged = perform(stage(byteArrayOf(1, 2, 3, 4), "a.data"))
+            val refused = perform(stage(ByteArray(5), "b.data"))
+
+            // Then: the first is in its file, in the directory the effect made; the second fails as the local file's,
+            // naming no path, and leaves no file
+            staged shouldBe EffectOutcome.Staged(File(directory, "a.data"))
+            File(directory, "a.data").readBytes() shouldBe byteArrayOf(1, 2, 3, 4)
+            val error = refused.shouldBeInstanceOf<EffectOutcome.Failed>().error
+            error.shouldBeInstanceOf<AmplifyS3LocalFileException>()
+            error.message shouldBe "The data to upload could not be written to the transfer's staging directory."
+            listOf(error.message, error.recoverySuggestion).forEach { it.orEmpty() shouldNotContain directory.path }
+            File(directory, "b.data").exists().shouldBeFalse()
+            files.needed shouldBe listOf(4L, 5L)
         }
-    }
 
     @Test
     fun `a file download's check, free space and rename go through its files, their refusals as they are`() =

@@ -29,7 +29,9 @@ import kotlinx.coroutines.test.TestCoroutineScheduler
  * WorkManager database, [work], each with real SQLite stores, a fake WorkManager over [work] and an engine of its own
  * on [scheduler]. A test kills one at any input boundary, as a process death would: nothing queued is applied or
  * written, its hold runs end reporting nothing, the connection closes and the scope's lock is released, and
- * WorkManager's next start finds RUNNING work ENQUEUED, before the next process starts. Recovery adds the warm start.
+ * WorkManager's next start finds RUNNING work ENQUEUED, before the next process starts. Unlike a death, a kill cancels
+ * each effect, so a staging in flight deletes its partial file: a test of that crash plants the file itself. Recovery
+ * adds the warm start.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class ProcessDeathHarness(private val directory: File, private val scheduler: TestCoroutineScheduler) {
@@ -39,8 +41,8 @@ internal class ProcessDeathHarness(private val directory: File, private val sche
     val work = FakeWorkDatabase { EPOCH_MS + scheduler.currentTime }
 
     /**
-     * Starts the next process: an engine whose stores are the scope's SQLite files in the directory, its effects run as
-     * [runEffect] does.
+     * Starts the next process: an engine whose stores are the scope's SQLite files in the directory, which holds its
+     * staging directories too, its effects run as [runEffect] does.
      */
     fun start(runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform): EngineHarness {
         val engine = EngineHarness(
@@ -48,7 +50,8 @@ internal class ProcessDeathHarness(private val directory: File, private val sche
             stores = { scope, lane -> store(scope, lane) },
             runEffect = runEffect,
             holds = true,
-            work = work
+            work = work,
+            directory = directory
         )
         running += engine
         return engine
@@ -80,7 +83,7 @@ internal class ProcessDeathHarness(private val directory: File, private val sche
     // the scheduler, and a sink that throws changes nothing they do.
     private fun EngineHarness.store(scope: ScopeKey, lane: CoroutineDispatcher) = SQLiteTransferStore(
         scope = scope,
-        directory = { directory },
+        directory = { this@ProcessDeathHarness.directory },
         lane = lane,
         clock = clock,
         logger = environment.logger

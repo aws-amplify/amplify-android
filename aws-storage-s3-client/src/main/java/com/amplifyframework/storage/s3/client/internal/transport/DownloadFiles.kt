@@ -14,18 +14,15 @@
  */
 package com.amplifyframework.storage.s3.client.internal.transport
 
-import android.os.Build
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.system.ErrnoException
 import android.system.Os
 import android.system.StructStat
-import androidx.annotation.RequiresApi
 import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.machines.DownloadDestination
 import java.io.File
-import java.io.IOException
 
 /**
  * What downloadFile asks of the file system about its local file (§4.7, §5.15): blocking calls, for the coordinator's
@@ -56,9 +53,9 @@ internal interface DownloadFiles {
 
 /**
  * The device's: `Os.stat`, `Os.lstat`, `Os.access` and `Os.rename`, whose errno values decide the error, and
- * `Os.getuid`, the app's [uid], which owns a folder of the app's own; the free space is `StatFs`'s available bytes, or,
- * from API 26, what the StorageManager [storage], looked up at the first free-space check, can allocate, if that is
- * more. The other functions are test seams.
+ * `Os.getuid`, the app's [uid], which owns a folder of the app's own; the free space is [VolumeRoom]'s, the rule
+ * uploadData's staging shares: `StatFs`'s available bytes, or, from API 26, what the StorageManager [storage], looked up
+ * at the first free-space check, can allocate, if that is more. The other functions are test seams.
  */
 internal class AndroidDownloadFiles(
     storage: () -> StorageManager? = { null },
@@ -66,10 +63,10 @@ internal class AndroidDownloadFiles(
     private val lstat: (String) -> StructStat = Os::lstat,
     private val access: (String, Int) -> Boolean = Os::access,
     private val rename: (String, String) -> Unit = Os::rename,
-    private val statFs: (String) -> Long = { StatFs(it).availableBytes },
+    statFs: (String) -> Long = { StatFs(it).availableBytes },
     private val uid: () -> Int = Os::getuid
 ) : DownloadFiles {
-    private val storage: StorageManager? by lazy(storage)
+    private val room = VolumeRoom(storage, statFs)
 
     override fun checkDestination(local: File) {
         // Before any call: FUSE-BPF, from API 34, answers a longer name with ENOENT, not ENAMETOOLONG (spike S13, 1d).
@@ -121,21 +118,7 @@ internal class AndroidDownloadFiles(
 
     // The larger answer: StorageManager's keeps back the low-storage reserve, up to 500 MiB, which a download that fits
     // needn't leave, and StatFs's leaves out cache the system may clear.
-    override fun availableBytes(directory: File): Long? {
-        val free = try {
-            statFs(directory.path)
-        } catch (e: IllegalArgumentException) {
-            // StatFs's statvfs failed, as for a directory that is gone.
-            null
-        }
-        val manager = storage
-        val allocatable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
-            allocatable(manager, directory)
-        } else {
-            null
-        }
-        return listOfNotNull(free, allocatable).maxOrNull()
-    }
+    override fun availableBytes(directory: File): Long? = room.availableBytes(directory)
 
     override fun move(partial: File, local: File): Long {
         val size = partial.length()
@@ -168,14 +151,6 @@ internal class AndroidDownloadFiles(
         true
     } catch (e: ErrnoException) {
         false
-    }
-
-    // What the app may allocate there, cache it can clear included; null for a volume StorageManager doesn't know.
-    @RequiresApi(Build.VERSION_CODES.O)
-    private fun allocatable(storage: StorageManager, directory: File): Long? = try {
-        storage.getAllocatableBytes(storage.getUuidForPath(directory))
-    } catch (e: IOException) {
-        null
     }
 
     private companion object {

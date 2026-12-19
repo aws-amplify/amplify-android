@@ -35,6 +35,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
 import com.amplifyframework.storage.s3.client.internal.policy.RunGate
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
+import com.amplifyframework.storage.s3.client.internal.transport.StagingSource
 import java.io.File
 
 /**
@@ -129,6 +130,12 @@ internal class TransferEntry(
 
     /** The abort of its own multipart upload, once its machine asks for it: its record waits for it (T4). */
     var abort: AbortState? = null
+
+    /** uploadData's staging effect while it runs, which the coordinator cancels once its machine stops wanting it. */
+    var stageEffect: EffectId? = null
+
+    /** uploadData's bytes, while the store's load hasn't yet said whether this process holds the scope's lock (G9). */
+    var pendingStage: StagingSource? = null
 
     /** Whether its last write was its terminal record, after which it writes only that one again, and its delivery. */
     val wroteTerminal: Boolean

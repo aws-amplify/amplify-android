@@ -37,6 +37,7 @@ import com.amplifyframework.storage.s3.client.internal.policy.plusSaturating
 import com.amplifyframework.storage.s3.client.internal.store.PartRecord
 import com.amplifyframework.storage.s3.client.internal.store.StoredError
 import com.amplifyframework.storage.s3.client.internal.store.StoredSse
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
@@ -50,6 +51,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
 import com.amplifyframework.storage.s3.client.internal.transport.TransportErrors
+import com.amplifyframework.storage.s3.client.internal.transport.UploadDataErrors
 import com.amplifyframework.storage.s3.client.internal.transport.UploadSourceErrors
 import java.io.File
 import java.security.MessageDigest
@@ -60,10 +62,10 @@ import java.security.MessageDigest
  * - it splits its source as [PartPlan] says, failing one too large as it starts; its key resolves once, then the
  *   Create carries the object's settings, which no part does (D16, D17);
  * - its parts start only once the upload ID's write is done (§5.22), each with a data-request slot it asks for one at
- *   a time, lowest part first; a grant it doesn't want asks for nothing, so the slot lapses back (D45); an app's file
- *   is inspected before each want, one inspection at a time, and once more before the Complete, so no write during a
- *   part's wait or send goes unseen; one that changed, by the engine inspector's rule, or can't be inspected, ends the
- *   upload (D47);
+ *   a time, lowest part first; a grant it doesn't want asks for nothing, so the slot lapses back (D45); a file, the
+ *   app's or uploadData's staged copy, is inspected before each want, one inspection at a time, and once more before
+ *   the Complete, so no write during a part's wait or send goes unseen; one that changed, by the engine inspector's
+ *   rule, or can't be inspected, ends the upload (D47), a staged copy with the copy's texts;
  * - each request retries on a budget of its own, as the context's policy decides, and a resume from paused, or of a
  *   paused Create, gives each a full one (D41, D42): a Complete that fails for a reason that may pass is sent again
  *   from the Complete's own count, unless a cancel came while it ran, `NoSuchUpload` is confirmed by HeadObject and
@@ -87,7 +89,8 @@ import java.security.MessageDigest
  *   place, so there is nothing to checkpoint, and the record already holds the upload ID (§5.9).
  */
 internal class MultipartUploadMachine private constructor(
-    private val upload: MultipartUpload,
+    // Swapped once at its finish for its array's release.
+    private var upload: MultipartUpload,
     // Armed only while a running part has bytes left to send; null for an upload with no stall timeout.
     private val watchdog: StallWatchdog?,
     /** Its parts, for tests; only the machine changes them. */
@@ -124,7 +127,7 @@ internal class MultipartUploadMachine private constructor(
     private var uploadIdSaved = false
     private var controlAttempts = 0
 
-    /** Its inspection of an app's file before a part's want or the Complete, for tests (D47). */
+    /** Its inspection of a file before a part's want or the Complete, for tests (D47). */
     internal var sourceCheck = SourceCheck.NONE
         private set
 
@@ -468,8 +471,8 @@ internal class MultipartUploadMachine private constructor(
 
     // Parts
 
-    // Asks for a slot for the lowest pending part, once the upload ID's write is done, and one want at a time; an app's
-    // file is inspected first, one inspection at a time (D47).
+    // Asks for a slot for the lowest pending part, once the upload ID's write is done, and one want at a time; a file is
+    // inspected first, one inspection at a time (D47).
     private fun askSlot(): List<TransferAction> {
         if (phase != Phase.Uploading || !uploadIdSaved || want != null || parts.firstPending == null) {
             return emptyList()
@@ -502,20 +505,20 @@ internal class MultipartUploadMachine private constructor(
         if (asked == SourceCheck.STALE) return askSlot()
         val checking = phase == Phase.Checking
         if (!checking && (phase != Phase.Uploading || want != null || parts.firstPending == null)) return emptyList()
-        if (error != null) return end(error, context)
+        if (error != null) return end(stagedCopyError(error), context)
         val source = upload.source as PartSource.OfFile
         val same = checkNotNull(source.sameFile)(source.identity, checkNotNull(found), source.file)
         return when {
-            !same -> end(UploadSourceErrors.changed(), context)
+            !same -> end(stagedCopyError(UploadSourceErrors.changed()), context)
             checking -> complete()
             else -> wantPart()
         }
     }
 
-    // S3 holds every part: an app's file is inspected once more, as no request reads it after the last part's check,
-    // so a write during any part's wait for its slot or its send ends the upload before the Complete joins two versions
-    // of the file (D47); another source completes at once. No inspection is in flight: the last want followed one's
-    // answer.
+    // S3 holds every part: a file, the app's or uploadData's staged copy, is inspected once more, as no request reads it
+    // after the last part's check, so a write during any part's wait for its slot or its send ends the upload before
+    // the Complete joins two versions of the file (D47); any other source, as an array, completes at once. No inspection
+    // is in flight: the last want followed one's answer.
     private fun checkBeforeComplete(): List<TransferAction> {
         val source = upload.source as? PartSource.OfFile
         if (source?.sameFile == null) return complete()
@@ -606,8 +609,9 @@ internal class MultipartUploadMachine private constructor(
         countable: Boolean,
         context: MachineContext
     ): List<TransferAction> {
-        // The part's own budget, which the policy spends in place.
-        val decision = context.retry.decide(failure, S3Action.UPLOAD, countable, part.budget)
+        // The part's own budget, which the policy spends in place; uploadData's texts name the data, as Swift's do.
+        val action = if (upload.kind == TransferKind.UPLOAD_DATA) S3Action.UPLOAD_DATA else S3Action.UPLOAD
+        val decision = context.retry.decide(failure, action, countable, part.budget)
         return when (decision) {
             RetryDecision.RetryNow -> {
                 parts.set(part.number, PartState.Pending)
@@ -622,9 +626,16 @@ internal class MultipartUploadMachine private constructor(
             }
             is RetryDecision.Fail -> {
                 parts.set(part.number, PartState.Pending)
-                end(decision.error, context)
+                end(stagedCopyError(decision.error), context)
             }
         }
+    }
+
+    // uploadData's staged copy found missing, changed or unreadable by a check, or gone since one by a part's request,
+    // fails with the copy's texts, as its single PUT's does.
+    private fun stagedCopyError(error: AmplifyS3Exception): AmplifyS3Exception {
+        val staged = upload.kind == TransferKind.UPLOAD_DATA && upload.source is PartSource.OfFile
+        return if (staged) UploadDataErrors.ofStagedCopy(error) else error
     }
 
     // A stopped attempt that finished first left S3 its part, which counts while the upload goes on (T6, T7).
@@ -1037,6 +1048,8 @@ internal class MultipartUploadMachine private constructor(
         } else {
             emptyList()
         }
+        // An array it no longer sends goes, so the ended machine a kept result holds keeps no payload.
+        upload = upload.released()
         return actions + abort + TransferAction.Finish(outcome)
     }
 
@@ -1063,10 +1076,12 @@ internal class MultipartUploadMachine private constructor(
     }
 
     // The record once the key is known: what a relaunch needs, the upload ID and part size with it; the coordinator
-    // sets the revision and the dates.
+    // sets the revision and the dates. An app's file is named by its path, uploadData's staged copy by its name in the
+    // staging directory.
     private fun record(status: TransferStatus, error: AmplifyS3Exception?): TransferRecord? {
         val key = key ?: return null
         val file = upload.source as? PartSource.OfFile
+        val staged = upload.kind == TransferKind.UPLOAD_DATA
         val identity = file?.identity
         val made = item
         return TransferRecord(
@@ -1083,7 +1098,8 @@ internal class MultipartUploadMachine private constructor(
             sse = upload.sse?.let(StoredSse::of),
             accelerate = upload.accelerate,
             stallTimeout = upload.stallTimeout,
-            localPath = file?.file,
+            localPath = file?.file?.takeUnless { staged },
+            stagedName = file?.file?.name?.takeIf { staged },
             sourceSize = identity?.size,
             sourceMtimeNs = identity?.mtimeNs,
             sourceCtimeNs = identity?.ctimeNs,
@@ -1138,7 +1154,7 @@ internal class MultipartUploadMachine private constructor(
          */
         data object Paused : Phase
 
-        /** S3 holds every part; waiting for the inspection of an app's file before the Complete (D47). */
+        /** S3 holds every part; waiting for the inspection of a file before the Complete (D47). */
         data object Checking : Phase
 
         /**
@@ -1276,7 +1292,7 @@ internal data class MultipartView(
         "watchdogInterrupted=$watchdogInterrupted, sourceCheck=$sourceCheck, parts=$parts)"
 }
 
-/** A multipart upload's inspection of an app's file before a part's want or the Complete (D47): one at a time. */
+/** A multipart upload's inspection of a file before a part's want or the Complete (D47): one at a time. */
 internal enum class SourceCheck {
     /** None in flight. */
     NONE,

@@ -69,7 +69,10 @@ internal sealed interface TransferEvent {
     /** uploadData's bytes could not be staged; no file is left. */
     data class StageFailed(val error: AmplifyS3Exception) : TransferEvent
 
-    /** The coordinator keeps its records in memory, so uploadData's bytes stay in memory, unstaged (G9). */
+    /**
+     * uploadData's bytes stay in memory, unstaged, as the coordinator doesn't hold the scope's lock, its store kept in
+     * memory or out of reach, or the transfer isn't persisted (G9).
+     */
     data object StageSkipped : TransferEvent
 
     /**

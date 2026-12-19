@@ -16,6 +16,7 @@ package com.amplifyframework.storage.s3.client.internal.client
 
 import com.amplifyframework.storage.s3.client.AmplifyS3ConfigurationException
 import com.amplifyframework.storage.s3.client.AmplifyS3CredentialsException
+import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.AmplifyS3ValidationException
 import com.amplifyframework.storage.s3.client.IdentityIdProvider
 import com.amplifyframework.storage.s3.client.S3Path
@@ -69,10 +70,7 @@ internal class PathResolver(private val identityIdProvider: IdentityIdProvider?)
 
     private suspend fun identityId(): String {
         identityId?.let { return it }
-        val provider = identityIdProvider ?: throw AmplifyS3ConfigurationException(
-            "S3Path.fromIdentityId needs an identity ID provider, and this client has none.",
-            "Pass identityIdProvider in AmplifyS3ClientOptions when you create the AmplifyS3Client."
-        )
+        val provider = identityIdProvider ?: throw noIdentityIdProvider()
         currentCoroutineContext().ensureActive()
         // Nullable, since Java code can return null.
         val answer: String? = try {
@@ -128,6 +126,26 @@ internal class PathResolver(private val identityIdProvider: IdentityIdProvider?)
     companion object {
         /** S3's limit on a key's length, in UTF-8 bytes. */
         const val MAXIMUM_KEY_BYTES = 1_024
+
+        /**
+         * What [key] would throw for [path] without asking [identityIdProvider], as Swift's `keyFailure(of:)`: a
+         * `fromString` key [validateKey] refuses, or a `fromIdentityId` path with no provider; null for any other.
+         */
+        fun keyFailure(path: S3Path, identityIdProvider: IdentityIdProvider?): AmplifyS3Exception? =
+            when (val source = path.source) {
+                is S3Path.Source.Literal -> try {
+                    validateKey(source.path)
+                    null
+                } catch (e: AmplifyS3ValidationException) {
+                    e
+                }
+                is S3Path.Source.IdentityBased -> if (identityIdProvider == null) noIdentityIdProvider() else null
+            }
+
+        private fun noIdentityIdProvider() = AmplifyS3ConfigurationException(
+            "S3Path.fromIdentityId needs an identity ID provider, and this client has none.",
+            "Pass identityIdProvider in AmplifyS3ClientOptions when you create the AmplifyS3Client."
+        )
 
         /**
          * Checks [key] in order: not empty, no leading "/", no unpaired UTF-16 surrogate, at most [MAXIMUM_KEY_BYTES]

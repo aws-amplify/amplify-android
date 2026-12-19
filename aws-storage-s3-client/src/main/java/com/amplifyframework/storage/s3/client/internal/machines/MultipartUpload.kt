@@ -50,6 +50,24 @@ internal class MultipartUpload(
         require(kind != TransferKind.DOWNLOAD_FILE) { "A multipart upload's records are an upload's." }
     }
 
+    /** This upload without the array of a source in memory, once it has ended, so a kept result holds no payload. */
+    fun released(): MultipartUpload {
+        val bytes = source as? PartSource.OfBytes ?: return this
+        return MultipartUpload(
+            id = id,
+            kind = kind,
+            path = path,
+            scope = scope,
+            accelerate = accelerate,
+            contentType = contentType,
+            metadata = metadata,
+            sse = sse,
+            stallTimeout = stallTimeout,
+            source = bytes.released(),
+            partSize = partSize
+        )
+    }
+
     override fun toString(): String = "MultipartUpload(${id.value}, ${scope.hash16}, $source)"
 }
 
@@ -63,8 +81,8 @@ internal sealed interface PartSource {
 
     /**
      * A file, with the identity its route inspected (D47). With [sameFile], the engine inspector's identity rule, it is
-     * the app's file, inspected again before each part's attempt and before the Complete; without, one only the client
-     * writes.
+     * inspected again before each part's attempt and before the Complete, as uploadFile's file and uploadData's staged
+     * copy are; without, never.
      */
     class OfFile(
         val file: File,
@@ -81,14 +99,19 @@ internal sealed interface PartSource {
         override fun toString(): String = "OfFile(${identity.size} bytes)"
     }
 
-    /** uploadData's bytes, on a coordinator that keeps its records in memory and so stages nothing (§5.15, G9). */
-    class OfBytes(val data: ByteArray) : PartSource {
-        override val size: Long
-            get() = data.size.toLong()
+    /**
+     * uploadData's bytes, on a coordinator that keeps its records in memory and so stages nothing (§5.15, G9); [data]
+     * is null in the source an ended upload keeps.
+     */
+    class OfBytes private constructor(override val size: Long, val data: ByteArray?) : PartSource {
+        constructor(data: ByteArray) : this(data.size.toLong(), data)
 
         override fun body(offset: Long, length: Long): UploadBody =
-            UploadBody.Bytes(data, offset.toInt(), length.toInt())
+            UploadBody.Bytes(checkNotNull(data) { "An ended upload sends no part." }, offset.toInt(), length.toInt())
 
-        override fun toString(): String = "OfBytes(${data.size} bytes)"
+        /** This source without its array, for an upload that has ended. */
+        fun released(): OfBytes = OfBytes(size, null)
+
+        override fun toString(): String = "OfBytes($size bytes)"
     }
 }
