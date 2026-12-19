@@ -70,12 +70,23 @@ internal data class HoldWorkInfo(
 internal interface HoldScheduler {
     /**
      * WorkManager's `getInstance`, kept once it succeeds: null when WorkManager can be had, or when this process isn't
-     * one its workers run in, where D53 expects it can't be had; else what it threw.
+     * one its workers run in, where D53 expects it can't be had; else what it threw. A [quiet] probe, a warm start's,
+     * logs that failure at debug and leaves the once-only warning to a need's.
      */
-    suspend fun probe(): Throwable?
+    suspend fun probe(quiet: Boolean = false): Throwable?
 
-    /** Reads [scope]'s hold work, off the pump: `getInstance` first, then this process's role, then the work. */
-    suspend fun query(scope: ScopeKey): HoldAnswer
+    /**
+     * Whether the manifest runs WorkManager's workers in this process, read without WorkManager: a PackageManager call,
+     * kept once read, so never on the pump.
+     */
+    fun runsWorkersHere(): Boolean
+
+    /**
+     * Reads [scope]'s hold work, off the pump: `getInstance` first, then this process's role, then the work. A [quiet]
+     * query, one asked before WorkManager was found other than the one re-query after it couldn't be had, logs a
+     * WorkManager it can't have at debug, as a quiet probe does.
+     */
+    suspend fun query(scope: ScopeKey, quiet: Boolean = false): HoldAnswer
 
     /**
      * Enqueues [scope]'s hold work with [policy], expedited if [expedited] on API 31+: non-blocking, so the pump calls
@@ -103,26 +114,36 @@ internal class WorkManagerHoldScheduler(
     private val loggedUnavailable = AtomicBoolean(false)
     private val loggedFactory = AtomicBoolean(false)
 
-    // Read once each, by the first query that finds WorkManager or the first call that can't: a PackageManager call,
-    // and below API 28 an ActivityManager one, so never on the pump.
+    // Read once each, workersHere by the first query that finds WorkManager, declaredHere by the warm start's process
+    // check or the first call that can't: a PackageManager call, and below API 28 an ActivityManager one, off the pump.
     @Volatile
     private var workersHere: Boolean? = null
 
     @Volatile
     private var declaredHere: Boolean? = null
 
-    override suspend fun probe(): Throwable? = try {
+    override suspend fun probe(quiet: Boolean): Throwable? = try {
         workManager()
         null
     } catch (e: Exception) {
-        if (declaredHere()) unavailable(e) else null
+        when {
+            !declaredHere() -> null
+            quiet -> notYet(e)
+            else -> unavailable(e)
+        }
     }
 
-    override suspend fun query(scope: ScopeKey): HoldAnswer {
+    override fun runsWorkersHere(): Boolean = declaredHere()
+
+    override suspend fun query(scope: ScopeKey, quiet: Boolean): HoldAnswer {
         val workManager = try {
             workManager()
         } catch (e: Exception) {
-            return if (declaredHere()) HoldAnswer.Unavailable(unavailable(e)) else HoldAnswer.OtherProcess
+            return when {
+                !declaredHere() -> HoldAnswer.OtherProcess
+                quiet -> HoldAnswer.Unavailable(notYet(e))
+                else -> HoldAnswer.Unavailable(unavailable(e))
+            }
         }
         val here = workersHere ?: runsWorkers(appContext, workManager.configuration).also { workersHere = it }
         if (!here) return HoldAnswer.OtherProcess
@@ -153,12 +174,19 @@ internal class WorkManagerHoldScheduler(
     // Whether WorkManager's workers would run here by the manifest alone: what a process that can't have it goes by.
     private fun declaredHere(): Boolean = declaredHere ?: runsWorkers(appContext, null).also { declaredHere = it }
 
+    // An app may initialise WorkManager later in Application.onCreate than a client's warm start asks (D53).
+    private fun notYet(error: Exception): Exception = error.also {
+        logger.debug { "WorkManager is not initialized yet (${error.javaClass.name})." }
+    }
+
+    // A warm start's resumed transfers run on while the app is visible: only new persisted ones and lists fail.
     private fun unavailable(error: Exception): Exception = error.also {
         if (loggedUnavailable.compareAndSet(false, true)) {
             logger.warn {
-                "WorkManager is not initialized (${error.javaClass.name}), so saved transfers fail until it is: let " +
-                    "its initializer run, or initialize it in Application.onCreate. Initialized any later, it can " +
-                    "crash the app whenever the system starts it in the background for saved transfers."
+                "WorkManager is not initialized (${error.javaClass.name}), so new persisted transfers and " +
+                    "listTransfers fail, and saved transfers can't continue in the background, until it is: let its " +
+                    "initializer run, or initialize it in Application.onCreate. Initialized any later, it can crash " +
+                    "the app whenever the system starts it in the background for saved transfers."
             }
         }
     }

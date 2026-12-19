@@ -43,10 +43,14 @@ import java.io.File
  * A client for a default bucket and region, and the other buckets its operations name, whose uploads and file
  * downloads survive process death; thread-safe.
  *
- * Construction does no I/O on the calling thread; it then starts WorkManager and the store of each configured bucket
- * that has saved transfers in the background, so they resume. Create the clients an app transfers with in
- * `Application.onCreate` and keep them referenced, so work WorkManager resumes after a process death finds their
- * credentials: a client the GC collects counts as closed.
+ * Construction does no I/O on the calling thread; then, in the background, in the process that runs WorkManager's
+ * workers, if the device has been unlocked since it started, it initialises WorkManager on demand and loads the store
+ * of each configured bucket that has saved transfers, so they resume, and cleans that store up. Its credentials
+ * provider must answer from construction on, since a resumed transfer can sign its first request at once: with Amplify
+ * Auth, build the client after `Amplify.configure`. A client built before the first unlock asks for nothing, and saved
+ * transfers resume at the first need after it. Create the clients an app transfers with in `Application.onCreate` and
+ * keep them referenced, so work WorkManager resumes after a process death finds their credentials: a client the GC
+ * collects counts as closed.
  */
 @ExperimentalAmplifyApi
 class AmplifyS3Client internal constructor(
@@ -61,8 +65,9 @@ class AmplifyS3Client internal constructor(
      * Creates a client for [clientConfiguration]'s default bucket and region.
      *
      * @param context Any context; the client keeps only its application context.
-     * @param credentialsProvider Signs every request unless `configureClient` replaces it; must be safe to call
-     *   concurrently and must not block, since it can run on the main thread. Any failure of it, even its own
+     * @param credentialsProvider Signs every request unless `configureClient` replaces it; must answer from
+     *   construction on, as a resumed transfer can sign its first request at once, must be safe to call concurrently
+     *   and must not block, since it can run on the main thread. Any failure of it, even its own
      *   `CancellationException` while the operation isn't cancelled, is [AmplifyS3CredentialsException].
      * @param clientConfiguration The default bucket and region, and the buckets [S3Bucket.fromOutputs] names.
      * @param options Client tuning; every field has a default.

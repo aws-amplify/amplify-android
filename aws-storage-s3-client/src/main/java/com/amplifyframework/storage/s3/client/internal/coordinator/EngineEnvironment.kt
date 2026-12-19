@@ -79,6 +79,14 @@ internal class EngineEnvironment(
      * copy. The default, for test engines that stage and sweep nothing, has no files.
      */
     val locations: (ScopeKey) -> TransferStoreLocation = { error("This engine keeps no files.") },
+    /**
+     * Whether a scope's store file exists: file I/O, read off the pump by the warm start (§5.4), and on the writer's
+     * lane after a load that couldn't reach the store. The default, for test engines whose stores keep no files, finds
+     * none.
+     */
+    val storeExists: (ScopeKey) -> Boolean = { false },
+    /** Whether the user has unlocked the device since it started, read off the pump: a test engine's always has. */
+    val userUnlocked: () -> Boolean = { true },
     /** The transport a client context's transfers send through: the context's own, over its transfer clients. */
     val transports: (ServiceContext) -> TransferTransport = { it.transport },
     /** Reads an upload source's identity, on the blocking-I/O lane: `Os.stat` unless a test passes its own. */
@@ -122,12 +130,19 @@ internal class EngineEnvironment(
             appContext: Context,
             baseDirectory: File? = null,
             clock: EngineClock = EngineClock.Default,
-            logger: Logger = AmplifyLogging.logger<AmplifyS3Client>()
+            logger: Logger = AmplifyLogging.logger<AmplifyS3Client>(),
+            // A test seam: dispatchers a test runs itself, so it sees what a client's construction leaves to run.
+            dispatchers: EngineDispatchers = EngineDispatchers()
         ): EngineEnvironment {
             // The stores log behind the coordinators' guard, since their warnings sit inside their opens and loads.
             val guarded = GuardedLogger.of(logger)
             val storage = { appContext.getSystemService(StorageManager::class.java) }
+            val locations = { scope: ScopeKey ->
+                TransferStoreLocation(TransferStoreLocation.directory(appContext, baseDirectory), scope.hash16)
+            }
+            val unlocked = { SQLiteTransferStore.isUserUnlocked(appContext) }
             return EngineEnvironment(
+                dispatchers = dispatchers,
                 clock = clock,
                 monitors = PlatformMonitors.create(appContext, guarded),
                 holds = WorkManagerHoldScheduler(appContext, guarded),
@@ -135,9 +150,11 @@ internal class EngineEnvironment(
                 stores = { scope, lane ->
                     SQLiteTransferStore.create(appContext, baseDirectory, scope, lane, clock, guarded)
                 },
-                locations = { scope ->
-                    TransferStoreLocation(TransferStoreLocation.directory(appContext, baseDirectory), scope.hash16)
-                },
+                locations = locations,
+                // Before the first unlock no file can be seen, so none is looked for; after it, reading
+                // noBackupFilesDir makes that empty directory if it is missing, the platform's own, never the client's.
+                storeExists = { scope -> unlocked() && locations(scope).storeFile.isFile },
+                userUnlocked = unlocked,
                 // Looked up at the first free-space check, on the blocking-I/O lane: never under the runtime's lock.
                 downloadFiles = AndroidDownloadFiles(storage = storage),
                 // Looked up at the first check StatFs can't pass, in an effect: never under the runtime's lock.

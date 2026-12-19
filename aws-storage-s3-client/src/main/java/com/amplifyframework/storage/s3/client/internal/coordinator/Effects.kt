@@ -126,11 +126,19 @@ internal sealed interface EffectRequest {
             get() = false
     }
 
-    /** Query [token] of [scope]'s hold work through [holds], single-flight (§5.9). */
-    data class HoldQuery(val token: Long, val scope: ScopeKey, val holds: HoldScheduler) : EffectRequest
+    /**
+     * Query [token] of [scope]'s hold work through [holds], single-flight (§5.9); [quiet] before the coordinator has
+     * found WorkManager, except the one re-query after it couldn't be had.
+     */
+    data class HoldQuery(
+        val token: Long,
+        val scope: ScopeKey,
+        val holds: HoldScheduler,
+        val quiet: Boolean = false
+    ) : EffectRequest
 
-    /** WorkManager's `getInstance` through [holds], which keeps its first success (§5.9). */
-    data class ProbeWorkManager(val holds: HoldScheduler) : EffectRequest
+    /** WorkManager's `getInstance` through [holds], which keeps its first success (§5.9); [quiet] at a warm start. */
+    data class ProbeWorkManager(val holds: HoldScheduler, val quiet: Boolean = false) : EffectRequest
 
     /** Startup cleanup's check of rebuilt uploads' files with [inspector], opening none (§5.18). */
     data class CheckSources(val sources: List<CheckedSource>, val inspector: FileInspector) : EffectRequest
@@ -210,8 +218,8 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
             EffectOutcome.Deleted
         }
         is EffectRequest.Abort -> abort(request)
-        is EffectRequest.HoldQuery -> EffectOutcome.HoldQueried(request.holds.query(request.scope))
-        is EffectRequest.ProbeWorkManager -> EffectOutcome.WorkManagerProbed(request.holds.probe())
+        is EffectRequest.HoldQuery -> EffectOutcome.HoldQueried(request.holds.query(request.scope, request.quiet))
+        is EffectRequest.ProbeWorkManager -> EffectOutcome.WorkManagerProbed(request.holds.probe(request.quiet))
         // Its refusals are local-file errors, which name no path; so are the four below.
         is EffectRequest.Inspect -> EffectOutcome.Inspected(request.inspector.inspect(request.file))
         is EffectRequest.CheckDestination -> {

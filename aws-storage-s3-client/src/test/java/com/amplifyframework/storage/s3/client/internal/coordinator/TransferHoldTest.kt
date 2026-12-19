@@ -63,6 +63,7 @@ import com.amplifyframework.testutils.assertions.shouldBeFailure
 import com.amplifyframework.testutils.assertions.shouldBeSuccess
 import io.kotest.assertions.withClue
 import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.longs.shouldBeGreaterThan
@@ -76,6 +77,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -87,9 +89,8 @@ import org.junit.rules.Timeout
 
 /**
  * The hold machine (§5.9) on the coordinator's side, against [FakeHoldScheduler], whose runs are the worker's own
- * `runHold`: each row of its table this PR builds, the debounce, the runnable transitions, WorkManager that can't be
- * had (D53), and G3, G5, G6 and G9's races, on virtual time. The bind wait's rows, and `Retry` for a store out of
- * reach, are PR 31's.
+ * `runHold`: each row of its table, the debounce, the runnable transitions, WorkManager that can't be had (D53), and
+ * G3, G5, G6 and G9's races, on virtual time. The bind wait's rows, and its retries, are [TransferBindWaitTest]'s.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class TransferHoldTest {
@@ -610,6 +611,109 @@ class TransferHoldTest {
         }
 
     @Test
+    fun `a warm start's quiet probe that finds no WorkManager asks again for a persisted submit that waited on it`() =
+        engineTest(holds = true) { engine ->
+            // Given: WorkManager the app initialises later in Application.onCreate than the bucket's warm start asks
+            // for it, that warm start's probe held
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            val answer = CompletableDeferred<Unit>()
+            engine.fake.probeGate = answer
+            engine.coordinator.warmStart()
+            runCurrent()
+
+            // When: a persisted transfer is submitted while that probe is out, WorkManager is then initialised, and the
+            // probe answers
+            val saved = engine.waiting()
+            runCurrent()
+            engine.fake.unavailable = null
+            answer.complete(Unit)
+            runCurrent()
+
+            // Then: the quiet probe's failure failed nothing: a need's probe followed, which found WorkManager, so the
+            // transfer started and its query enqueued the hold work (D53)
+            engine.fake.probes.get() shouldBe 2
+            engine.fake.quietProbes.get() shouldBe 1
+            engine.log.lines(saved.id) shouldBe listOf("start")
+            engine.enqueued() shouldBe listOf(REPLACE to true)
+        }
+
+    @Test
+    fun `a persisted submit that waited on a warm start's quiet probe fails only after a need's probe finds none`() =
+        engineTest(holds = true) { engine ->
+            // Given: WorkManager the app never initialises, and a warm start's probe of it, held
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            val answer = CompletableDeferred<Unit>()
+            engine.fake.probeGate = answer
+            engine.coordinator.warmStart()
+            runCurrent()
+
+            // When: a persisted transfer is submitted while that probe is out, and the probe answers
+            val saved = engine.waiting()
+            runCurrent()
+            answer.complete(Unit)
+            runCurrent()
+
+            // Then: it failed with the configuration error once a need's probe, which the scheduler logs, found none
+            engine.fake.probes.get() shouldBe 2
+            engine.fake.quietProbes.get() shouldBe 1
+            saved.operation.result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3ConfigurationException>()
+            engine.log.lines(saved.id).shouldBeEmpty()
+        }
+
+    @Test
+    fun `a warm start's quiet probe that finds no WorkManager asks again for a list that waited on it`() =
+        engineTest(holds = true) { engine ->
+            // Given: WorkManager the app initialises later in Application.onCreate than the bucket's warm start asks
+            // for it, that warm start's probe held
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            val answer = CompletableDeferred<Unit>()
+            engine.fake.probeGate = answer
+            engine.coordinator.warmStart()
+            runCurrent()
+
+            // When: the app lists its transfers while that probe is out, WorkManager is then initialised, and the probe
+            // answers
+            val listing = async { engine.coordinator.listTransfers(engine.context) }
+            runCurrent()
+            val waiting = engine.coordinator.snapshot().waitingLists
+            engine.fake.unavailable = null
+            answer.complete(Unit)
+            runCurrent()
+
+            // Then: the list waited on that probe, whose failure failed nothing: a need's probe followed, which found
+            // WorkManager, so the list answered, with nothing to list (D53)
+            waiting shouldHaveSize 1
+            engine.fake.probes.get() shouldBe 2
+            engine.fake.quietProbes.get() shouldBe 1
+            listing.await().shouldBeSuccess().data.shouldBeEmpty()
+        }
+
+    @Test
+    fun `a list that waited on a warm start's quiet probe fails only after a need's probe finds no WorkManager`() =
+        engineTest(holds = true) { engine ->
+            // Given: WorkManager the app never initialises, and a warm start's probe of it, held
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            val answer = CompletableDeferred<Unit>()
+            engine.fake.probeGate = answer
+            engine.coordinator.warmStart()
+            runCurrent()
+
+            // When: the app lists its transfers while that probe is out, and the probe answers
+            val listing = async { engine.coordinator.listTransfers(engine.context) }
+            runCurrent()
+            val waiting = engine.coordinator.snapshot().waitingLists
+            answer.complete(Unit)
+            runCurrent()
+
+            // Then: the list waited on that probe, and failed with the configuration error once a need's probe, which
+            // the scheduler logs, found none
+            waiting shouldHaveSize 1
+            engine.fake.probes.get() shouldBe 2
+            engine.fake.quietProbes.get() shouldBe 1
+            listing.await().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3ConfigurationException>()
+        }
+
+    @Test
     fun `a query that finds WorkManager can't be had fails no transfer that started`() =
         engineTest(holds = true) { engine ->
             // Given: a persisted transfer that started once WorkManager was found, its hold work requested
@@ -630,6 +734,117 @@ class TransferHoldTest {
             engine.store.upserted.filter { it.id == saved.id }.map { it.status } shouldBe
                 listOf(TransferStatus.IN_PROGRESS)
             engine.hold().mode shouldBe IDLE
+        }
+
+    @Test
+    fun `a query before WorkManager is found is quiet, and its one re-query 30 s later, which finds it, isn't`() =
+        engineTest(holds = true) { engine ->
+            // Given: a hidden process whose WorkManager the app initializes later in Application.onCreate than the
+            // hold is first wanted (D53)
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            engine.coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 1))
+
+            // When: a transfer that isn't persisted starts, which wants the hold while hidden, and the app then
+            // initializes WorkManager
+            engine.submit(engine.machine(startsAttempt = false))
+            runCurrent()
+            val first = engine.hold()
+            engine.fake.unavailable = null
+
+            // Then: its query, made before any probe or query had found WorkManager, was quiet, and found none; the
+            // machine is idle, and asks again in 30 s
+            engine.fake.queries shouldHaveSize 1
+            engine.fake.quietQueries.get() shouldBe 1
+            first.mode shouldBe IDLE
+            first.retryAt shouldBe 30_000_000_000L
+            engine.fake.enqueues.shouldBeEmpty()
+
+            // When: the 30 s pass, and a persisted transfer is then submitted
+            advanceTimeBy(30_000)
+            runCurrent()
+            val reQueried = engine.enqueued()
+            engine.waiting()
+            runCurrent()
+
+            // Then: the re-query, not quiet, found no work and enqueued the hold; the submit's query, WorkManager now
+            // found, wasn't quiet either, and found the work due
+            reQueried shouldBe listOf(REPLACE to true)
+            engine.fake.queries shouldHaveSize 3
+            engine.fake.quietQueries.get() shouldBe 1
+            engine.fake.enqueues shouldHaveSize 1
+        }
+
+    @Test
+    fun `a need that asks in the re-query's place after WorkManager couldn't be had keeps a re-query of its own`() =
+        engineTest(holds = true) { engine ->
+            // Given: a hidden process whose WorkManager isn't initialized yet, and a transfer that isn't persisted,
+            // whose quiet query found WorkManager can't be had, so it asks again, loudly, in 30 s
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            engine.coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 1))
+            engine.submit(engine.machine(startsAttempt = false))
+            runCurrent()
+            engine.hold().retryAt shouldBe 30_000_000_000L
+
+            // When: 5 s later a bind, the next need, asks in its place, still before the app initializes WorkManager
+            advanceTimeBy(5_000)
+            engine.coordinator.bind(testContext())
+            runCurrent()
+
+            // Then: its query was quiet too, and its own answer, that WorkManager can't be had, asks once more 30 s
+            // after it
+            engine.fake.queries shouldHaveSize 2
+            engine.fake.quietQueries.get() shouldBe 2
+            engine.hold().retryAt shouldBe 35_000_000_000L
+
+            // When: the app initializes WorkManager a second later, and the 30 s pass
+            advanceTimeBy(1_000)
+            engine.fake.unavailable = null
+            advanceTimeBy(29_000)
+            runCurrent()
+
+            // Then: asked again, not quietly, it found no work, and enqueued the hold, expedited
+            engine.fake.queries shouldHaveSize 3
+            engine.fake.quietQueries.get() shouldBe 2
+            engine.enqueued() shouldBe listOf(REPLACE to true)
+        }
+
+    @Test
+    fun `a need during the re-query after WorkManager couldn't be had keeps a re-query of its own`() =
+        engineTest(holds = true) { engine ->
+            // Given: a hidden process whose WorkManager isn't initialized yet, a transfer that isn't persisted, and the
+            // loud re-query 30 s after its quiet first query found WorkManager can't be had, its answer held in flight
+            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
+            engine.coordinator.grant(GrantState(visible = false, holdAttached = false, epoch = 1))
+            engine.submit(engine.machine(startsAttempt = false))
+            runCurrent()
+            val answer = CompletableDeferred<Unit>()
+            engine.fake.queryGate = answer
+            advanceTimeBy(30_000)
+            runCurrent()
+            engine.hold().querying shouldBe true
+
+            // When: a bind, the next need, comes meanwhile, and the re-query's answer, that WorkManager can't be had,
+            // then arrives
+            engine.coordinator.bind(testContext())
+            runCurrent()
+            engine.fake.queryGate = null
+            answer.complete(Unit)
+            runCurrent()
+
+            // Then: that answer is the bind's too, so it asks once more 30 s on; only the first query was quiet
+            engine.fake.queries shouldHaveSize 2
+            engine.fake.quietQueries.get() shouldBe 1
+            engine.hold().retryAt shouldBe 60_000_000_000L
+
+            // When: the app initializes WorkManager, and the 30 s pass
+            engine.fake.unavailable = null
+            advanceTimeBy(30_000)
+            runCurrent()
+
+            // Then: asked again, not quietly, it found no work, and enqueued the hold, expedited
+            engine.fake.queries shouldHaveSize 3
+            engine.fake.quietQueries.get() shouldBe 1
+            engine.enqueued() shouldBe listOf(REPLACE to true)
         }
 
     @Test
@@ -993,72 +1208,6 @@ class TransferHoldTest {
             engine.fake.queries shouldHaveSize 3
             engine.hold().retryAt shouldBe testScheduler.currentTime * 1_000_000 + 30_000_000_000L
             engine.fake.enqueues.shouldBeEmpty()
-        }
-
-    @Test
-    fun `a need that asks in the re-query's place after WorkManager couldn't be had keeps a re-query of its own`() =
-        engineTest(holds = true, gate = { HIDDEN }) { engine ->
-            // Given: a hidden process whose WorkManager isn't initialized yet, and a transfer that isn't persisted,
-            // whose query found WorkManager can't be had, so it asks again in 30 s
-            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
-            engine.submit(engine.machine(startsAttempt = false))
-            runCurrent()
-            engine.hold().retryAt shouldBe 30_000_000_000L
-
-            // When: 5 s later a bind, the next need, asks in its place, still before the app initializes WorkManager
-            advanceTimeBy(5_000)
-            engine.coordinator.bind(testContext())
-            runCurrent()
-
-            // Then: its own answer, that WorkManager can't be had, asks once more 30 s after it
-            engine.fake.queries shouldHaveSize 2
-            engine.hold().retryAt shouldBe 35_000_000_000L
-
-            // When: the app initializes WorkManager a second later, and the 30 s pass
-            advanceTimeBy(1_000)
-            engine.fake.unavailable = null
-            advanceTimeBy(29_000)
-            runCurrent()
-
-            // Then: asked again, it found no work, and enqueued the hold
-            engine.fake.queries shouldHaveSize 3
-            engine.enqueued() shouldBe listOf(REPLACE to true)
-        }
-
-    @Test
-    fun `a need during the re-query after WorkManager couldn't be had keeps a re-query of its own`() =
-        engineTest(holds = true, gate = { HIDDEN }) { engine ->
-            // Given: a hidden process whose WorkManager isn't initialized yet, a transfer that isn't persisted, and the
-            // re-query 30 s after its first query found WorkManager can't be had, its answer held in flight
-            engine.fake.unavailable = IllegalStateException("WorkManager is not initialized properly.")
-            engine.submit(engine.machine(startsAttempt = false))
-            runCurrent()
-            val answer = CompletableDeferred<Unit>()
-            engine.fake.queryGate = answer
-            advanceTimeBy(30_000)
-            runCurrent()
-            engine.hold().querying shouldBe true
-
-            // When: a bind, the next need, comes meanwhile, and the re-query's answer, that WorkManager can't be had,
-            // then arrives
-            engine.coordinator.bind(testContext())
-            runCurrent()
-            engine.fake.queryGate = null
-            answer.complete(Unit)
-            runCurrent()
-
-            // Then: that answer is the bind's too, so it asks once more 30 s on
-            engine.fake.queries shouldHaveSize 2
-            engine.hold().retryAt shouldBe 60_000_000_000L
-
-            // When: the app initializes WorkManager, and the 30 s pass
-            engine.fake.unavailable = null
-            advanceTimeBy(30_000)
-            runCurrent()
-
-            // Then: asked again, it found no work, and enqueued the hold
-            engine.fake.queries shouldHaveSize 3
-            engine.enqueued() shouldBe listOf(REPLACE to true)
         }
 
     @Test
@@ -1797,22 +1946,35 @@ class TransferHoldTest {
         }
 
     @Test
-    fun `a run whose reattach finds the store out of reach ends idle, which PR 31 makes a retry`() = engineTest(
+    fun `a run whose reattach finds the store out of reach retries at once, its work backing off`() = engineTest(
         store = RecordingTransferStore(failing = { it == "open" }),
-        holds = true
+        holds = true,
+        storeExists = { true }
     ) { engine ->
-        // Given: work WorkManager kept for a scope whose store can't be opened
-        engine.fake.work.enqueue(photos, REPLACE, expedited = false)
+        // Given: work WorkManager kept for a scope whose store file can't be opened
+        val work = engine.fake.work.enqueue(photos, REPLACE, expedited = false)
 
-        // When: WorkManager starts it, and 5 s pass with nothing runnable
+        // When: WorkManager starts it, and its reattach finds the store out of reach, with nothing runnable
         engine.fake.start()
         runCurrent()
-        engine.coordinator.snapshot().reattach.shouldBeInstanceOf<Reattach.OutOfReach>()
-        advanceTimeBy(5_000)
-        runCurrent()
 
-        // Then: it ended idle: §5.9's Retry for a store out of reach comes with recovery (PR 31)
-        engine.states() shouldBe listOf(SUCCEEDED)
+        // Then: §5.9's Retry, at once, not after the 5 s debounce: the run's transfers are in a store it can't read,
+        // so its work backs off 30 s, the coordinator leaving it to WorkManager until the hold rises again, and the
+        // next need reads the store again
+        engine.coordinator.snapshot().run {
+            reattach.shouldBeInstanceOf<Reattach.OutOfReach>()
+            hold.runs.shouldBeEmpty()
+            hold.mode shouldBe IDLE
+        }
+        engine.fake.work.infos(photos).single().run {
+            id shouldBe work.id
+            state shouldBe ENQUEUED
+            runAttemptCount shouldBe 1
+            nextRunInMs shouldBe 30_000L
+        }
+        engine.fake.enqueues.shouldBeEmpty()
+        engine.logger.messages shouldContain
+            (LogLevel.Debug to "Transfer coordinator ${photos.hash16} can't reach its store, so its hold run retries.")
     }
 
     @Test
