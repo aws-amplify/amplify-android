@@ -84,6 +84,7 @@ import com.amplifyframework.storage.s3.client.support.ScriptedMachine
 import com.amplifyframework.storage.s3.client.support.Submitted
 import com.amplifyframework.storage.s3.client.support.aborted
 import com.amplifyframework.storage.s3.client.support.abortedUploads
+import com.amplifyframework.storage.s3.client.support.abortsSent
 import com.amplifyframework.storage.s3.client.support.callsOf
 import com.amplifyframework.storage.s3.client.support.complete
 import com.amplifyframework.storage.s3.client.support.completed
@@ -667,8 +668,8 @@ class ReattachTest {
      * modification time, or with an encryption this version can't send, is saved failed, and its staged copy goes
      * after that write, as an ended upload's does (§5.15), so a death between the two leaves the failed record naming
      * the copy, never a copy no record names before the write. The memory route's record, which names no copy, fails
-     * too, and a file a transfer of a kind this version doesn't know names, and one no record names, are left to
-     * cleanup's sweep (PR 30).
+     * too. Cleanup's sweep, which a client's context starts, spares the staged files of the records failed here, a
+     * transfer's of a kind this version doesn't know among them, and deletes one no record names.
      *
      * - Given: those three uploadData records, each with its copy staged, the memory route's, and a record of an
      *   unknown kind naming a staged file; another file in the staging directory; and a store whose failed writes
@@ -676,9 +677,9 @@ class ReattachTest {
      * - When:
      *    - the bucket warms up, and the writes then go through
      * - Then:
-     *    - every file is there while the writes wait; then each record is saved failed at its next revision, and the
-     *      uploads are kept with the upload's texts, but not the unknown kind, which no list could show; the three
-     *      copies are gone, and the two other files are left; nothing is sent
+     *    - every file a record names is there while the writes wait, the other swept; then each record is saved
+     *      failed at its next revision, and the uploads are kept with the upload's texts, but not the unknown kind,
+     *      which no list could show; the three copies are gone, and the unknown kind's file is left; nothing is sent
      */
     @Test
     fun `an uploadData no machine can go on from is saved failed, then its staged copy deleted`() =
@@ -717,10 +718,10 @@ class ReattachTest {
             advanceUntilIdle()
 
             // Then
-            whileTheWritesWait shouldBe listOf(unknown, undated, encrypted, streamed, unnamed).map { it.name }.sorted()
+            whileTheWritesWait shouldBe listOf(unknown, undated, encrypted, streamed).map { it.name }.sorted()
             writtenWhileTheyWait.shouldBeEmpty()
             engine.store.writes shouldBe records.map { "upsert ${it.id.value} 4 failed" }
-            engine.stagedFiles() shouldBe listOf(streamed, unnamed).map { it.name }.sorted()
+            engine.stagedFiles() shouldBe listOf(streamed.name)
             val kept = engine.snapshot().undelivered
             kept.map { it.id } shouldBe records.dropLast(1).map { it.id }
             kept.map { it.outcome.failure().message } shouldBe List(4) {
@@ -732,18 +733,20 @@ class ReattachTest {
     /**
      * A load whose read of the staging directory threw carries no directory, so an unfinished uploadData naming its
      * copy, single-part or multipart, is one no machine can go on from: it is saved failed at its next revision and
-     * kept with the upload's texts, the multipart one's naming its abort, its upload ID kept for cleanup. Nothing is
-     * sent, no copy is deleted, since none can be located, and no pump locates the directory itself (checkEnd).
+     * kept with the upload's texts, the multipart one's naming its abort, its upload ID kept for cleanup, whose abort
+     * of it is the only request. No copy is deleted, since none can be located, and no pump locates the directory
+     * itself (checkEnd).
      *
      * - Given: an engine that keeps no files, so locating its scope's files throws; an uploadData saved in progress
-     *   naming its staged copy, and a multipart one as `mpu-1`, each copy of 100 bytes; a client registered
+     *   naming its staged copy, and a multipart one as `mpu-1`, each copy of 100 bytes; a client registered; and S3
+     *   failing the abort with a 403 no retry gets past
      * - When:
      *    - the bucket warms up
      * - Then:
      *    - the writer logs at debug that it couldn't read the staging directory, naming only the store and the error's
-     *      class, and nothing warns; each record is saved failed at revision 4 and kept once, the multipart one's
-     *      error saying its upload is to be aborted, its record keeping its upload ID; nothing is sent, and both
-     *      copies are still there
+     *      class, and only cleanup's failed abort warns; each record is saved failed at revision 4 and kept once, the
+     *      multipart one's error saying its upload is to be aborted, its record keeping its upload ID; S3 got only the
+     *      abort of `mpu-1`, and both copies are still there
      */
     @Test
     fun `an uploadData whose load couldn't read the staging directory is saved failed`() = engineTest { engine ->
@@ -759,6 +762,7 @@ class ReattachTest {
         )
         engine.store.seed(*records.toTypedArray())
         engine.register(engine.context)
+        engine.transport.script(ABORT, throwing(s3Failure(403, "InvalidAccessKeyId")))
 
         // When
         engine.coordinator.warmStart()
@@ -768,7 +772,10 @@ class ReattachTest {
         val unread = "The writer of store ${photos.hash16} could not read its staging directory, on " +
             "${IllegalStateException::class.java.name}."
         engine.logger.messages shouldContain (LogLevel.Debug to unread)
-        engine.logger.messages.filter { (level, _) -> level == LogLevel.Warn }.shouldBeEmpty()
+        engine.logger.messages.filter { (level, _) -> level == LogLevel.Warn }.map { it.second } shouldBe listOf(
+            "Transfer coordinator ${photos.hash16} could not abort multipart upload mpu-1, whose parts S3 keeps " +
+                "until a later cleanup aborts it, for at most 7 days, or the bucket's lifecycle rule removes them."
+        )
         engine.store.writes shouldBe listOf("upsert a-data 4 failed", "upsert b-data 4 failed")
         engine.store.stored.map { it.record.status to it.record.uploadId } shouldBe
             listOf(TransferStatus.FAILED to null, TransferStatus.FAILED to "mpu-1")
@@ -779,7 +786,7 @@ class ReattachTest {
             "The upload saved in the transfer store could not be resumed, so it was stopped, and its multipart " +
                 "upload is to be aborted."
         )
-        engine.transport.calls.shouldBeEmpty()
+        engine.transport.abortsSent shouldBe listOf("mpu-1")
         copies.forEach { it.exists().shouldBeTrue() }
     }
 
@@ -789,7 +796,7 @@ class ReattachTest {
      * status and code, and a cancelled download's cancel. A failed multipart upload whose result was delivered only
      * waits for its abort, which cleanup sends, and a completed download without its local file holds no result: both
      * stay in the store alone (Swift's testAFinishedRecordNoHandleGotIsListedOnceThenDeleted,
-     * testAFailedRecordIsListedWithTheErrorItSaved, testADeliveredRecordThatOnlyAwaitsItsAbortIsLeftAlone and
+     * testAFailedRecordIsListedWithTheErrorItSaved, testADeliveredRecordThatOnlyAwaitsItsAbortIsLeftToCleanup and
      * testAFinishedDownloadRecordIsListedOnceWithItsFile, up to the hand-out).
      *
      * - Given: those six records
@@ -955,7 +962,8 @@ class ReattachTest {
      * - Then:
      *    - one write, failed at revision 4 with the upload ID and the error, undelivered, so it owes its abort, and
      *      dated from this launch; it is kept once, so dated, failed with `AmplifyS3TransferException`'s multipart text
-     *      and no cause; nothing is sent
+     *      and no cause; the only request is cleanup's abort of `mpu-1`, which S3 fails here with a 403 not retried, so the record
+     *      keeps its upload ID
      */
     @Test
     fun `a record no machine can go on from is saved failed and kept once, its abort owed`() = engineTest { engine ->
@@ -963,6 +971,7 @@ class ReattachTest {
         val saved = savedUpload(source(), status = StoredStatus.of("uploading")).copy(uploadId = "mpu-1")
         engine.store.seed(saved)
         engine.register(engine.context)
+        engine.transport.script(ABORT, throwing(s3Failure(403, "InvalidAccessKeyId")))
         engine.clock.wallOffsetMs = 8L * 24 * 60 * 60 * 1000
         val launchedAt = engine.clock.wallNow()
 
@@ -990,7 +999,7 @@ class ReattachTest {
         error.cause.shouldBeNull()
         kept.final shouldBe S3TransferProgress(0, 100, S3TransferState.FAILED)
         engine.store.log.count { it == "load" } shouldBe 1
-        engine.transport.calls.shouldBeEmpty()
+        engine.transport.abortsSent shouldBe listOf("mpu-1")
     }
 
     /**

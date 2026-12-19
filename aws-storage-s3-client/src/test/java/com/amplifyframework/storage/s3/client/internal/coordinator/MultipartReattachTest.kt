@@ -61,6 +61,7 @@ import com.amplifyframework.storage.s3.client.support.SAVED_UPLOAD_KEY
 import com.amplifyframework.storage.s3.client.support.abort
 import com.amplifyframework.storage.s3.client.support.aborted
 import com.amplifyframework.storage.s3.client.support.abortedUploads
+import com.amplifyframework.storage.s3.client.support.abortsSent
 import com.amplifyframework.storage.s3.client.support.callsOf
 import com.amplifyframework.storage.s3.client.support.complete
 import com.amplifyframework.storage.s3.client.support.completed
@@ -1301,7 +1302,7 @@ class MultipartReattachTest {
      *    - a client registers and the bucket warms up
      * - Then:
      *    - it is saved failed at revision 6 with the upload ID, undelivered; it is kept, failed with the multipart
-     *      text; nothing is sent
+     *      text; the only request is cleanup's abort of `mpu-1`, which S3 fails with a 403 not retried
      */
     @Test
     fun `a multipart record whose part size the plan wouldn't keep is saved failed and kept once`() =
@@ -1314,6 +1315,7 @@ class MultipartReattachTest {
                 savedPart(2, "\"etag-2\"", size = partSize)
             )
             engine.register(engine.context)
+            engine.transport.script(ABORT, throwing(s3Failure(403, "InvalidAccessKeyId")))
 
             // When
             engine.coordinator.warmStart()
@@ -1329,7 +1331,7 @@ class MultipartReattachTest {
             kept.outcome.error().shouldBeInstanceOf<AmplifyS3TransferException>().message shouldBe
                 "The upload saved in the transfer store could not be resumed, so it was stopped, and its multipart " +
                 "upload is to be aborted."
-            engine.transport.calls.shouldBeEmpty()
+            engine.transport.abortsSent shouldBe listOf("mpu-1")
         }
 
     private companion object {

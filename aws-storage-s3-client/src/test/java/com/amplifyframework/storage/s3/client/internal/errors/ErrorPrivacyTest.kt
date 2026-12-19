@@ -72,6 +72,7 @@ import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
 import com.amplifyframework.storage.s3.client.internal.coordinator.perform
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptTag
+import com.amplifyframework.storage.s3.client.internal.machines.DownloadDestination
 import com.amplifyframework.storage.s3.client.internal.machines.DownloadErrors
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
 import com.amplifyframework.storage.s3.client.internal.machines.MultipartUpload
@@ -144,6 +145,7 @@ import com.amplifyframework.storage.s3.client.support.TestDriver
 import com.amplifyframework.storage.s3.client.support.TestTransferMachine
 import com.amplifyframework.storage.s3.client.support.answer
 import com.amplifyframework.storage.s3.client.support.asThrown
+import com.amplifyframework.storage.s3.client.support.days
 import com.amplifyframework.storage.s3.client.support.failed
 import com.amplifyframework.storage.s3.client.support.finishedError
 import com.amplifyframework.storage.s3.client.support.give
@@ -1696,6 +1698,18 @@ class ErrorPrivacyTest {
         Source("a failed upload saved without its error", null, cause = Cause.NONE, given = { saved }) {
             reattachFailure(savedRecord(TransferKind.UPLOAD_FILE, TransferStatus.FAILED))
         },
+        // Startup cleanup (§5.18): what such a record ends with when it had not run for 7 days, as a listing hands it
+        // out.
+        Source("an upload that had not run for 7 days, as a list hands it out", null, cause = Cause.NONE, given = {
+            saved
+        }) {
+            reattachFailure(staleRecord(TransferKind.UPLOAD_FILE))
+        },
+        Source("a download that had not run for 7 days, as a list hands it out", null, cause = Cause.NONE, given = {
+            saved
+        }) {
+            reattachFailure(staleRecord(TransferKind.DOWNLOAD_FILE))
+        },
         // listTransfers (PR 29): a store before the device's first unlock, or one whose open fails naming a path;
         // WorkManager that can't be had; and a bug in a listing; each with a persisted transfer of the private key,
         // which the call would list, but for WorkManager's, whose refusal refuses that transfer too.
@@ -1745,13 +1759,25 @@ class ErrorPrivacyTest {
         localPath = File(localPath, "saved.jpg")
     )
 
+    // A record of [kind] an earlier process saved running, with what its machine needs, last written 8 days ago,
+    // which reattach rebuilds and startup cleanup then fails as stale.
+    private fun staleRecord(kind: TransferKind): TransferRecord {
+        val record = savedRecord(kind, TransferStatus.IN_PROGRESS).copy(updatedAtMs = EPOCH_MS - days(8))
+        return if (kind == TransferKind.DOWNLOAD_FILE) {
+            record.copy(partialName = DownloadDestination.partialName(checkNotNull(record.localPath), record.id))
+        } else {
+            record.copy(sourceSize = 10, sourceMtimeNs = 1, sourceCtimeNs = 1, sourceInode = 1, sourceDevice = 1)
+        }
+    }
+
     // What reattach ends [record] with, which an earlier process saved: the result a listing on an engine of its own
     // hands out once its store loads, which a record of a kind this version knows must be listed with; or, for a kind
-    // it doesn't know, which no list shows, the error its failed record keeps for a later version. The engine stops
-    // afterwards, and its end is checked.
+    // it doesn't know, which no list shows, the error its failed record keeps for a later version. Startup cleanup's
+    // abort of a multipart upload clears. The engine stops afterwards, and its end is checked.
     private suspend fun reattachFailure(record: TransferRecord): AmplifyS3Exception {
         val scheduler = TestCoroutineScheduler()
         val engine = EngineHarness(scheduler, RecordingTransferStore().apply { seed(record) })
+        if (record.uploadId != null) engine.transport.script(ABORT, returning(Unit))
         val listing = CoroutineScope(engine.dispatcher).async {
             val listed = engine.coordinator.listTransfers(engine.context).shouldBeSuccess().data
             if (record.kind !is TransferKind) {

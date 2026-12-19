@@ -60,6 +60,7 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
+import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.StagingSource
 import com.amplifyframework.storage.s3.client.internal.transport.stagedFileName
@@ -164,6 +165,12 @@ import kotlinx.coroutines.selects.select
  *   process's are kept with their final snapshots in place of their machines, holding neither a user nor a context;
  *   past 1,000 kept in all, one no result() call can take waits in the store alone, once its abort, if any, has ended.
  *   A store out of reach fails the call; a refused one lists this process's transfers.
+ * - **Startup cleanup (§5.18).** As its store's records are applied, what had not run for 7 days fails rather than
+ *   being rebuilt; once a client's context is available, it settles the rest of what earlier launches left, and again
+ *   every 24 h of process life while the store has records ([StartupCleanup]). At most [StartupCleanup.ABORT_LIMIT]
+ *   aborts are in flight, a transfer's own and the cleanup's alike; each of the cleanup's holds a user of its context
+ *   from its queueing until its last try is answered, so one whose client closed or was collected before its launch
+ *   is still sent with it, as in Swift.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
@@ -213,7 +220,8 @@ internal class TransferCoordinator(
         CoroutineScope(SupervisorJob() + writerLane + CoroutineName("amplify-s3-$hash16-writer") + lost)
     private val releases = environment.releaseQueues()
 
-    // Read only off the pump, by the staging effect and the store's load: the first read creates the app's directory.
+    // Read only off the pump, by the staging effect, the store's load, the cleanup's listing and sweep, and the
+    // writer's delete of a stale record's copy: the first read creates the app's directory.
     private val stagingDirectory: () -> File = { environment.locations(scope).stagingDirectory }
     private val writer = StoreWriter(
         store = environment.stores(scope, writerLane),
@@ -222,7 +230,8 @@ internal class TransferCoordinator(
         logger = logger,
         acknowledge = { inbox.trySend(CoordinatorInput.Persisted(it)) },
         loaded = { epoch, result -> inbox.trySend(CoordinatorInput.Loaded(epoch, result)) },
-        stagingDirectory = stagingDirectory
+        stagingDirectory = stagingDirectory,
+        reread = { run, result -> inbox.trySend(CoordinatorInput.CleanupRead(run, result)) }
     )
 
     // The pump's state, which only the pump reads or writes.
@@ -231,11 +240,14 @@ internal class TransferCoordinator(
     private val bound = mutableListOf<WeakReference<ServiceContext>>()
     private val barriers = ArrayDeque<PendingBarrier>()
 
-    // Each upload ID's abort until it clears or the policy fails it: sent, waiting for the gate or backing off (T4).
+    // Each upload ID's abort until it clears or the policy fails it: sent, parked, or backing off (T4).
     private val aborts = HashMap<String, AbortRun>()
 
     // Unbound rebuilt uploads' aborts, which wait for a context past their end (Swift's ContextWait.outlivesTransfer).
     private val abortsAwaitingContext = LinkedHashMap<String, AbortRequest>()
+
+    // The abort effects running, which at most ABORT_LIMIT may be, a transfer's own and the cleanup's alike (§5.18).
+    private var abortsRunning = 0
     private var reattach: Reattach = Reattach.Idle
 
     // Finished transfers no handle got, of earlier launches or failed by reattach, kept for listTransfers.
@@ -270,8 +282,8 @@ internal class TransferCoordinator(
     // The slot being granted, until its attempt starts in the grant's step, or it lapses.
     private var grant: PendingGrant? = null
 
-    // Aborts waiting for the gate, each run with the user it holds; whether a transfer's control request or an abort
-    // waits for it.
+    // Aborts waiting for the gate or a free place, each run with the user it holds; whether a transfer's control
+    // request waits for the gate.
     private val parkedAborts = ArrayDeque<AbortRun>()
     private var hasParked = false
 
@@ -319,6 +331,11 @@ internal class TransferCoordinator(
     private val offers = HashMap<Long, List<TransferId>>()
     private val untaken = LinkedHashSet<TransferId>()
     private var loggedRefusedList = false
+
+    // Startup cleanup (§5.18), its next run's deadline, and the number of its last re-run's read.
+    private val cleanup = StartupCleanup(CleanupHost())
+    private var cleanupAt: Long? = null
+    private var cleanupRun = 0
 
     init {
         pumpScope.launch {
@@ -450,8 +467,9 @@ internal class TransferCoordinator(
     }
 
     /**
-     * Stops for good: no more inputs, effects cancelled, queued writes and pending deletes done, the store closed, and
-     * every hold run let go to retry, attached or with its attach still queued.
+     * Stops for good: no more inputs, effects cancelled, queued writes and pending deletes done, the store closed,
+     * every hold run let go to retry, attached or with its attach still queued, and the users of the cleanup's queued
+     * aborts given back.
      */
     suspend fun shutdown() {
         inbox.close()
@@ -459,6 +477,7 @@ internal class TransferCoordinator(
         // The pump has ended, so its state is this coroutine's to read.
         hold.abandon()
         attaching.forEach { it.outcome.complete(HoldOutcome.RETRY) }
+        cleanup.releaseQueued()
         writer.close()
     }
 
@@ -474,9 +493,14 @@ internal class TransferCoordinator(
         writer.halt()
     }
 
-    /** Once [halt]ed: returns when the pump, the effects and the writer have ended and the store let go of its file. */
+    /**
+     * Once [halt]ed: returns when the pump, the effects and the writer have ended and the store let go of its file, the
+     * cleanup's queued aborts having given back their users.
+     */
     suspend fun awaitHalt() {
         pumpScope.coroutineContext.job.join()
+        // The pump has ended, so its state is this coroutine's to read.
+        cleanup.releaseQueued()
         writer.awaitHalt()
     }
 
@@ -491,8 +515,8 @@ internal class TransferCoordinator(
         // A tick's, a load's, a bind's and a list's steps each guard their own transfer; the hold's inputs fail
         // transfers only through guarded steps.
         is CoordinatorInput.Submit, is CoordinatorInput.Bind, CoordinatorInput.WarmStart, is CoordinatorInput.Loaded,
-        is CoordinatorInput.ListTransfers, is CoordinatorInput.ListSettled, is CoordinatorInput.Tick,
-        is CoordinatorInput.Grant, is CoordinatorInput.Network, is CoordinatorInput.Barrier,
+        is CoordinatorInput.CleanupRead, is CoordinatorInput.ListTransfers, is CoordinatorInput.ListSettled,
+        is CoordinatorInput.Tick, is CoordinatorInput.Grant, is CoordinatorInput.Network, is CoordinatorInput.Barrier,
         is CoordinatorInput.Snapshot, is CoordinatorInput.HoldAttached, is CoordinatorInput.HoldDetached,
         is CoordinatorInput.WorkOp -> null
     }
@@ -506,10 +530,17 @@ internal class TransferCoordinator(
                 // A bind's defect is no fault of the transfer just taken in.
                 current = null
                 bindRebuilt()
+                // The cleanup's work is no transfer's, so a defect in it fails none.
+                current = null
+                startCleanupIfDue()
             }
             is CoordinatorInput.Bind -> bindClient(input.context)
             CoordinatorInput.WarmStart -> warmStarted()
             is CoordinatorInput.Loaded -> loaded(input.epoch, input.result)
+            is CoordinatorInput.CleanupRead -> if (input.run == cleanupRun) {
+                cleanup.read(input.result)
+                startCleanupIfDue()
+            }
             is CoordinatorInput.ListTransfers -> listRequested(input)
             is CoordinatorInput.ListSettled -> listSettled(input.token, input.taken)
             is CoordinatorInput.Command -> commanded(input.id, input.command)
@@ -563,6 +594,7 @@ internal class TransferCoordinator(
         answerStageSkips()
         if (gate.isOpen) {
             launchParked()
+            launchAborts()
             grantSlots()
         }
         keepReleasePoll()
@@ -588,9 +620,11 @@ internal class TransferCoordinator(
     // binds something is a runnable transition: a context new here, or a rebuilt transfer that can run once bound,
     // whose bind raises its own. One bound already binds nothing, so it leaves the app's cancel of the hold work
     // standing (D53), unless the load a list needs then binds a rebuilt transfer that can run.
+    // A due cleanup starts then, before a list hands anything out, so a stale result goes rather than being listed.
     private fun bindClient(context: ServiceContext) {
         if (bindNow(context)) hold.transition()
         bindRebuilt()
+        startCleanupIfDue()
     }
 
     private fun commanded(id: TransferId, command: TransferCommand) {
@@ -1124,6 +1158,12 @@ internal class TransferCoordinator(
                 }
                 // The scheduler logs a WorkManager it can't have; the next need asks again.
                 is EffectRequest.ProbeWorkManager -> probed(outcome)
+                // A check or a listing that failed found nothing.
+                is EffectRequest.CheckSources ->
+                    cleanup.sourcesChecked((outcome as? EffectOutcome.SourcesChecked)?.failures.orEmpty())
+                is EffectRequest.ListStaging ->
+                    cleanup.stagingListed((outcome as? EffectOutcome.StagingListed)?.names.orEmpty())
+                is EffectRequest.DeleteStaged -> cleanup.swept(outcome as? EffectOutcome.Swept)
                 else -> transferEffectEnded(id, effect, outcome)
             }
         } finally {
@@ -1219,7 +1259,10 @@ internal class TransferCoordinator(
         // Deleted or not, the file is gone or can't be deleted: either way the record may go.
         is EffectRequest.DeleteFile -> TransferEvent.PartialDeleted(request.file)
         is EffectRequest.Attempt, is EffectRequest.Abort, is EffectRequest.HoldQuery,
-        is EffectRequest.ProbeWorkManager -> error("Attempts, aborts and the hold's effects are routed apart.")
+        is EffectRequest.ProbeWorkManager, is EffectRequest.CheckSources, is EffectRequest.ListStaging,
+        is EffectRequest.DeleteStaged -> error(
+            "Attempts, aborts, the hold's and the cleanup's effects are routed apart."
+        )
     }
 
     private fun failure(outcome: EffectOutcome) = when (outcome) {
@@ -1254,10 +1297,13 @@ internal class TransferCoordinator(
             updatedAtMs = clock.wallNow(),
             delivered = false
         )
+        val first = entry.record == null
         if (enqueue(entry, StoreWriter.Write.Upsert(written))) {
             entry.revision = written.revision
             entry.record = written
             if (confirm) entry.unacknowledgedWrite?.let { entry.confirmations[it] = reason }
+            // The store has a record again: the cleanup's next run is due in 24 h, if none is (§5.18).
+            if (first && cleanup.isDone) armCleanup()
         }
     }
 
@@ -1534,14 +1580,35 @@ internal class TransferCoordinator(
         sendAbort(run)
     }
 
-    // A request like any other: it waits while the gate is closed (G1).
+    // A request like any other: it waits while the gate is closed (G1) or ABORT_LIMIT aborts run (§5.18).
     private fun sendAbort(run: AbortRun) {
-        if (gate.isOpen) {
-            launchAbort(run)
-        } else {
-            parkedAborts.addLast(run)
-            hasParked = true
+        parkedAborts.addLast(run)
+        launchAborts()
+    }
+
+    // At most ABORT_LIMIT at once, none while the gate is closed: the parked runs first, transfers' own and those sent
+    // again, then the cleanup's, each in the order asked.
+    private fun launchAborts() {
+        if (!gate.isOpen) return
+        while (abortsRunning < StartupCleanup.ABORT_LIMIT) {
+            launchAbort(parkedAborts.removeFirstOrNull() ?: cleanupAbort() ?: return)
         }
+    }
+
+    // The cleanup's next abort, a run like a transfer's own on its own budget, holding the user of its context it took
+    // as it was queued: one whose client closed or was collected since is sent with it, as in Swift (§5.16).
+    private fun cleanupAbort(): AbortRun? {
+        val next = cleanup.nextAbort(aborts.keys + abortsAwaitingContext.keys) ?: return null
+        val uploadId = next.request.uploadId
+        val run = try {
+            AbortRun(EffectRequest.Abort(next.request, environment.transports(next.context)), next.context, gate)
+        } catch (e: Throwable) {
+            next.context.release()
+            cleanup.dropAbort(uploadId)
+            throw e
+        }
+        aborts[uploadId] = run
+        return run
     }
 
     // Sent under the gate it then keeps for its countability (G2), with a user of its own, which effectEnded gives
@@ -1550,6 +1617,7 @@ internal class TransferCoordinator(
         run.start = gate
         run.user.retain()
         launch(null, run.effect, io, user = run.user)
+        abortsRunning += 1
     }
 
     // S3's not found (NoSuchUpload, NoSuchBucket, a bare 404) clears it too, as in Swift. Another failure is sent again
@@ -1558,23 +1626,31 @@ internal class TransferCoordinator(
     // leaves the upload ID for a later launch's cleanup. Either warns once with the upload ID, neither a key nor a
     // path.
     private fun abortEnded(request: AbortRequest, outcome: EffectOutcome) {
+        // Its place goes to the next parked abort at this input's settle.
+        abortsRunning -= 1
         val run = aborts[request.uploadId]
         val failure = (outcome as? EffectOutcome.AbortFailed)?.error
         val answer = AbortAnswer.of(outcome)
         if (answer != AbortAnswer.CLEARED && run != null && failure != null && retried(run, failure)) return
         // Done: the run gives back its user, before effectEnded gives back its try's.
         aborts.remove(request.uploadId)?.user?.release()
+        // One the cleanup's records wait for warns once, in the cleanup's words, which say what became of them.
+        val cleanups = cleanup.waitsFor(request.uploadId)
         when (answer) {
             AbortAnswer.CLEARED -> logger.debug { "Transfer coordinator $hash16 aborted a multipart upload." }
-            AbortAnswer.REFUSED -> logger.warn {
-                "Transfer coordinator $hash16 was refused the abort of multipart upload ${request.uploadId} " +
-                    "(AccessDenied): the credentials need s3:AbortMultipartUpload. No record keeps the upload; its " +
-                    "parts stay until the bucket's lifecycle rule removes them."
+            AbortAnswer.REFUSED -> if (!cleanups) {
+                logger.warn {
+                    "Transfer coordinator $hash16 was refused the abort of multipart upload ${request.uploadId} " +
+                        "(AccessDenied): the credentials need s3:AbortMultipartUpload. No record keeps the upload; " +
+                        "its parts stay until the bucket's lifecycle rule removes them."
+                }
             }
-            AbortAnswer.FAILED -> logger.warn {
-                "Transfer coordinator $hash16 could not abort multipart upload ${request.uploadId}, whose parts S3 " +
-                    "keeps until a later launch aborts it, if its record was saved, for at most $STALE_DAYS days, or " +
-                    "the bucket's lifecycle rule removes them."
+            AbortAnswer.FAILED -> if (!cleanups) {
+                logger.warn {
+                    "Transfer coordinator $hash16 could not abort multipart upload ${request.uploadId}, whose parts " +
+                        "S3 keeps until a later launch aborts it, if its record was saved, for at most " +
+                        "${StartupCleanup.STALE_DAYS} days, or the bucket's lifecycle rule removes them."
+                }
             }
         }
         val waiting = entries.values.filter { it.abort == AbortState.Pending(request.uploadId) }
@@ -1586,6 +1662,8 @@ internal class TransferCoordinator(
                 if (entries[entry.id] === entry && (entry.deliveredToHandle || entry.resultKept)) capKept(entry)
             }
         }
+        // Whoever asked for it, the cleanup's records of the upload settle by its answer.
+        cleanup.abortEnded(request.uploadId, answer)
     }
 
     // Whether the policy sends [run] again after [failure]: at once, or once its backoff ends, which the wake serves;
@@ -1613,11 +1691,11 @@ internal class TransferCoordinator(
         reattach = Reattach.Loading(epoch)
     }
 
-    // Load [epoch]'s records, which reattach applies (§5.17), and then the stagings that waited for the load go on, on
-    // a store that holds its file, and else keep their bytes in memory (G9), also once applying the records threw;
-    // settle() then answers the listTransfers calls that waited for the load. A store that keeps its records in memory
-    // has none of earlier launches; one out of reach is read again at the next need, sparing the transfers taken in
-    // until then.
+    // Load [epoch]'s records, which reattach applies (§5.17) and startup cleanup then prepares from (§5.18), and then
+    // the stagings that waited for the load go on, on a store that holds its file, and else keep their bytes in memory
+    // (G9), also once applying the records threw; settle() then answers the listTransfers calls that waited for the
+    // load. A store that keeps its records in memory has none of earlier launches, and none to clean up; one out of
+    // reach is read again at the next need, sparing the transfers taken in until then.
     private fun loaded(epoch: Int, result: LoadResult) {
         if (reattach != Reattach.Loading(epoch)) return
         try {
@@ -1637,28 +1715,80 @@ internal class TransferCoordinator(
         } finally {
             resolvePendingStages()
         }
+        if (result is LoadResult.Records) startCleanupIfDue()
+    }
+
+    // The cleanup starts once a client's context is available: bound here first, then registered (§5.10). The start
+    // holds a user of it, so each abort it queues takes one of its own though the client closes meanwhile.
+    private fun startCleanupIfDue() {
+        if (!cleanup.isDue) return
+        val context = takeUser(ArrayDeque(availableContexts())) ?: return
+        try {
+            cleanup.startIfDue(context)
+        } finally {
+            context.release()
+        }
+    }
+
+    // The cleanup's next run, 24 h from now unless one is due already; never for a test engine without an interval.
+    private fun armCleanup() {
+        val interval = environment.cleanupInterval ?: return
+        if (cleanupAt == null) cleanupAt = clock.now().plusSaturating(interval).also(::note)
+    }
+
+    // Every 24 h of process life (§5.18): this process's results no one took for 7 days go, and the store is read
+    // again, in order with the writes, for the rest. The deadline is armed only once a run has ended.
+    private fun rerunCleanup() {
+        if (!cleanup.rerun()) return
+        forgetStaleResults()
+        writer.read(++cleanupRun)
+    }
+
+    // Its results no result() call or list took, kept for a list (D35), last written more than 7 days ago: their
+    // records go in one write, and the coordinator forgets them, each freeing its place under UNDELIVERED_LIMIT. One
+    // that still owes an abort stays, as its record does, for a later launch's cleanup.
+    private fun forgetStaleResults() {
+        val now = clock.wallNow()
+        val stale = untaken.mapNotNull { entries[it] }.filter { entry ->
+            val record = entry.record
+            record != null && !record.owesAbort && StartupCleanup.isStale(record, now)
+        }
+        if (stale.isEmpty()) return
+        stale.forEach(::removeEntry)
+        enqueue(stale.first().id, StoreWriter.Write.DeleteAll(stale.map { it.id }))
+        logger.debug {
+            "Transfer coordinator $hash16 forgot ${stale.size} results no list or result() had for more than " +
+                "${StartupCleanup.STALE_DAYS} days."
+        }
     }
 
     // Applies a load's records, oldest first (§5.17 step 3). Each record no transfer here has, and none taken in
     // before the load: an unfinished one is rebuilt into its machine, an uploadData's of its copy in
-    // [stagingDirectory], or failed if none can go on from it; a finished one no handle got is kept for listTransfers,
-    // up to the limit this process's untaken results count toward too, the rest left in the store, as a delivered one
-    // that only owes its abort is, for cleanup, and one of a kind this version doesn't know, which no list shows. The
-    // rebuilt ones then take a client's context, if one is available.
+    // [stagingDirectory], or failed if none can go on from it or, rebuilt, it had not run for 7 days (§5.18); a
+    // finished one no handle got is kept for listTransfers, up to the limit this process's untaken results count
+    // toward too, the rest left in the store, as a delivered one that only owes its abort and a stale one are, for
+    // cleanup, and one of a kind this version doesn't know, which no list shows. Cleanup then prepares from what it
+    // left, and the rebuilt ones take a client's context, if one is available.
     private fun reattachRecords(stored: List<StoredTransfer>, stagingDirectory: File?) {
         val takenIn = takenInBeforeLoad.toSet()
         takenInBeforeLoad.clear()
+        val now = clock.wallNow()
         var rebuilt = 0
         var kept = 0
         var failed = 0
         var skipped = 0
         var left = 0
+        // What cleanup prepares from: the uploads rebuilt, and each record failed, as its failed copy.
+        val rebuiltIds = HashSet<TransferId>()
+        val failedCopies = HashMap<TransferId, TransferRecord>()
+        val stale = HashSet<TransferId>()
         stored.forEach { transfer ->
             val record = transfer.record
             val id = record.id
             if (id in takenIn || id in entries || id in awaitingWorkManager || id in undelivered) return@forEach
             if (record.isTerminal) {
-                if (record.delivered) return@forEach
+                // A stale one takes no place under the limit: cleanup removes it before any list (Swift's c61d1e697).
+                if (record.delivered || StartupCleanup.isStale(record, now)) return@forEach
                 if (keptForList() >= UNDELIVERED_LIMIT) {
                     left += 1
                     return@forEach
@@ -1682,11 +1812,26 @@ internal class TransferCoordinator(
                 )
                 if (machine == null) {
                     failed += 1
-                    if (!failUnrebuilt(record, stagingDirectory) && record.kind is TransferKind) left += 1
-                } else {
-                    takeIn(record, machine)
-                    rebuilt += 1
+                    failedCopies[id] = failUnrebuilt(record, stagingDirectory)
+                    if (id !in undelivered && record.kind is TransferKind) left += 1
+                    return@guarded
                 }
+                // Failed rather than restarted, as Swift's link fails it, and kept as a later process would load it.
+                val staleCopy = cleanup.failIfStale(record)
+                if (staleCopy != null) {
+                    failedCopies[id] = staleCopy
+                    stale += id
+                    if (keptForList() < UNDELIVERED_LIMIT) {
+                        UndeliveredTransfer.loaded(staleCopy, ++lastSequence)?.let { undelivered[id] = it }
+                        kept += 1
+                    } else {
+                        left += 1
+                    }
+                    return@guarded
+                }
+                takeIn(record, machine)
+                rebuiltIds += id
+                rebuilt += 1
             }
         }
         logger.debug {
@@ -1694,6 +1839,8 @@ internal class TransferCoordinator(
                 "finished ones for a list, failed $failed it can't resume and skipped $skipped with no result to " +
                 "list; it left $left finished ones in its store, past the $UNDELIVERED_LIMIT it keeps."
         }
+        // Cleanup sees each record failed here as its failed copy, whose abort it sends (Swift's 4b3d41364).
+        cleanup.prepare(stored.map { failedCopies[it.record.id] ?: it.record }, rebuiltIds, stale, failedCopies.keys)
         bindRebuilt()
         val waiting = unbound.count { id -> entries[id]?.let { wantsContext(it) } == true }
         if (waiting > 0) {
@@ -1729,8 +1876,8 @@ internal class TransferCoordinator(
     // then it is saved failed and undelivered at its next revision, dated now, its upload ID kept for cleanup's abort,
     // and only then an uploadData's staged copy goes, as an ended upload's does (§5.15). It is kept for listTransfers
     // unless the limit is reached, or its kind is one this version doesn't know, which no list shows, as Swift's store
-    // drops such a row at its read; returns whether it is kept.
-    private fun failUnrebuilt(record: TransferRecord, stagingDirectory: File?): Boolean {
+    // drops such a row at its read; returns the failed record.
+    private fun failUnrebuilt(record: TransferRecord, stagingDirectory: File?): TransferRecord {
         val error = ReattachErrors.cannotResume(record)
         val failed = record.copy(
             revision = record.revision + 1,
@@ -1743,10 +1890,11 @@ internal class TransferCoordinator(
         enqueue(record.id, StoreWriter.Write.Upsert(failed))
         record.stagedCopy(stagingDirectory)?.let { writer.deleteFiles(record.id, listOf(it)) }
         logger.debug { "Transfer coordinator $hash16 failed saved transfer ${record.id.value}: it can't resume it." }
-        if (record.kind !is TransferKind || keptForList() >= UNDELIVERED_LIMIT) return false
-        undelivered[record.id] =
-            UndeliveredTransfer(failed, Result.Failure(error), failed.finalProgress, ++lastSequence)
-        return true
+        if (record.kind is TransferKind && keptForList() < UNDELIVERED_LIMIT) {
+            undelivered[record.id] =
+                UndeliveredTransfer(failed, Result.Failure(error), failed.finalProgress, ++lastSequence)
+        }
+        return failed
     }
 
     // The partial file a download's [record] names beside its local file, if it names both.
@@ -1929,11 +2077,14 @@ internal class TransferCoordinator(
                 }
             }
         }
-        // An abort whose backoff is over goes again, or waits for the gate.
+        // An abort whose backoff is over goes again, or waits for the gate or a free place.
         aborts.values.filter { run -> run.dueAt?.let { it <= now } == true }.forEach { run ->
             run.dueAt = null
             sendAbort(run)
         }
+        // Taken now, run last: a defect in the cleanup costs no other deadline the tick notes.
+        val rerun = cleanupAt?.let { it <= now } == true
+        if (rerun) cleanupAt = null
         // settle() polls after this input, and arms the next poll.
         if (releasePollAt?.let { it <= now } == true) releasePollAt = null
         if (blockCutAt?.let { it <= now } == true) {
@@ -1952,6 +2103,8 @@ internal class TransferCoordinator(
         note(importancePollAt)
         // A cut still to come, which a tick for an earlier deadline took the wake from.
         note(blockCutAt)
+        note(cleanupAt)
+        if (rerun) rerunCleanup()
     }
 
     // The gate as an input leaves it (§5.8): a block of the network is timed, and each transfer with an attempt in
@@ -2005,8 +2158,8 @@ internal class TransferCoordinator(
         }
     }
 
-    // What waited for the gate, now that it is open: each transfer's control requests, in submission order, then aborts.
-    // Each such transfer is shown as its machine shows it again.
+    // What waited for the gate, now that it is open: each transfer's control requests, in submission order; aborts
+    // follow, as the cap allows. Each such transfer is shown as its machine shows it again.
     private fun launchParked() {
         if (!hasParked) return
         hasParked = false
@@ -2019,7 +2172,6 @@ internal class TransferCoordinator(
                 countRunnable(entry)
             }
         }
-        while (true) launchAbort(parkedAborts.removeFirstOrNull() ?: break)
     }
 
     // Each free slot to the transfer that wants one and holds fewest, then the earliest submitted (D45). A grant its
@@ -2082,9 +2234,10 @@ internal class TransferCoordinator(
         }
     }
 
-    // A slot want, or a request or an abort parked behind the gate.
+    // A slot want, or a request or an abort parked behind the gate, the cleanup's included.
     private fun hasParkedWork(): Boolean = slotWanters.isNotEmpty() ||
         parkedAborts.isNotEmpty() ||
+        cleanup.hasQueuedAborts ||
         (hasParked && entries.values.any { it.parked.isNotEmpty() })
 
     // §5.9's predicate, policy EAGER: some persisted transfer is runnable, or some other is while the process is known
@@ -2100,6 +2253,73 @@ internal class TransferCoordinator(
         val persisted = persistedRunnable > 0 && reattach !is Reattach.Loading
         val grant = gate.grant
         return persisted || (unpersistedRunnable > 0 && grant.known && !grant.visible)
+    }
+
+    // What startup cleanup asks of the coordinator, on the pump.
+    private inner class CleanupHost : StartupCleanup.Host {
+        override val scope: ScopeKey
+            get() = this@TransferCoordinator.scope
+
+        override val logger: Logger
+            get() = this@TransferCoordinator.logger
+
+        override val inspector: FileInspector
+            get() = environment.inspector
+
+        override val stagingDirectory: () -> File
+            get() = this@TransferCoordinator.stagingDirectory
+
+        override fun wallNow(): Long = clock.wallNow()
+
+        override fun isLive(id: TransferId): Boolean = id in entries || id in awaitingWorkManager
+
+        override fun unfinishedRecord(id: TransferId): TransferRecord? =
+            entries[id]?.takeIf { it.outcome == null }?.record
+
+        override fun keptRecord(id: TransferId): TransferRecord? = undelivered[id]?.record
+
+        // In its place, still offered to the list it was offered to.
+        override fun keepRecord(id: TransferId, record: TransferRecord) {
+            val kept = undelivered[id] ?: return
+            undelivered[id] = UndeliveredTransfer(record, kept.outcome, kept.final, kept.sequence).also {
+                it.offeredTo = kept.offeredTo
+            }
+        }
+
+        override fun dropKept(id: TransferId) {
+            undelivered.remove(id)
+        }
+
+        // Its machine decides, as for a cancel.
+        override fun failTransfer(id: TransferId, error: AmplifyS3Exception): Boolean {
+            val entry = entries[id]?.takeIf { it.outcome == null } ?: return false
+            guarded(entry) { step(entry, TransferEvent.Fail(error)) }
+            return true
+        }
+
+        override fun write(id: TransferId, write: StoreWriter.Write) {
+            enqueue(id, write)
+        }
+
+        override fun deleteFiles(id: TransferId, files: List<File>) {
+            writer.deleteFiles(id, files)
+        }
+
+        // Found on the writer's lane: the staging directory is read only off the pump.
+        override fun deleteStaged(id: TransferId, name: String) {
+            writer.deleteFiles(id) { listOf(File(stagingDirectory(), name)) }
+        }
+
+        override fun launch(request: EffectRequest) {
+            launch(null, request, blockingIo, user = null)
+        }
+
+        override fun abortsQueued() = launchAborts()
+
+        // Again in 24 h while the store has records: those the run read, or this process's own.
+        override fun runEnded(readRecords: Boolean) {
+            if (readRecords || entries.values.any { it.record != null }) armCleanup()
+        }
     }
 
     // What the hold machine asks of the coordinator, on the pump.
@@ -2268,7 +2488,9 @@ internal class TransferCoordinator(
         takenInBeforeLoad = takenInBeforeLoad.size,
         waitingLists = waitingLists.keys.toList(),
         listOffers = offers.mapValues { it.value.toList() },
-        untakenResults = untaken.toList()
+        untakenResults = untaken.toList(),
+        abortsRunning = abortsRunning,
+        cleanup = cleanup.snapshot(cleanupAt)
     )
 
     // A listTransfers call waiting for WorkManager's answer, then for the store's load, with its reply.
@@ -2338,10 +2560,6 @@ internal class TransferCoordinator(
         // A transfer rebuilt from the store asks for no request before a client's context binds it.
         private const val UNBOUND = "A transfer asked for a request before a client's context bound it."
 
-        // How long startup cleanup sends a failed abort again, from its record's last write (§5.18, D51): Swift's
-        // staleDays.
-        private const val STALE_DAYS = 7
-
         // The failures with no response the uncounted log is for, a request timeout among them (D43, spike S8).
         private val loggedUncountedClasses =
             setOf(RetryClass.NO_RESPONSE, RetryClass.CREDENTIALS_UNREACHABLE, RetryClass.REQUEST_TIMEOUT)
@@ -2405,5 +2623,9 @@ internal data class CoordinatorSnapshot(
     /** The finished transfers each call's reply offered, by token, until the call settles. */
     val listOffers: Map<Long, List<TransferId>>,
     /** This process's finished transfers whose results no call has taken, kept for a list (D35), oldest first. */
-    val untakenResults: List<TransferId>
+    val untakenResults: List<TransferId>,
+    /** The abort effects running, a transfer's own and the cleanup's. */
+    val abortsRunning: Int,
+    /** Startup cleanup's phase, its aborts queued and waited for, and its next run's deadline. */
+    val cleanup: CleanupSnapshot
 )

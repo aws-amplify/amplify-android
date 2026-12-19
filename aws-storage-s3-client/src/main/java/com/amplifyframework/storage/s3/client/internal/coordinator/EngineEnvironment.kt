@@ -75,8 +75,8 @@ internal class EngineEnvironment(
     val stores: (scope: ScopeKey, writerLane: CoroutineDispatcher) -> TransferStore,
     /**
      * Where a scope's files go, its staging directory included. A call reads the app's directory, which creates it, so
-     * only work off the pump makes one: the staging effect, and the store's load for an unfinished uploadData's copy.
-     * The default, for test engines that stage and sweep nothing, has no files.
+     * only work off the pump makes one: effects, the store writer, and the store's load for an unfinished uploadData's
+     * copy. The default, for test engines that stage and sweep nothing, has no files.
      */
     val locations: (ScopeKey) -> TransferStoreLocation = { error("This engine keeps no files.") },
     /** The transport a client context's transfers send through: the context's own, over its transfer clients. */
@@ -99,7 +99,12 @@ internal class EngineEnvironment(
     /** A coordinator's own release queue, since a poll drains every release. */
     val releaseQueues: () -> ReleaseQueue = ::GcReleaseQueue,
     /** Runs an effect's body: a test seam, so a test can answer an effect whose body a later PR writes. */
-    val runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform
+    val runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform,
+    /**
+     * How long startup cleanup waits to run again while the store has records, in the clock's nanoseconds (§5.18);
+     * null for never, as most engine tests have it, since their `advanceUntilIdle` would reach it.
+     */
+    val cleanupInterval: Long? = StartupCleanup.RERUN_INTERVAL
 ) {
     /** Where the engine logs, behind one guard: a sink of the app's that throws loses its log, and changes nothing. */
     val logger: Logger = GuardedLogger.of(logger)

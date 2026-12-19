@@ -28,6 +28,7 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
 import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
+import com.amplifyframework.storage.s3.client.support.EPOCH_MS
 import com.amplifyframework.storage.s3.client.support.ETAG_1
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
@@ -465,7 +466,8 @@ class DownloadFileTest {
                 val directory = folder.newFolder()
                 val local = File(directory, "video.mp4")
                 val bytes = objectBytes(1_000)
-                val record = rebuiltRecord(local)
+                // Written at this launch's start, so cleanup's 7-day rule leaves it.
+                val record = rebuiltRecord(local).copy(updatedAtMs = EPOCH_MS)
                 val old = File(directory, checkNotNull(record.partialName)).apply { writeBytes(bytes.copyOf(400)) }
                 refused.set(old to errno)
                 val next = File(directory, DownloadDestination.partialName(local, record.id, 1))
