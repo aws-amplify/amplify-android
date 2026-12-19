@@ -539,11 +539,15 @@ class TransferHoldTest {
             val saved = engine.waiting()
             runCurrent()
 
-            // Then: the persisted transfer failed with the configuration error before its machine started, so nothing
-            // was written, loaded, sent or enqueued; the transfer that isn't persisted runs on without a hold (D53)
+            // Then: the persisted transfer failed with the configuration error before its machine started, its
+            // suggestion the transfer's own, so nothing was written, loaded, sent or enqueued; the transfer that isn't
+            // persisted runs on without a hold (D53)
             val error = saved.operation.result().shouldBeFailure().error
             error.shouldBeInstanceOf<AmplifyS3ConfigurationException>()
             error.message.orEmpty() shouldStartWith "WorkManager is not initialized"
+            error.recoverySuggestion shouldBe "Let WorkManager's initializer run, or call WorkManager.initialize in " +
+                "Application.onCreate, or implement Configuration.Provider in your Application; then start the " +
+                "transfer again."
             engine.log.lines(saved.id).shouldBeEmpty()
             engine.store.log.shouldBeEmpty()
             engine.transport.calls.shouldBeEmpty()
@@ -1493,9 +1497,9 @@ class TransferHoldTest {
             engine.hold().mode shouldBe CANCELLED_BY_APP
             val queries = engine.fake.queries.size
 
-            // When: the client that submitted lists three times, and its context is bound again, as listTransfers
-            // binds its client before its WorkManager check (§4.7)
-            repeat(3) { engine.coordinator.awaitReattach(engine.context) }
+            // When: the client that submitted lists three times, each call binding its context before its WorkManager
+            // check (§4.7), and its context is bound again, as a registration binds one
+            repeat(3) { engine.coordinator.listTransfers(engine.context).shouldBeSuccess() }
             engine.coordinator.bind(engine.context)
             runCurrent()
 
@@ -1507,7 +1511,7 @@ class TransferHoldTest {
 
             // When: a client not bound here lists
             val listing = testContext()
-            engine.coordinator.awaitReattach(listing)
+            engine.coordinator.listTransfers(listing).shouldBeSuccess()
             runCurrent()
 
             // Then: its context's bind is a runnable transition, as a new client's registration is: a REPLACE
@@ -1520,8 +1524,8 @@ class TransferHoldTest {
             // When: both clients list again while the work waits for its run
             val asked = engine.fake.queries.size
             repeat(3) {
-                engine.coordinator.awaitReattach(engine.context)
-                engine.coordinator.awaitReattach(listing)
+                engine.coordinator.listTransfers(engine.context).shouldBeSuccess()
+                engine.coordinator.listTransfers(listing).shouldBeSuccess()
             }
             runCurrent()
 

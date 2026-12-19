@@ -58,6 +58,7 @@ import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.S3ServerSideEncryption
 import com.amplifyframework.storage.s3.client.S3StallTimeout
 import com.amplifyframework.storage.s3.client.S3SubpathStrategy
+import com.amplifyframework.storage.s3.client.S3Transfer
 import com.amplifyframework.storage.s3.client.S3UploadDataOptions
 import com.amplifyframework.storage.s3.client.S3UploadFileOptions
 import com.amplifyframework.storage.s3.client.S3UploadResult
@@ -90,6 +91,7 @@ import com.amplifyframework.storage.s3.client.internal.store.StoredStatus
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
+import com.amplifyframework.storage.s3.client.internal.store.TransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.internal.transport.AndroidDownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
@@ -167,8 +169,11 @@ import com.amplifyframework.storage.s3.client.support.throwing
 import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.storage.s3.client.support.wholeObject
 import com.amplifyframework.testutils.assertions.shouldBeFailure
+import com.amplifyframework.testutils.assertions.shouldBeSuccess
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
+import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
@@ -190,6 +195,7 @@ import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -1672,7 +1678,8 @@ class ErrorPrivacyTest {
             }
         },
         // Reattach (§5.17): what a record an earlier process saved ends with when no machine can go on from it, or
-        // when it finished keeping no error; its key names the identity ID, and its file is under the app's files.
+        // when it finished keeping no error, as a listing hands it out; its key names the identity ID, and its file is
+        // under the app's files.
         Source("an upload saved in a state this version doesn't know", null, cause = Cause.NONE, given = { saved }) {
             reattachFailure(savedRecord(TransferKind.UPLOAD_FILE, StoredStatus.of("uploading")))
         },
@@ -1689,8 +1696,34 @@ class ErrorPrivacyTest {
         Source("a failed upload saved without its error", null, cause = Cause.NONE, given = { saved }) {
             reattachFailure(savedRecord(TransferKind.UPLOAD_FILE, TransferStatus.FAILED))
         },
-        Source("a cancelled transfer of an unknown kind, no error kept", null, cause = Cause.NONE, given = { saved }) {
-            reattachFailure(savedRecord(StoredKind.of("upload_stream"), TransferStatus.CANCELLED))
+        // listTransfers (PR 29): a store before the device's first unlock, or one whose open fails naming a path;
+        // WorkManager that can't be had; and a bug in a listing; each with a persisted transfer of the private key,
+        // which the call would list, but for WorkManager's, whose refusal refuses that transfer too.
+        lockedStoreList(),
+        Source("a listTransfers call whose store's open fails, naming a path and the key", "Permission denied") {
+            transfersListFailure(
+                store = RecordingTransferStore(
+                    failing = { it == "open" },
+                    failure = { IOException("$localPath/$key: Permission denied") }
+                )
+            )
+        },
+        Source("a listTransfers call whose WorkManager can't be had, the error naming a path", "Cannot open") {
+            transfersListFailure(
+                holds = true,
+                before = { engine ->
+                    checkNotNull(engine.holds).unavailable =
+                        IllegalStateException("Cannot open $localPath/no_backup/androidx.work.workdb")
+                }
+            )
+        },
+        Source("a listTransfers call whose listing throws an exception that names the key", "No room for") {
+            transfersListFailure(
+                after = { engine, transfer ->
+                    engine.release(transfer.id)
+                    engine.releaseQueues.single().trackFailure = { IllegalStateException("No room for $key") }
+                }
+            )
         }
     )
 
@@ -1712,16 +1745,85 @@ class ErrorPrivacyTest {
         localPath = File(localPath, "saved.jpg")
     )
 
-    // What reattach ends [record] with, which an earlier process saved: the result an engine of its own keeps for a
-    // list once its store loads. The engine stops afterwards, and its end is checked.
+    // What reattach ends [record] with, which an earlier process saved: the result a listing on an engine of its own
+    // hands out once its store loads, which a record of a kind this version knows must be listed with; or, for a kind
+    // it doesn't know, which no list shows, the error its failed record keeps for a later version. The engine stops
+    // afterwards, and its end is checked.
     private suspend fun reattachFailure(record: TransferRecord): AmplifyS3Exception {
         val scheduler = TestCoroutineScheduler()
         val engine = EngineHarness(scheduler, RecordingTransferStore().apply { seed(record) })
-        engine.coordinator.warmStart()
+        val listing = CoroutineScope(engine.dispatcher).async {
+            val listed = engine.coordinator.listTransfers(engine.context).shouldBeSuccess().data
+            if (record.kind !is TransferKind) {
+                listed.shouldBeEmpty()
+                return@async null
+            }
+            listed shouldHaveSize 1
+            when (val kind = listed.single().kind) {
+                is S3Transfer.Kind.Upload -> kind.operation.result().shouldBeFailure().error
+                is S3Transfer.Kind.Download -> kind.operation.result().shouldBeFailure().error
+            }
+        }
         scheduler.advanceUntilIdle()
-        val snapshot = CoroutineScope(engine.dispatcher).async { engine.coordinator.snapshot() }
+        val error = listing.await() ?: checkNotNull(engine.store.stored.single().record.lastError).toException()
+        CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
         scheduler.advanceUntilIdle()
-        val error = (snapshot.await().undelivered.single().outcome as Result.Failure).error
+        engine.checkEnd()
+        return error
+    }
+
+    // A listTransfers call whose SQLite store can't be opened before the device's first unlock, in a directory that
+    // names the identity ID: the store's own text, with nothing underneath, must show neither that nor the key.
+    private fun lockedStoreList(): Source {
+        val directory = File(Files.createTempDirectory("transfer-store").toFile(), identityId)
+        return Source(
+            "a listTransfers call before the device's first unlock",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(directory.path, key) }
+        ) {
+            try {
+                transfersListFailure(
+                    stores = { scope, lane ->
+                        SQLiteTransferStore(
+                            scope,
+                            directory = { directory },
+                            lane = lane,
+                            clock = clock,
+                            logger = environment.logger,
+                            userUnlocked = { false }
+                        )
+                    }
+                )
+            } finally {
+                directory.parentFile?.deleteRecursively()
+            }
+        }
+    }
+
+    // What a listTransfers call fails with on an engine of its own, with [stores] if a source passes them, else
+    // [store], and a hold if [holds]: [before] runs first, then a waiting persisted transfer of the private key is
+    // submitted, which the call would list unless a WorkManager that can't be had refuses it too, then [after] runs,
+    // all on a scheduler this drives. The engine stops afterwards, and its end is checked.
+    private suspend fun transfersListFailure(
+        holds: Boolean = false,
+        store: RecordingTransferStore = RecordingTransferStore(),
+        stores: (EngineHarness.(ScopeKey, CoroutineDispatcher) -> TransferStore)? = null,
+        before: (EngineHarness) -> Unit = {},
+        after: (EngineHarness, Submitted) -> Unit = { _, _ -> }
+    ): AmplifyS3Exception {
+        val scheduler = TestCoroutineScheduler()
+        val engine = EngineHarness(scheduler, store, stores = stores ?: { _, _ -> store }, holds = holds)
+        before(engine)
+        val transfer = engine.submit(
+            TestTransferMachine(engine.log, key = key, persists = true, startsAttempt = false),
+            persisted = true
+        )
+        scheduler.advanceUntilIdle()
+        after(engine, transfer)
+        val call = CoroutineScope(engine.dispatcher).async { engine.coordinator.listTransfers(engine.context) }
+        scheduler.advanceUntilIdle()
+        val error = call.await().shouldBeFailure().error
         CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
         scheduler.advanceUntilIdle()
         engine.checkEnd()

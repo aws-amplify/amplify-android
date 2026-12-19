@@ -140,13 +140,15 @@ internal class EngineHarness(
     val directory: File? = null,
     val stagingFiles: JvmStagingFiles = JvmStagingFiles(),
     private val transports: EngineHarness.(ServiceContext) -> TransferTransport = { transport },
-    partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) }
+    partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) },
+    /** Where handles resume their waiters: the test's dispatcher unless a test passes one, as an unconfined lane. */
+    delivery: TransferDelivery? = null
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
     val log = MachineLog()
     val clock = SchedulerClock(scheduler)
-    val delivery = TransferDelivery(dispatcher)
+    val delivery = delivery ?: TransferDelivery(dispatcher)
     val context = testContext()
 
     /** The release queues the runtime gave its coordinators, one each, oldest first. */
@@ -167,7 +169,7 @@ internal class EngineHarness(
 
     val environment = EngineEnvironment(
         dispatchers = EngineDispatchers(io = dispatcher, default = dispatcher, wake = dispatcher),
-        delivery = delivery,
+        delivery = this.delivery,
         clock = clock,
         random = random,
         monitors = monitors ?: GateMonitors.fixed(gate),

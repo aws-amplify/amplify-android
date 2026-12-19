@@ -14,8 +14,11 @@
  */
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
+import com.amplifyframework.foundation.result.Result
+import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.S3Operation
+import com.amplifyframework.storage.s3.client.S3Transfer
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
@@ -34,15 +37,15 @@ import kotlinx.coroutines.CompletableDeferred
 
 /**
  * Everything that reaches a coordinator: its pump applies each in inbox order, one at a time. A hold query's answer is
- * its effect's outcome; `listTransfers`' hand-out inputs come with that API.
+ * its effect's outcome.
  */
 internal sealed interface CoordinatorInput {
     /** A transfer API's new transfer. */
     data class Submit(val request: TransferRequest) : CoordinatorInput
 
     /**
-     * A client registered for the scope while the coordinator runs, or one that lists (PR 29): a context for transfers
-     * no client submitted.
+     * A client registered for the scope while the coordinator runs: a context for transfers no client submitted, as a
+     * listing client's is, which its [ListTransfers] binds.
      */
     data class Bind(val context: ServiceContext) : CoordinatorInput
 
@@ -53,10 +56,21 @@ internal sealed interface CoordinatorInput {
     data class Loaded(val epoch: Int, val result: LoadResult) : CoordinatorInput
 
     /**
-     * A list's need for the store (§5.17): binds [context], loads the store unless it is loaded, and completes [done]
-     * with how far reattach came once the load's records are applied, off the pump.
+     * A listTransfers call [token] of [context]'s client, the list trigger (§5.17): it binds [context], and [reply]
+     * gets the scope's transfers once WorkManager has answered and the store's load is applied, or what fails the
+     * call; it completes off the pump (T10).
      */
-    data class AwaitReattach(val context: ServiceContext, val done: CompletableDeferred<Reattach?>) : CoordinatorInput
+    data class ListTransfers(
+        val token: Long,
+        val context: ServiceContext,
+        val reply: CompletableDeferred<Result<List<S3Transfer>, AmplifyS3Exception>>
+    ) : CoordinatorInput
+
+    /**
+     * Call [token] returned its transfers ([taken]), so the finished ones it was offered are delivered, or gave them up,
+     * cancelled, so they stay for the next call; always its last input (§5.17).
+     */
+    data class ListSettled(val token: Long, val taken: Boolean) : CoordinatorInput
 
     /** An operation's pause, resume or cancel, in the order the app called them. */
     data class Command(val id: TransferId, val command: TransferCommand) : CoordinatorInput

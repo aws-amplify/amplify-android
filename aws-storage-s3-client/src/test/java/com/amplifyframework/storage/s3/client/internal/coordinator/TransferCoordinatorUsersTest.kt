@@ -340,9 +340,10 @@ class TransferCoordinatorUsersTest {
             )
             advanceUntilIdle()
 
-            // Then: delivered with no record, it holds no user, though its result isn't taken
+            // Then: delivered with no record, so never listable, it holds no user and is let go, though its result
+            // isn't taken: its handle keeps the result, as Swift's closeRecord forgets such a transfer
             context.userCount shouldBe 0
-            engine.coordinator.snapshot().transfers shouldBe listOf(unresolved.id)
+            engine.coordinator.snapshot().transfers.shouldBeEmpty()
 
             // When: its client is closed
             context.close() shouldBe true
@@ -355,7 +356,7 @@ class TransferCoordinatorUsersTest {
             unresolved.operation.result().shouldBeFailure()
             advanceUntilIdle()
 
-            // Then: forgotten with nothing written, and the root copy closed only the once
+            // Then: nothing written, and the root copy closed only the once
             engine.coordinator.snapshot().transfers.shouldBeEmpty()
             engine.store.log shouldBe listOf("open", "load")
             context.userCount shouldBe 0
@@ -399,23 +400,27 @@ class TransferCoordinatorUsersTest {
     @Test
     fun `a multipart abort in flight keeps the SDK clients after close, though its transfer's result isn't taken`() =
         engineTest { engine ->
-            // Given: a closed client's persisted transfer that at its start aborts a multipart upload and finishes,
-            // its abort held, and the client's root copy counted, closing on this engine's lane
+            // Given: a closed client's persisted transfer that saves its record with its upload ID, then at its start
+            // aborts that upload and finishes, its abort held, and the client's root copy counted, closing on this
+            // engine's lane
             val root = mockk<S3Client>(relaxed = true)
             val context = countedContext(root, engine.dispatcher)
             val gate = CompletableDeferred<Unit>()
             engine.transport.script(ABORT, waitsFor(gate, returning(Unit)))
-            val machine = cancelledWithAbort("upload-1")
+            val machine = cancelledWithOwnAbort("upload-1")
             val upload = engine.submit(machine, machine.id, persisted = true, context = context)
             context.close() shouldBe true
 
             // When: it is delivered, its result never taken, while the abort is held
             advanceUntilIdle()
 
-            // Then: the entry, kept for its result, gave its user back at its delivery; the abort's run and its try
-            // hold theirs
+            // Then: the entry, kept for its result and its record's abort, gave its user back at its delivery, and
+            // holds no context; the abort's run and its try hold theirs
             upload.handle.state shouldBe CANCELLED
-            engine.coordinator.snapshot().transfers shouldBe listOf(upload.id)
+            engine.coordinator.snapshot().run {
+                transfers shouldBe listOf(upload.id)
+                transferContexts[upload.id] shouldBe null
+            }
             context.userCount shouldBe 2
             verify(exactly = 0) { root.close() }
 
@@ -423,8 +428,9 @@ class TransferCoordinatorUsersTest {
             gate.complete(Unit)
             advanceUntilIdle()
 
-            // Then: the root copy closed once, with the result still untaken
+            // Then: the root copy closed once, with the result still untaken, its record rid of the upload ID
             engine.coordinator.snapshot().transfers shouldBe listOf(upload.id)
+            engine.store.stored.single().record.uploadId shouldBe null
             context.userCount shouldBe 0
             verify(exactly = 1) { root.close() }
         }
@@ -1004,6 +1010,22 @@ class TransferCoordinatorUsersTest {
             )
         } else {
             emptyList()
+        }
+    }
+
+    // A persisted transfer that saves its record with [uploadId], then at its start aborts that upload, its record
+    // waiting for the abort (T4), and finishes cancelled.
+    private fun cancelledWithOwnAbort(uploadId: String): ScriptedMachine {
+        val id = TransferId.random()
+        return ScriptedMachine(id) { event ->
+            if (event != TransferEvent.Start) return@ScriptedMachine emptyList()
+            listOf(
+                TransferAction.Persist(uploadRecord(id, TransferStatus.IN_PROGRESS), WriteReason.KEY_RESOLVED),
+                TransferAction.Persist(uploadRecord(id, TransferStatus.IN_PROGRESS, uploadId), WriteReason.UPLOAD_ID),
+                TransferAction.AbortUpload(AbortRequest(target, uploadId)),
+                TransferAction.Persist(uploadRecord(id, TransferStatus.CANCELLED, uploadId), WriteReason.TERMINAL),
+                TransferAction.Finish(Result.Failure(TestTransferMachine.cancelled))
+            )
         }
     }
 

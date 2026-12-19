@@ -72,9 +72,10 @@ internal sealed interface Reattach {
 }
 
 /**
- * A finished transfer no handle got, which listTransfers hands out once (PR 29): one an earlier launch saved finished,
- * or one reattach failed. [record] is its latest record, [outcome] the result it holds, an error with no cause,
- * [final] its last snapshot, and [sequence] its place in the coordinator's order.
+ * A finished transfer no handle got, which listTransfers hands out once, with a new operation holding its result: one
+ * an earlier launch saved finished, or one reattach failed. [record] is its latest record, [outcome] the result it
+ * holds, an error with no cause, [final] its last snapshot, and [sequence] its place in the coordinator's order. Its
+ * kind is one this version knows, as no list could show another.
  */
 internal class UndeliveredTransfer(
     val record: TransferRecord,
@@ -85,10 +86,14 @@ internal class UndeliveredTransfer(
     val id: TransferId
         get() = record.id
 
+    /** The listTransfers call it is offered to, until that call settles (§5.17); null for none. Its coordinator's. */
+    var offeredTo: Long? = null
+
     companion object {
         /**
          * The finished [record] an earlier launch saved, which no handle got, with the result it holds; null for one
-         * that holds none, as a completed download without its local file, or a completed transfer of an unknown kind.
+         * that holds none, as a completed download without its local file, or one of a kind this version doesn't know,
+         * which no list shows, as Swift's store drops such a row at its read.
          */
         fun loaded(record: TransferRecord, sequence: Long): UndeliveredTransfer? {
             val outcome = record.restoredOutcome() ?: return null
@@ -100,13 +105,17 @@ internal class UndeliveredTransfer(
 /**
  * The result a finished record holds: the object as the upload made it or the download got it, or the error it ended
  * with, its case, texts, status and code kept, not its cause (§5.17); null for one that isn't finished, a completed
- * download without its local file, or a completed transfer of an unknown kind.
+ * download without its local file, or one of a kind this version doesn't know, which no list shows, as Swift's store
+ * drops such a row at its read.
  */
-internal fun TransferRecord.restoredOutcome(): TransferOutcome? = when (status) {
-    TransferStatus.COMPLETED -> completedValue()?.let { Result.Success(it) }
-    TransferStatus.FAILED -> Result.Failure(lastError?.toException() ?: ReattachErrors.failedInEarlierLaunch())
-    TransferStatus.CANCELLED -> Result.Failure(lastError?.toException() ?: ReattachErrors.cancelled(kind))
-    else -> null
+internal fun TransferRecord.restoredOutcome(): TransferOutcome? {
+    val known = kind as? TransferKind ?: return null
+    return when (status) {
+        TransferStatus.COMPLETED -> completedValue(known)?.let { Result.Success(it) }
+        TransferStatus.FAILED -> Result.Failure(lastError?.toException() ?: ReattachErrors.failedInEarlierLaunch())
+        TransferStatus.CANCELLED -> Result.Failure(lastError?.toException() ?: ReattachErrors.cancelled(known))
+        else -> null
+    }
 }
 
 /**
@@ -125,8 +134,8 @@ internal val TransferRecord.finalProgress: S3TransferProgress
         return S3TransferProgress(transferred, total, state)
     }
 
-// A completed record's value: the item its result fields describe, with a download's local file.
-private fun TransferRecord.completedValue(): TransferValue? {
+// A completed record's value, of [kind]: the item its result fields describe, with a download's local file.
+private fun TransferRecord.completedValue(kind: TransferKind): TransferValue? {
     val item = S3Item(
         path = key,
         size = resultSize,
@@ -136,10 +145,9 @@ private fun TransferRecord.completedValue(): TransferValue? {
         metadata = resultMetadata.orEmpty(),
         versionId = resultVersionId
     )
-    return when (kind as? TransferKind) {
+    return when (kind) {
         TransferKind.UPLOAD_FILE, TransferKind.UPLOAD_DATA -> TransferValue.Upload(S3UploadResult(item))
         TransferKind.DOWNLOAD_FILE -> localPath?.let { TransferValue.Download(S3DownloadResult(item, it)) }
-        null -> null
     }
 }
 
@@ -230,10 +238,9 @@ internal object ReattachErrors {
     )
 
     /** A cancelled record of [kind] that kept no error: its machine's cancel. */
-    fun cancelled(kind: StoredKind): AmplifyS3CancelledException = when (kind as? TransferKind) {
+    fun cancelled(kind: TransferKind): AmplifyS3CancelledException = when (kind) {
         TransferKind.DOWNLOAD_FILE -> DownloadErrors.cancelled()
         TransferKind.UPLOAD_FILE, TransferKind.UPLOAD_DATA -> UploadMachine.cancelled()
-        null -> AmplifyS3CancelledException("The transfer was cancelled.", "Start the transfer again.")
     }
 
     private fun noun(kind: StoredKind): String = when (kind as? TransferKind) {
