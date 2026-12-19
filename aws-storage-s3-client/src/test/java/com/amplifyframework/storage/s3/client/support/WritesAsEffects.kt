@@ -39,6 +39,7 @@ internal class WritesAsEffects(private val store: TransferStore, private val sco
                 is StoreWriter.Write.Upsert -> store.upsert(write.record)
                 is StoreWriter.Write.Part -> store.upsertPart(write.part, write.revision)
                 StoreWriter.Write.Delete -> store.delete(id)
+                is StoreWriter.Write.DeleteAll -> store.deleteAll(write.ids)
             }
         }
     }

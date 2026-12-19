@@ -31,10 +31,10 @@ import kotlinx.coroutines.withContext
 /**
  * A store that keeps its records in a [TransferTable], as the in-memory store does, in [mode], and records every call
  * it is given, in order, as a line: "open", "load", "upsert <id> <revision> <status>", "part <id> <number>
- * <revision>", "delete <id>" or "close". A call whose line [failing] picks is recorded, then throws what [failure]
- * makes, as a full disk would; a call first waits at the gate [holding] gives its line, if any, so a test holds the
- * writer, and with [shielded] it waits there through its caller's cancellation, as a SQLite call runs to its end.
- * Unlike the in-memory store, it can still be read once closed.
+ * <revision>", "delete <id>", "delete-all <id> <id> …" or "close". A call whose line [failing] picks is recorded,
+ * then throws what [failure] makes, as a full disk would; a call first waits at the gate [holding] gives its line, if
+ * any, so a test holds the writer, and with [shielded] it waits there through its caller's cancellation, as a SQLite
+ * call runs to its end. Unlike the in-memory store, it can still be read once closed.
  */
 internal class RecordingTransferStore(
     private val mode: StoreMode = StoreMode.Persistent,
@@ -115,6 +115,9 @@ internal class RecordingTransferStore(
         call("part ${part.transferId.value} ${part.number} $revision") { table.upsertPart(part, revision) }
 
     override suspend fun delete(id: TransferId): Long = call("delete ${id.value}") { table.delete(id) }
+
+    override suspend fun deleteAll(ids: List<TransferId>): List<Long> =
+        call("delete-all ${ids.joinToString(" ") { it.value }}") { ids.map { table.delete(it) } }
 
     override suspend fun close() = call("close") {}
 

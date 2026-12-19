@@ -22,6 +22,8 @@ import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.io.File
@@ -137,6 +139,47 @@ class AndroidFileInspectorTest {
             "The file to upload is not a regular file."
         shouldThrow<AmplifyS3LocalFileException> { regular.inspect(absent) }.message shouldBe
             "The file to upload could not be read."
+    }
+
+    @Test
+    fun `attributes reads any file's identity without its readability, and gives null for nothing there`() {
+        // Given: stat succeeding for a directory and for a regular file the app can't read, and failing with ENOENT,
+        // ENOTDIR and EACCES
+        val directory = AndroidFileInspector { secondsStatus(0x41C0) }
+        val regular = AndroidFileInspector { secondsStatus(0x81B0) }
+        val missing = AndroidFileInspector { throw ErrnoException("stat", 2) }
+        val notDirectory = AndroidFileInspector { throw ErrnoException("stat", 20) }
+        val refused = AndroidFileInspector { throw ErrnoException("stat", 13) }
+        val absent = File(folder.root, "absent.bin")
+
+        // When / Then: startup cleanup's read (§5.18) gives a directory's identity and an unreadable file's as they
+        // are, null for nothing there, and throws for a stat it was refused, as the inspection does
+        directory.attributes(readable).shouldNotBeNull().mode shouldBe 0x41C0
+        regular.attributes(absent).shouldNotBeNull().size shouldBe 65_536
+        missing.attributes(absent).shouldBeNull()
+        notDirectory.attributes(absent).shouldBeNull()
+        shouldThrow<AmplifyS3LocalFileException> { refused.attributes(absent) }.run {
+            message shouldBe "The file to upload could not be read."
+            cause.shouldBeInstanceOf<RedactedCause>()
+        }
+    }
+
+    @Test
+    fun `isDirectoryItself reads lstat's own type, so a link to a directory is none, and an error none either`() {
+        // Given: lstat finding a directory, a symbolic link, a regular file, nothing there and a folder it may not
+        // search; stat, which follows a link, would find a directory each time
+        val directory = AndroidFileInspector(lstat = { secondsStatus(0x41C0) }) { secondsStatus(0x41C0) }
+        val link = AndroidFileInspector(lstat = { secondsStatus(0xA1FF) }) { secondsStatus(0x41C0) }
+        val regular = AndroidFileInspector(lstat = { secondsStatus(0x81B0) }) { secondsStatus(0x41C0) }
+        val missing = AndroidFileInspector(lstat = { throw ErrnoException("lstat", 2) }) { secondsStatus(0x41C0) }
+        val refused = AndroidFileInspector(lstat = { throw ErrnoException("lstat", 13) }) { secondsStatus(0x41C0) }
+
+        // When / Then: only the directory itself is one; startup cleanup's sweep deletes the others as they are
+        directory.isDirectoryItself(readable) shouldBe true
+        link.isDirectoryItself(readable) shouldBe false
+        regular.isDirectoryItself(readable) shouldBe false
+        missing.isDirectoryItself(readable) shouldBe false
+        refused.isDirectoryItself(readable) shouldBe false
     }
 
     // On FUSE, a file whose inode the FUSE daemon renumbered (spike S11): the inode is all that changed.

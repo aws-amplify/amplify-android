@@ -56,7 +56,9 @@ internal class StoreWriter(
     private val acknowledge: (StoreToken) -> Unit,
     private val loaded: (epoch: Int, result: LoadResult) -> Unit,
     // The scope's staging directory, which reads the app's directory: read here, off the pump, by a load that needs it.
-    private val stagingDirectory: () -> File = { error("This store's scope stages nothing.") }
+    private val stagingDirectory: () -> File = { error("This store's scope stages nothing.") },
+    /** Where a read for startup cleanup's re-run goes (§5.18). */
+    private val reread: (run: Int, result: LoadResult) -> Unit = { _, _ -> }
 ) {
     /** One write of one transfer. */
     sealed interface Write {
@@ -66,14 +68,22 @@ internal class StoreWriter(
         data class Part(val part: PartRecord, val revision: Long) : Write
 
         data object Delete : Write
+
+        /**
+         * Startup cleanup's deletes of [ids], in one store transaction (§5.18); should it fail, each goes alone, so one
+         * that can't costs only itself.
+         */
+        data class DeleteAll(val ids: List<TransferId>) : Write
     }
 
     private sealed interface Item {
         class Write(val write: StoreWriter.Write, val token: StoreToken) : Item
 
-        class Load(val epoch: Int) : Item
+        /** A read for load [epoch], or with [cleanup] for startup cleanup's re-run [epoch]. */
+        class Load(val epoch: Int, val cleanup: Boolean = false) : Item
 
-        class DeleteFiles(val transfer: TransferId, val files: List<File>) : Item
+        /** The files [files] gives, found on the writer's lane when the item's turn comes. */
+        class DeleteFiles(val transfer: TransferId, val files: () -> List<File>) : Item
 
         class Flush(val done: CompletableDeferred<Unit>) : Item
     }
@@ -91,8 +101,8 @@ internal class StoreWriter(
             try {
                 when (item) {
                     is Item.Write -> write(item.write, item.token)
-                    is Item.Load -> loaded(item.epoch, load())
-                    is Item.DeleteFiles -> delete(item.transfer, item.files)
+                    is Item.Load -> if (item.cleanup) reread(item.epoch, load()) else loaded(item.epoch, load())
+                    is Item.DeleteFiles -> delete(item.transfer, item.files())
                     is Item.Flush -> item.done.complete(Unit)
                 }
             } catch (e: Throwable) {
@@ -112,8 +122,14 @@ internal class StoreWriter(
     /** Queues load [epoch], whose result comes to the loaded callback; false once the writer is closed or halted. */
     fun load(epoch: Int): Boolean = items.trySend(Item.Load(epoch)).isSuccess
 
+    /** Queues startup cleanup's read for re-run [run], whose result comes to the reread callback; false once closed. */
+    fun read(run: Int): Boolean = items.trySend(Item.Load(run, cleanup = true)).isSuccess
+
     /** Queues deleting [files] of transfer [transfer], after every write queued before; false once closed. */
-    fun deleteFiles(transfer: TransferId, files: List<File>): Boolean =
+    fun deleteFiles(transfer: TransferId, files: List<File>): Boolean = deleteFiles(transfer) { files }
+
+    /** As [deleteFiles], with [files] called on the writer's lane, so a path read only off the pump is read there. */
+    fun deleteFiles(transfer: TransferId, files: () -> List<File>): Boolean =
         items.trySend(Item.DeleteFiles(transfer, files)).isSuccess
 
     /** Returns once every item queued before the call is done, or once the writer is closed or halted; tests only. */
@@ -153,7 +169,9 @@ internal class StoreWriter(
     private suspend fun write(write: Write, token: StoreToken) {
         val id = token.transfer
         try {
-            if (id in unsaved) {
+            if (write is Write.DeleteAll) {
+                deleteAll(write.ids)
+            } else if (id in unsaved) {
                 // Skipped, but its record may still be in the store.
                 if (id in pendingDeletes) retryDelete(id)
             } else if (attempt { apply(write, id) }) {
@@ -177,6 +195,26 @@ internal class StoreWriter(
             is Write.Upsert -> store.upsert(write.record)
             is Write.Part -> store.upsertPart(write.part, write.revision)
             Write.Delete -> store.delete(id)
+            is Write.DeleteAll -> store.deleteAll(write.ids)
+        }
+    }
+
+    // A transfer whose write failed had its record deleted then, unless that delete is pending, which this retries.
+    private suspend fun deleteAll(ids: List<TransferId>) {
+        val batch = ids.filter { it !in unsaved || it in pendingDeletes }
+        if (batch.isEmpty()) return
+        if (attempt { store.deleteAll(batch) }) {
+            pendingDeletes -= batch.toSet()
+            if (pendingDeletes.isNotEmpty()) retryPendingDeletes()
+            return
+        }
+        batch.forEach { id ->
+            if (attempt { store.delete(id) }) {
+                pendingDeletes -= id
+            } else {
+                pendingDeletes += id
+                logger.debug { "Transfer ${id.value}'s record in store $hash16 is deleted later." }
+            }
         }
     }
 

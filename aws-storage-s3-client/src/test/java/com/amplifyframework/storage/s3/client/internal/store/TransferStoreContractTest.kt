@@ -232,6 +232,34 @@ class TransferStoreContractTest {
     }
 
     @Test
+    fun `deleteAll deletes each transfer and its parts as delete does, each tombstoned at its next revision`() =
+        eachStore { _, store ->
+            // Given: a transfer at revision 4 with a part, one at revision 2, and one that isn't deleted
+            store.upsert(testRecord("upload", revision = 4))
+            store.upsertPart(testPart("upload", 1), revision = 5)
+            store.upsert(testRecord("download", revision = 2, kind = TransferKind.DOWNLOAD_FILE, created = 1))
+            store.upsert(testRecord("kept", created = 2))
+
+            // When: they and a transfer the store never held are deleted at once, then each is written again at the
+            // revision its delete returned
+            val revisions = store.deleteAll(listOf("upload", "download", "never-stored").map(::TransferId))
+            val refused = listOf(
+                store.upsert(testRecord("upload", revision = 6)),
+                store.upsert(testRecord("download", revision = 3)),
+                store.upsert(testRecord("never-stored", revision = 1))
+            )
+
+            // Then: each tombstone is the next revision of its own, so each write at it is refused; the parts went,
+            // and the other transfer stays
+            revisions shouldBe listOf(6L, 3L, 1L)
+            refused shouldBe listOf(false, false, false)
+            store.load().map { it.record.id.value } shouldBe listOf("kept")
+            store.upsert(testRecord("upload", revision = 7)).shouldBeTrue()
+            store.load().first { it.record.id.value == "upload" }.parts shouldBe emptyList()
+            store.deleteAll(emptyList()) shouldBe emptyList()
+        }
+
+    @Test
     fun `a part is written only for a stored transfer, at a newer revision`() = eachStore { _, store ->
         // Given: a transfer at revision 3, and a deleted transfer
         store.upsert(testRecord("upload", revision = 3))

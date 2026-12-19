@@ -83,6 +83,9 @@ internal interface TransferStore {
      */
     suspend fun delete(id: TransferId): Long
 
+    /** Deletes each of [ids] as [delete] does, in one transaction where the store has them; returns their revisions. */
+    suspend fun deleteAll(ids: List<TransferId>): List<Long> = ids.map { delete(it) }
+
     /** Closes the store and lets go of its file; every later call throws. Calling it again does nothing. */
     suspend fun close()
 }

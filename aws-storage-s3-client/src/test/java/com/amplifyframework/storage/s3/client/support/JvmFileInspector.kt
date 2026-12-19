@@ -22,7 +22,9 @@ import com.amplifyframework.storage.s3.client.internal.transport.checkedReadable
 import com.amplifyframework.storage.s3.client.internal.transport.isSameFile
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileSystemException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.FileTime
 import java.util.concurrent.TimeUnit
@@ -39,14 +41,27 @@ internal object JvmFileInspector : FileInspector {
     /** The API level the rule is applied for. */
     const val SDK_INT = 36
 
-    override fun inspect(file: File): SourceIdentity {
-        val attributes = try {
-            Files.readAttributes(file.toPath(), "unix:*")
-        } catch (e: NoSuchFileException) {
-            throw UploadSourceErrors.missing(e)
-        } catch (e: IOException) {
-            throw UploadSourceErrors.unreadable(e)
-        }
+    override fun inspect(file: File): SourceIdentity = try {
+        read(file).checkedReadable(file)
+    } catch (e: IOException) {
+        throw if (isMissing(file, e)) UploadSourceErrors.missing(e) else UploadSourceErrors.unreadable(e)
+    }
+
+    override fun attributes(file: File): SourceIdentity? = try {
+        read(file)
+    } catch (e: IOException) {
+        if (isMissing(file, e)) null else throw UploadSourceErrors.unreadable(e)
+    }
+
+    // ENOENT, or ENOTDIR as the device's reads it, which the JVM throws plainly: a file in a folder's place on the way.
+    private fun isMissing(file: File, e: IOException): Boolean {
+        if (e is NoSuchFileException) return true
+        val nearest = generateSequence(file.parentFile) { it.parentFile }.firstOrNull { it.exists() }
+        return e is FileSystemException && nearest?.isFile == true
+    }
+
+    private fun read(file: File): SourceIdentity {
+        val attributes = Files.readAttributes(file.toPath(), "unix:*")
         return SourceIdentity(
             size = attributes.getValue("size") as Long,
             mtimeNs = (attributes.getValue("lastModifiedTime") as FileTime).to(TimeUnit.NANOSECONDS),
@@ -54,8 +69,11 @@ internal object JvmFileInspector : FileInspector {
             inode = attributes.getValue("ino") as Long,
             device = DEVICE,
             mode = attributes.getValue("mode") as Int
-        ).checkedReadable(file)
+        )
     }
+
+    // As lstat reads it: a symbolic link to a directory is none.
+    override fun isDirectoryItself(file: File): Boolean = Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS)
 
     override fun isSameFile(stored: SourceIdentity, now: SourceIdentity, file: File): Boolean =
         stored.isSameFile(now, SDK_INT, SourceVolume.OTHER)

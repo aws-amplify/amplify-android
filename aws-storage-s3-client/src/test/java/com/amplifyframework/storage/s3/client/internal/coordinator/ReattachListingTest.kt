@@ -45,12 +45,14 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.support.EPOCH_MS
 import com.amplifyframework.storage.s3.client.support.ETAG_1
 import com.amplifyframework.storage.s3.client.support.EngineHarness
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
 import com.amplifyframework.storage.s3.client.support.RecordingTransferStore
 import com.amplifyframework.storage.s3.client.support.SAVED_DOWNLOAD_KEY
 import com.amplifyframework.storage.s3.client.support.SAVED_OBJECT
 import com.amplifyframework.storage.s3.client.support.SAVED_UPLOAD_KEY
+import com.amplifyframework.storage.s3.client.support.abortsSent
 import com.amplifyframework.storage.s3.client.support.engineTest
 import com.amplifyframework.storage.s3.client.support.gets
 import com.amplifyframework.storage.s3.client.support.partialObject
@@ -58,6 +60,7 @@ import com.amplifyframework.storage.s3.client.support.photos
 import com.amplifyframework.storage.s3.client.support.putSucceeds
 import com.amplifyframework.storage.s3.client.support.puts
 import com.amplifyframework.storage.s3.client.support.register
+import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.savedDownload
 import com.amplifyframework.storage.s3.client.support.savedUpload
 import com.amplifyframework.storage.s3.client.support.savedUploadData
@@ -65,6 +68,7 @@ import com.amplifyframework.storage.s3.client.support.serves
 import com.amplifyframework.storage.s3.client.support.stagedCopy
 import com.amplifyframework.storage.s3.client.support.submitUpload
 import com.amplifyframework.storage.s3.client.support.testContext
+import com.amplifyframework.storage.s3.client.support.throwing
 import com.amplifyframework.storage.s3.client.support.waitsFor
 import com.amplifyframework.testutils.assertions.shouldBeFailure
 import com.amplifyframework.testutils.assertions.shouldBeSuccess
@@ -730,17 +734,18 @@ class ReattachListingTest {
 
     /**
      * An upload no machine can go on from fails, is listed once as failed with its multipart upload named as to be
-     * aborted, and its record is then kept, marked delivered with its upload ID, for cleanup's abort (Swift's
-     * testARecordItCannotRebuildIsListedOnceAsFailed, with a state this version doesn't know in place of a part size
-     * the plan would change).
+     * aborted, and startup cleanup sends its abort; while that fails, its record is kept, marked delivered with its
+     * upload ID, for a later abort (Swift's testARecordItCannotRebuildIsListedOnceAsFailed, with a state this version
+     * doesn't know in place of a part size the plan would change).
      *
-     * - Given: an upload saved in a state this version doesn't know, as upload `mpu-1`
+     * - Given: an upload saved in a state this version doesn't know, as upload `mpu-1`, and S3 failing its abort with a
+     *   403 no retry gets past
      * - When:
      *    - the transfers are listed, and listed again
      * - Then:
      *    - the first list has it, failed, with its file, its result `AmplifyS3TransferException` naming the multipart
      *      upload to abort; the store got it failed at its next revision, 4, then, after the list, delivered at 5,
-     *      both with the upload ID; nothing was sent, and the second list is empty
+     *      both with the upload ID; S3 got only the abort of `mpu-1`, and the second list is empty
      */
     @Test
     fun `a record no machine can go on from is listed once as failed, then kept delivered for its abort`() =
@@ -748,6 +753,7 @@ class ReattachListingTest {
             // Given
             val local = source()
             engine.store.seed(savedUpload(local, status = StoredStatus.of("uploading")).copy(uploadId = "mpu-1"))
+            engine.transport.script(ABORT, throwing(s3Failure(403, "InvalidAccessKeyId")))
 
             // When
             val listed = engine.list().shouldBeSuccess().data
@@ -767,7 +773,7 @@ class ReattachListingTest {
                 listOf(4L, TransferStatus.FAILED, false, "mpu-1"),
                 listOf(5L, TransferStatus.FAILED, true, "mpu-1")
             )
-            engine.transport.calls.shouldBeEmpty()
+            engine.transport.abortsSent shouldBe listOf("mpu-1")
             again.shouldBeEmpty()
         }
 
@@ -826,18 +832,20 @@ class ReattachListingTest {
         }
 
     /**
-     * A cancelled multipart upload no handle got, still to be aborted, is listed once, and its record stays, marked
-     * delivered with its upload ID, for startup cleanup to abort; one whose result a handle already got only waits for
-     * its abort, so a list leaves it alone (Swift's testACancelledMultipartUploadStillToBeAbortedIsKeptMarkedDelivered
-     * and testADeliveredRecordThatOnlyAwaitsItsAbortIsLeftAlone).
+     * A cancelled multipart upload no handle got, still to be aborted, is listed once; startup cleanup's abort of it
+     * fails, so its record stays, marked delivered with its upload ID, for a later abort; one whose result a handle
+     * already got only waits for its abort, which cleanup sends, so a list leaves it alone (Swift's
+     * testACancelledMultipartUploadWhoseAbortFailsIsKeptMarkedDelivered and
+     * testADeliveredRecordThatOnlyAwaitsItsAbortIsLeftToCleanup).
      *
      * - Given: a multipart upload saved cancelled with its upload ID `mpu-1`, not delivered, and one saved cancelled
-     *   and delivered with `mpu-2`
+     *   and delivered with `mpu-2`, whose aborts S3 fails with 403s no retry gets past
      * - When:
      *    - the transfers are listed, and listed again
      * - Then:
      *    - the first list has the undelivered one alone, cancelled; its record is written again at its next revision,
-     *      delivered, with its upload ID; the other is never written; S3 got no call, and the second list is empty
+     *      delivered, with its upload ID; the other is never written; S3 got the two aborts, and the second list is
+     *      empty
      */
     @Test
     fun `a cancelled multipart upload still owing its abort is listed once, then kept delivered`() =
@@ -856,6 +864,11 @@ class ReattachListingTest {
                 partSize = 5_242_880
             )
             engine.store.seed(cancelled, delivered)
+            engine.transport.script(
+                ABORT,
+                throwing(s3Failure(403, "InvalidAccessKeyId")),
+                throwing(s3Failure(403, "InvalidAccessKeyId"))
+            )
 
             // When
             val listed = engine.list().shouldBeSuccess().data
@@ -871,7 +884,7 @@ class ReattachListingTest {
             } shouldBe
                 listOf(listOf("a-upload", 4L, true, "mpu-1", TransferStatus.CANCELLED))
             engine.store.writes.none { it.contains("b-upload") }.shouldBeTrue()
-            engine.transport.calls.shouldBeEmpty()
+            engine.transport.abortsSent shouldBe listOf("mpu-1", "mpu-2")
             again.shouldBeEmpty()
         }
 

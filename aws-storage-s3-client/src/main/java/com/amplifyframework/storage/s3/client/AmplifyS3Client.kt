@@ -99,7 +99,11 @@ class AmplifyS3Client internal constructor(
      * Uploads [local], an absolute path, to [path]; returns at once and never fails at the call: every error comes
      * through `result()`. Persisted and resumed after a process death; multipart above `multipartUploadThreshold`,
      * whose abort after a failure or a cancel `result()` doesn't wait for; [local] must not change. Two metadata names
-     * equal but for case fail a multipart upload with [AmplifyS3ValidationException] before any request.
+     * equal but for case fail a multipart upload with [AmplifyS3ValidationException] before any request. After a
+     * restart, one that isn't paused, has no multipart upload S3 began, and hadn't run for more than 7 days fails with
+     * [AmplifyS3TransferException], and one whose [local] changed, or is gone while it isn't paused, with
+     * [AmplifyS3LocalFileException], unless S3 already has every part of its multipart upload, which S3's answers then
+     * decide without the file; a paused one whose file is gone is checked again at its resume.
      */
     @JvmOverloads
     fun uploadFile(
@@ -142,7 +146,8 @@ class AmplifyS3Client internal constructor(
      * ETag: if the object changed, the download starts over once for the new version, whose ETag the result's item has,
      * and fails with [AmplifyS3ServiceException] if it changes again. Once every byte has arrived, a pause does
      * nothing, and a cancel waits for the file to be put in place: the download completes if the rename succeeds, and
-     * ends cancelled if it fails.
+     * ends cancelled if it fails. After a restart, one that isn't paused or putting its file in place and hadn't run
+     * for more than 7 days fails with [AmplifyS3TransferException].
      */
     @JvmOverloads
     fun downloadFile(
@@ -247,12 +252,15 @@ class AmplifyS3Client internal constructor(
     /**
      * The bucket's unfinished uploadFile, uploadData and downloadFile transfers whose object key is known, this
      * process's and earlier ones', oldest first, plus each finished one whose result no `result()` call returned, with
-     * its result ready. One call hands such a result out, as it returns: a caller cancelled before then leaves it for
-     * the next call, but one cancelled after, as under `withContext`, `withTimeout` or `async`, loses it, so call this
+     * its result ready: one is kept for 7 days after it finished, and the next cleanup of the bucket's store after that
+     * removes it. One call hands such a result out, as it returns: a caller cancelled before then leaves it for the
+     * next call, but one cancelled after, as under `withContext`, `withTimeout` or `async`, loses it, so call this
      * directly in the coroutine that uses the list. A referenced operation comes back as the same instance; never a
-     * downloadData. Past 1,000 finished ones in memory, one whose operation the app let go of waits in the store for a
-     * later launch. An earlier launch's upload whose file, or uploadData's staged copy, is missing or no longer the
-     * same file fails with [AmplifyS3LocalFileException] before its next PutObject, UploadPart or
+     * downloadData. An earlier process's transfer that [uploadFile] and [downloadFile] say fails after a restart for
+     * its age is listed failed; one that fails for its file is listed as it stood, and its operation fails once the
+     * file is checked. Past 1,000 finished ones in memory, one whose operation the app let go of waits in the store
+     * for a later launch. An earlier launch's upload whose file, or uploadData's staged copy, is missing or no longer
+     * the same file fails with [AmplifyS3LocalFileException] before its next PutObject, UploadPart or
      * CompleteMultipartUpload. Fails with [AmplifyS3TransferException] while the bucket's transfer store can't be
      * read, as before the device's first unlock, with [AmplifyS3ConfigurationException] where WorkManager isn't
      * initialized, and with [AmplifyS3ValidationException] for a bucket `clientConfiguration.buckets` lacks or whose
