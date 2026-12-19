@@ -93,6 +93,14 @@ internal class RecordingTransferStore(
     /** Holds [records], as an earlier launch left them, without recording writes. */
     fun seed(vararg records: TransferRecord) = lock.withLock { records.forEach { table.upsert(it) } }
 
+    /** Holds [parts] of records seeded before, each at its record's next revision, as an earlier launch wrote them. */
+    fun seedParts(vararg parts: PartRecord) = lock.withLock {
+        parts.forEach { part ->
+            val record = checkNotNull(table.load().firstOrNull { it.record.id == part.transferId }).record
+            check(table.upsertPart(part, record.revision + 1)) { "A seeded part should be written." }
+        }
+    }
+
     override suspend fun open(): StoreMode = call("open") { mode }
 
     override suspend fun load(): List<StoredTransfer> = call("load") { table.load() }

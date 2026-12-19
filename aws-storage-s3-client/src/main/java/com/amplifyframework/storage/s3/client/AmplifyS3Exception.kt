@@ -116,8 +116,8 @@ class AmplifyS3LocalFileException(
 ) : AmplifyS3Exception(message, recoverySuggestion, cause)
 
 /**
- * A transfer stalled, a stored transfer had not run for more than 7 days, or `listTransfers` couldn't read the transfer
- * store now; a store failure never fails a transfer.
+ * A transfer stalled, a stored transfer had not run for more than 7 days or could not be resumed, or `listTransfers`
+ * couldn't read the transfer store now; a store failure never fails a transfer.
  */
 @ExperimentalAmplifyApi
 class AmplifyS3TransferException(

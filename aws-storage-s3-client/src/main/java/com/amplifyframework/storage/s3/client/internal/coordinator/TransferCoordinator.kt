@@ -34,6 +34,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellat
 import com.amplifyframework.storage.s3.client.internal.machines.MachineContext
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
+import com.amplifyframework.storage.s3.client.internal.machines.TransferMachine
 import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
 import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.GrantState
@@ -50,6 +51,8 @@ import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
 import com.amplifyframework.storage.s3.client.internal.store.PartRecord
 import com.amplifyframework.storage.s3.client.internal.store.StoredError
+import com.amplifyframework.storage.s3.client.internal.store.StoredTransfer
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
@@ -111,7 +114,7 @@ import kotlinx.coroutines.selects.select
  *   S3's not found clears it, as an abort does, and so does its `AccessDenied`, which a later try would meet too; any
  *   other failure the policy gives up on leaves it for startup cleanup. A cancel withdraws the Create its transfer
  *   parked, and a control request the transfer sends after its cancel isn't held for the gate: either ends
- *   interrupted, unsent.
+ *   interrupted, unsent. A rebuilt upload ended unbound has its abort wait for a context, as in Swift.
  * - **The hold (§5.9).** While a persisted transfer is runnable, or one that isn't while the process is known not to
  *   be visible, its hold machine keeps the scope's hold work enqueued, and each run attached here holds the process
  *   until nothing has been runnable for 5 s; from API 31 a run grants only while job-backed (§5.8). At a stop of one,
@@ -128,13 +131,25 @@ import kotlinx.coroutines.selects.select
  *   longer wants is cancelled, and a staged file that reaches no machine is deleted, in order with the writes. A
  *   staging isn't an attempt: the gate doesn't hold it, a block doesn't cut it, and its transfer hears the gate's
  *   changes only once an attempt of its upload runs.
- * - **Users (§5.16).** A transfer holds a user of its client's context from its submit until its delivery. Each effect
- *   it launches that carries the context or its transport, sent, unsent or cut short, holds one of its own from its
- *   launch until its result is applied; its staging, which carries neither, holds none, as Swift's stageData. Each
- *   upload ID's abort holds one from its request until its last try is answered, through its parks and backoffs, each
- *   try with one more. So a closed client's SDK clients close only once its last transfer is delivered, its last such
- *   effect has ended and its last abort is done. Binding skips a closed context, and each settle closes the context,
- *   if still held, of a client the GC collected (D36).
+ * - **Users (§5.16).** A transfer holds a user of its client's context from its submit, or a rebuilt one's bind, until
+ *   its delivery. Each effect it launches that carries the context or its transport, sent, unsent or cut short, holds
+ *   one of its own from its launch until its result is applied; its staging, which carries neither, holds none, as
+ *   Swift's stageData. Each upload ID's abort holds one from its request until its last try is answered, through its
+ *   parks and backoffs, each try with one more. So a closed client's SDK clients close only once its last transfer is
+ *   delivered, its last such effect has ended and its last abort is done. Binding skips a closed context, and each
+ *   settle closes the context, if still held, of a client the GC collected (D36).
+ * - **Reattach (§5.17).** The first need for the store loads it, once per store epoch: a warm start, a persisted
+ *   submit, a list or a hold run. Each unfinished record no transfer here has is rebuilt into its machine, an
+ *   uploadData's of its staged copy in the staging directory the load reads off the pump, with no handle, and waits for
+ *   a client's context, which it then keeps with one of its users until its delivery: the first one bound here, else
+ *   the first registered, whose user it can take, never a closed or collected one (§5.10). One saved paused whose bind
+ *   would save and send nothing takes one only at its resume, as Swift's takes one at its first request; a resume of
+ *   one shown paused, and each pause or resume after it, waits for that bind; a cancel goes through at once, drops what
+ *   is held and holds nothing after it, so a download it ends takes no context while its partial is deleted. A record
+ *   no machine can go on from is saved failed, its upload ID kept for its abort, and an uploadData's staged copy then
+ *   deleted; it and each finished record no handle got are kept for listTransfers, up to 1,000, holding no user. A
+ *   transfer taken in before the load's records were applied is never rebuilt, and a store out of reach is read again
+ *   at the next need.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
@@ -183,17 +198,18 @@ internal class TransferCoordinator(
     private val writerScope =
         CoroutineScope(SupervisorJob() + writerLane + CoroutineName("amplify-s3-$hash16-writer") + lost)
     private val releases = environment.releaseQueues()
+
+    // Read only off the pump, by the staging effect and the store's load: the first read creates the app's directory.
+    private val stagingDirectory: () -> File = { environment.locations(scope).stagingDirectory }
     private val writer = StoreWriter(
         store = environment.stores(scope, writerLane),
         scope = writerScope,
         hash16 = hash16,
         logger = logger,
         acknowledge = { inbox.trySend(CoordinatorInput.Persisted(it)) },
-        loaded = { epoch, result -> inbox.trySend(CoordinatorInput.Loaded(epoch, result)) }
+        loaded = { epoch, result -> inbox.trySend(CoordinatorInput.Loaded(epoch, result)) },
+        stagingDirectory = stagingDirectory
     )
-
-    // Read only by the staging effect, off the pump: the first read reads the app's directory, which creates it.
-    private val stagingDirectory: () -> File = { environment.locations(scope).stagingDirectory }
 
     // The pump's state, which only the pump reads or writes.
     private val entries = LinkedHashMap<TransferId, TransferEntry>()
@@ -203,7 +219,23 @@ internal class TransferCoordinator(
 
     // Each upload ID's abort until it clears or the policy fails it: sent, waiting for the gate or backing off (T4).
     private val aborts = HashMap<String, AbortRun>()
+
+    // Unbound rebuilt uploads' aborts, which wait for a context past their end (Swift's ContextWait.outlivesTransfer).
+    private val abortsAwaitingContext = LinkedHashMap<String, AbortRequest>()
     private var reattach: Reattach = Reattach.Idle
+
+    // Finished transfers no handle got, of earlier launches or failed by reattach, kept for listTransfers (PR 29).
+    private val undelivered = LinkedHashMap<TransferId, UndeliveredTransfer>()
+
+    // The transfers taken in before a load's records were applied, whose records a load after a failed one may hold:
+    // never rebuilt, though one may have finished and gone meanwhile (§5.17 step 3, SW-C6).
+    private val takenInBeforeLoad = HashSet<TransferId>()
+
+    // The transfers rebuilt from the store that wait for a client's context (§5.10), in load order.
+    private val unbound = LinkedHashSet<TransferId>()
+
+    // listTransfers' waits for the load in flight, which its end completes (PR 29).
+    private val reattachWaiters = mutableListOf<CompletableDeferred<Reattach?>>()
     private var storeEpoch = 0
     private var lastEffect = 0L
     private var lastSequence = 0L
@@ -309,7 +341,11 @@ internal class TransferCoordinator(
         return false
     }
 
-    /** A client registered for the scope: its context can bind transfers no client submitted. Lock-safe. */
+    /**
+     * A client registered for the scope, or one that lists (§4.7, PR 29): its context can bind transfers no client
+     * submitted. Only a bind that binds something, an open context not bound here yet or a rebuilt transfer that can
+     * run once bound, is a runnable transition (§5.9). Lock-safe.
+     */
     override fun bind(context: ServiceContext) {
         inbox.trySend(CoordinatorInput.Bind(context))
     }
@@ -317,6 +353,22 @@ internal class TransferCoordinator(
     /** A client was built for the scope: loads the store, so transfers of an earlier launch resume. Lock-safe. */
     fun warmStart() {
         inbox.trySend(CoordinatorInput.WarmStart)
+    }
+
+    /**
+     * The list trigger (§5.17): binds [context], as a client that lists is bound (§5.10), loads the store unless it is
+     * loaded, and returns how far reattach came once the load's records are applied, a store out of reach with the
+     * store's own error; null once the coordinator has stopped. listTransfers (PR 29) binds its client with [bind]
+     * first, then checks WorkManager, then calls this, in §4.7's order, so a list that fails the check still binds. A
+     * cancelled caller leaves nothing waiting past the load's end.
+     */
+    suspend fun awaitReattach(context: ServiceContext): Reattach? {
+        val done = CompletableDeferred<Reattach?>()
+        if (!inbox.trySend(CoordinatorInput.AwaitReattach(context, done)).isSuccess) return null
+        return select {
+            done.onAwait { it }
+            pumpScope.coroutineContext.job.onJoin { null }
+        }
     }
 
     /** The process's grant changed, as its monitor posts each change (§5.8). Lock-safe. */
@@ -414,21 +466,26 @@ internal class TransferCoordinator(
         is CoordinatorInput.Progress -> input.tag.transfer
         is CoordinatorInput.Persisted -> input.token.transfer
         is CoordinatorInput.Released -> input.id
-        // A tick's steps each guard their own transfer; the hold's inputs fail transfers only through guarded steps.
+        // A tick's, a load's and a bind's steps each guard their own transfer; the hold's inputs fail transfers only
+        // through guarded steps.
         is CoordinatorInput.Submit, is CoordinatorInput.Bind, CoordinatorInput.WarmStart, is CoordinatorInput.Loaded,
-        is CoordinatorInput.Tick, is CoordinatorInput.Grant, is CoordinatorInput.Network, is CoordinatorInput.Barrier,
-        is CoordinatorInput.Snapshot, is CoordinatorInput.HoldAttached, is CoordinatorInput.HoldDetached,
-        is CoordinatorInput.WorkOp -> null
+        is CoordinatorInput.AwaitReattach, is CoordinatorInput.Tick, is CoordinatorInput.Grant,
+        is CoordinatorInput.Network, is CoordinatorInput.Barrier, is CoordinatorInput.Snapshot,
+        is CoordinatorInput.HoldAttached, is CoordinatorInput.HoldDetached, is CoordinatorInput.WorkOp -> null
     }
 
     private fun apply(input: CoordinatorInput) {
         PumpDispatcher.checkCurrent()
         when (input) {
-            is CoordinatorInput.Submit -> submitNow(input.request)
-            is CoordinatorInput.Bind -> {
-                bindNow(input.context)
-                hold.transition()
+            // Its client's context, bound, binds the transfers rebuilt from the store that wait for one.
+            is CoordinatorInput.Submit -> {
+                submitNow(input.request)
+                // A bind's defect is no fault of the transfer just taken in.
+                current = null
+                bindRebuilt()
             }
+            is CoordinatorInput.Bind -> bindClient(input.context)
+            is CoordinatorInput.AwaitReattach -> awaitedReattach(input.context, input.done)
             CoordinatorInput.WarmStart -> warmStarted()
             is CoordinatorInput.Loaded -> loaded(input.epoch, input.result)
             is CoordinatorInput.Command -> commanded(input.id, input.command)
@@ -501,14 +558,59 @@ internal class TransferCoordinator(
         if (holds != null && !workManagerChecked) probeWorkManager()
     }
 
+    // A list's need for the store: its client's context is bound, as a listing client's is (§5.10), and its wait ends
+    // once the load's records are applied, at once if none is in flight, a bind or a need that threw included.
+    private fun awaitedReattach(context: ServiceContext, done: CompletableDeferred<Reattach?>) {
+        try {
+            bindClient(context)
+            needStore()
+        } finally {
+            if (reattach is Reattach.Loading) {
+                reattachWaiters += done
+            } else {
+                val state = reattach
+                later { done.complete(state) }
+            }
+        }
+    }
+
+    // A registered or listing client's context binds the rebuilt transfers waiting for one (§5.10). Only a bind that
+    // binds something is a runnable transition: a context new here, or a rebuilt transfer that can run once bound,
+    // whose bind raises its own. One bound already binds nothing, so it leaves the app's cancel of the hold work
+    // standing (D53), unless the load a list needs then binds a rebuilt transfer that can run.
+    private fun bindClient(context: ServiceContext) {
+        if (bindNow(context)) hold.transition()
+        bindRebuilt()
+    }
+
     private fun commanded(id: TransferId, command: TransferCommand) {
         // A transfer waiting for WorkManager's answer hears its commands, in order, once its machine starts.
         awaitingWorkManager[id]?.let { awaiting ->
             awaiting.commands += command
             return
         }
-        entries[id]?.let { commanded(it, command) }
+        val entry = entries[id]
+        if (entry != null && holdsUntilBound(entry, command)) {
+            entry.heldCommands += command
+            // Bound now if one is available, as Swift's at its first request; only a throwing step fails its transfer.
+            current = null
+            bindRebuilt()
+            return
+        }
+        // A cancel drops what is held at once.
+        if (command == TransferCommand.CANCEL) entry?.heldCommands?.clear()
+        entry?.let { commanded(it, command) }
         if (command == TransferCommand.RESUME) hold.transition()
+    }
+
+    // A rebuilt transfer waiting for a client's context holds a resume while shown paused, whose request would have no
+    // transport, and each pause or resume after it, which its machine hears in order once bound (§5.10); a cancel goes
+    // through at once, as in Swift, dropping what is held, and nothing is held after it.
+    private fun holdsUntilBound(entry: TransferEntry, command: TransferCommand): Boolean {
+        if (entry.context != null || entry.outcome != null || entry.cancelRequested) return false
+        if (command == TransferCommand.CANCEL) return false
+        return entry.heldCommands.isNotEmpty() ||
+            (command == TransferCommand.RESUME && entry.reported.state == S3TransferState.PAUSED)
     }
 
     // Through regate, as the network is, so attempts in flight hear it. Regained visibility is a runnable transition:
@@ -596,13 +698,18 @@ internal class TransferCoordinator(
         entry.ownedFile = request.machine.ownedFile
         entry.operation = releases.track(request.id, request.operation)
         entries[request.id] = entry
+        // A load that reads the store after one that failed may hold its records, which it then spares.
+        if (entry.persisted && reattach !is Reattach.Done && reattach !is Reattach.Refused) {
+            takenInBeforeLoad += request.id
+        }
         // The store loads before the first write of the first persisted transfer, which the writer then follows.
         if (entry.persisted) needStore() else unpersistedRunning += 1
         step(entry, if (rebuilt == null) TransferEvent.Start else TransferEvent.Bound(request.context))
         hold.transition()
     }
 
-    private fun bindNow(context: ServiceContext) {
+    // Returns whether [context] is new here and bindable, so its bind binds something.
+    private fun bindNow(context: ServiceContext): Boolean {
         var known = false
         // Each weak reference read once; the cleared ones go, and so do the closed ones, which never bind again (D36).
         bound.removeAll { reference ->
@@ -610,7 +717,9 @@ internal class TransferCoordinator(
             if (held === context) known = true
             held == null || !held.isBindable
         }
-        if (!known && context.isBindable) bound += WeakReference(context)
+        if (known || !context.isBindable) return false
+        bound += WeakReference(context)
+        return true
     }
 
     // The contexts a rebuilt transfer may take, in §5.10's order: those bound here first, then those registered, none
@@ -618,6 +727,63 @@ internal class TransferCoordinator(
     private fun availableContexts(): List<ServiceContext> {
         val first = bound.mapNotNull { it.get() }.filter { it.isBindable }
         return first + registered().filter { candidate -> candidate.isBindable && first.none { it === candidate } }
+    }
+
+    // Each transfer rebuilt from the store that wants a client's context takes the first available whose user it takes
+    // (§5.10, §5.16), and keeps both until its delivery: it hears the commands held for it, in order, as a machine
+    // waiting for its context, then `Bound`, and restarts unless paused. One that can run once bound is a runnable
+    // transition, a paused one not (D53). Then each abort waiting for a context takes one, holding its own user.
+    private fun bindRebuilt() {
+        if (unbound.isEmpty() && abortsAwaitingContext.isEmpty()) return
+        val candidates = ArrayDeque(availableContexts())
+        var boundRunnable = false
+        for (id in unbound.toList()) {
+            val entry = entries[id]?.takeIf { it.outcome == null && it.context == null }
+            if (entry == null) {
+                unbound -= id
+                continue
+            }
+            // Its machine's getter under its guard: a throw fails only it, whose end drops it from unbound.
+            var wants = false
+            guarded(entry) { wants = wantsContext(entry) }
+            if (!wants) continue
+            val context = takeUser(candidates) ?: break
+            unbound -= id
+            guarded(entry) {
+                entry.context = context
+                entry.holdsUser = true
+                val held = entry.heldCommands.toList()
+                entry.heldCommands.clear()
+                held.forEach { commanded(entry, it) }
+                step(entry, TransferEvent.Bound(context))
+                if (entry.holdRunnable) boundRunnable = true
+            }
+        }
+        if (boundRunnable) hold.transition()
+        for ((uploadId, request) in abortsAwaitingContext.toList()) {
+            val context = takeUser(candidates) ?: break
+            // Each apart: one whose start throws has given back its user and still waits, and the next still goes.
+            try {
+                startAbort(request, context, user = context)
+                abortsAwaitingContext -= uploadId
+            } catch (e: Throwable) {
+                defect(null, e)
+            }
+        }
+    }
+
+    // Wanted now unless no command is held and its machine wants none yet, as one saved paused or one ending doesn't.
+    private fun wantsContext(entry: TransferEntry): Boolean = entry.heldCommands.isNotEmpty() ||
+        entry.machine.wantsContext
+
+    // The first of [candidates] whose user acquireForBind takes; one that refuses, closed or collected since it was
+    // read, goes, never asked again.
+    private fun takeUser(candidates: ArrayDeque<ServiceContext>): ServiceContext? {
+        while (true) {
+            val context = candidates.firstOrNull() ?: return null
+            if (context.acquireForBind()) return context
+            candidates.removeFirst()
+        }
     }
 
     // Gives [event] to the machine at [now] and carries out what it returns, in order; a finished transfer absorbs it
@@ -686,7 +852,8 @@ internal class TransferCoordinator(
         }
         if (progress == entry.reported) return
         entry.reported = progress
-        entry.handle.publish(progress)
+        // One rebuilt from the store has no handle until listTransfers makes it one (PR 29).
+        entry.handle?.publish(progress)
     }
 
     // The hold's counts (§5.9): an unfinished transfer its handle doesn't show paused is runnable, whatever it waits for.
@@ -709,8 +876,10 @@ internal class TransferCoordinator(
             return
         }
         when (action) {
-            is TransferAction.ResolveKey ->
-                launch(entry, EffectRequest.ResolveKey(action.path, entry.context), io, user = userFor(entry))
+            is TransferAction.ResolveKey -> {
+                val user = userFor(entry)
+                launch(entry, EffectRequest.ResolveKey(action.path, user), io, user = user)
+            }
             is TransferAction.Inspect ->
                 launch(entry, EffectRequest.Inspect(action.file, environment.inspector), blockingIo, user = null)
             is TransferAction.CheckDestination -> launch(
@@ -789,7 +958,7 @@ internal class TransferCoordinator(
         send: Boolean = true
     ): EffectId {
         val counter = ProgressCounter(tag, request.payload) { inbox.trySend(CoordinatorInput.Progress(it.tag, it)) }
-        val transport = environment.transports(entry.context)
+        val transport = environment.transports(checkNotNull(entry.context) { UNBOUND })
         val attempt = EffectRequest.Attempt(tag, request, transport, counter)
         val effect = launch(entry, attempt, io, run = send, user = userFor(entry))
         entry.attempts[tag] = AttemptState(effect, request, gate)
@@ -837,7 +1006,7 @@ internal class TransferCoordinator(
         when (reattach) {
             is Reattach.Loading -> entry.pendingStage = source
             is Reattach.Done -> launchStage(entry, source)
-            Reattach.Idle, is Reattach.Refused, Reattach.OutOfReach -> skipStage(entry)
+            Reattach.Idle, is Reattach.Refused, is Reattach.OutOfReach -> skipStage(entry)
         }
     }
 
@@ -1083,11 +1252,17 @@ internal class TransferCoordinator(
     }
 
     private fun enqueue(entry: TransferEntry, write: StoreWriter.Write): Boolean {
-        val token = StoreToken(entry.id, lastWrite + 1)
+        if (!enqueue(entry.id, write)) return false
+        entry.unacknowledgedWrite = lastWrite
+        return true
+    }
+
+    // A write of transfer [id], with or without an entry, in order with every other.
+    private fun enqueue(id: TransferId, write: StoreWriter.Write): Boolean {
+        val token = StoreToken(id, lastWrite + 1)
         if (!writer.enqueue(write, token)) return false
         lastWrite = token.write
         pendingWrites += 1
-        entry.unacknowledgedWrite = token.write
         return true
     }
 
@@ -1128,23 +1303,32 @@ internal class TransferCoordinator(
         entry.parked.clear()
         entry.deadline = null
         entry.pendingStage = null
+        entry.heldCommands.clear()
+        unbound -= entry.id
         if (!entry.persisted) unpersistedRunning -= 1
         countRunnable(entry)
         // Its staging among them, which deletes its file.
         effects.filterValues { it.owner == entry.id && it.request.endsWithTransfer }.keys.forEach { cancel(it) }
     }
 
-    // Once its last write is acknowledged (T3): the handle gets the result, and the files the transfer leaves go.
+    // Once its last write is acknowledged (T3): the handle gets the result, and the files the transfer leaves go. One
+    // with no handle, rebuilt from the store, keeps its result for listTransfers (PR 29), its record undelivered.
     private fun deliver(entry: TransferEntry) {
         val outcome = entry.outcome ?: return
-        if (entry.deliveredToHandle) return
+        if (entry.deliveredToHandle || entry.resultKept) return
         // Read, and the handle finished, before the latch: a getter that throws leaves it for the guard to deliver.
         val last = if (entry.broken) entry.reported else entry.machine.progress
-        entry.handle.finish(outcome, last)
-        entry.deliveredToHandle = true
-        // Its user goes at its delivery, taken or not, as Swift's closeRecord lets go of the transfer's context: a
-        // closed client's SDK clients wait for no result() (§5.16). An effect still running that carries the context or
-        // its transport holds a user of its own.
+        val handle = entry.handle
+        if (handle == null) {
+            entry.resultKept = true
+            logger.debug { "Transfer coordinator $hash16 keeps transfer ${entry.id.value}'s result for a list." }
+        } else {
+            handle.finish(outcome, last)
+            entry.deliveredToHandle = true
+        }
+        // Its user goes at its delivery, taken, kept for a list or not, as Swift's closeRecord lets go of the transfer's
+        // context: a closed client's SDK clients wait for no result() (§5.16). An effect still running that carries the
+        // context or its transport holds a user of its own.
         giveBackUser(entry)
         // Never listed, so nothing more to keep; a persisted one stays until its result is taken.
         if (!entry.persisted) removeEntry(entry)
@@ -1158,16 +1342,17 @@ internal class TransferCoordinator(
     // control, never its result, so any other handle's notice is dropped.
     private fun taken(id: TransferId) {
         val entry = entries[id] ?: return
-        if (entry.deliveredToHandle && entry.handle.taken) closeRecord(entry)
+        if (entry.deliveredToHandle && entry.handle?.taken == true) closeRecord(entry)
     }
 
     // Swift's closeRecord, at delivery, taking (D35) and the abort's end: a pending abort keeps the upload ID, marked
     // delivered once taken; a cleared or refused one deletes a taken record and drops an untaken one's ID; a failed one
     // keeps the ID for startup cleanup, marked delivered once taken; with none, a taken record goes unless it owes an
-    // abort, which keeps it marked delivered. The listTransfers PR settles its hand-outs here too.
+    // abort, which keeps it marked delivered. A result kept for listTransfers counts as untaken; the listTransfers PR
+    // settles its hand-outs here too.
     private fun closeRecord(entry: TransferEntry) {
-        if (!entry.deliveredToHandle) return
-        val taken = entry.handle.taken
+        if (!entry.deliveredToHandle && !entry.resultKept) return
+        val taken = entry.handle?.taken == true
         val record = entry.record
         when (entry.abort) {
             is AbortState.Pending -> if (taken) rewrite(entry) { it.copy(delivered = true) }
@@ -1207,11 +1392,11 @@ internal class TransferCoordinator(
         if (entries.remove(entry.id) === entry) giveBackUser(entry)
     }
 
-    // Gives back the user [entry]'s submit took, once: the last user of a closed client closes its SDK clients.
+    // Gives back the user [entry]'s submit or bind took, once: the last user of a closed client closes its SDK clients.
     private fun giveBackUser(entry: TransferEntry) {
         if (!entry.holdsUser) return
         entry.holdsUser = false
-        entry.context.release()
+        entry.context?.release()
     }
 
     // A user of its own for an effect that carries [entry]'s context or its transport, from its launch until its result
@@ -1220,9 +1405,10 @@ internal class TransferCoordinator(
     // Safe to take: the entry holds its own until its delivery, and only its steps, which end before that, launch its
     // effects and request its aborts.
     private fun userFor(entry: TransferEntry): ServiceContext {
+        val context = checkNotNull(entry.context) { UNBOUND }
         check(entry.holdsUser) { "Transfer ${entry.id.value} launched an effect after its delivery." }
-        entry.context.retain()
-        return entry.context
+        context.retain()
+        return context
     }
 
     // Fails the handle of a submit the coordinator never took in, and gives back the user its submit took. A handle
@@ -1244,11 +1430,27 @@ internal class TransferCoordinator(
         // Of its own upload, which its record names: the record waits for it, or for the one in flight of that ID.
         if (entry.record?.uploadId == request.uploadId) entry.abort = AbortState.Pending(request.uploadId)
         // One abort per upload ID at a time, its retries included (T4).
-        if (request.uploadId in aborts) return
+        if (request.uploadId in aborts || request.uploadId in abortsAwaitingContext) return
+        // A rebuilt upload ended before its bind: the abort waits for a context (bindRebuilt).
+        val context = entry.context
+        if (context == null) {
+            abortsAwaitingContext[request.uploadId] = request
+            return
+        }
         // Its user from its request until its last try is answered, parked, backing off or sent, since it can outlive
         // its transfer's delivery: a closed client's abort still goes with that client's credentials (§5.16).
-        val effect = EffectRequest.Abort(request, environment.transports(entry.context))
-        val run = AbortRun(effect, userFor(entry), gate)
+        startAbort(request, context, userFor(entry))
+    }
+
+    // Sends [request] with [context]'s transport, holding [user] until its last try is answered.
+    private fun startAbort(request: AbortRequest, context: ServiceContext, user: ServiceContext) {
+        // A run that can't be made gives back the user it was handed.
+        val run = try {
+            AbortRun(EffectRequest.Abort(request, environment.transports(context)), user, gate)
+        } catch (e: Throwable) {
+            user.release()
+            throw e
+        }
         aborts[request.uploadId] = run
         sendAbort(run)
     }
@@ -1316,31 +1518,159 @@ internal class TransferCoordinator(
         return true
     }
 
-    // A need for the store: the first persisted submit, a warm start or a hold run, which start the gate's monitors
-    // too. One load at a time; one that couldn't reach the store is asked again at the next need, when the store
-    // retries its open if its wait is over.
+    // A need for the store: the first persisted submit, a warm start, a list or a hold run, which start the gate's
+    // monitors too. One load at a time; one that couldn't reach the store is asked again at the next need, when the
+    // store retries its open if its wait is over.
     private fun needStore() {
         environment.monitors.start()
-        if (reattach != Reattach.Idle && reattach != Reattach.OutOfReach) return
+        if (reattach != Reattach.Idle && reattach !is Reattach.OutOfReach) return
         val epoch = storeEpoch + 1
         if (!writer.load(epoch)) return
         storeEpoch = epoch
         reattach = Reattach.Loading(epoch)
     }
 
-    // The reattach PR rebuilds the loaded records; until then they stay in the store. The stagings that waited for the
-    // load go on, on a store that holds its file, and else keep their bytes in memory (G9).
+    // Load [epoch]'s records, which reattach applies (§5.17), and then each list's wait ends and the stagings that
+    // waited for the load go on, on a store that holds its file, and else keep their bytes in memory (G9), also once
+    // applying the records threw, as Swift's defer ends the waits. A store that keeps its records in memory has none of
+    // earlier launches; one out of reach is read again at the next need, sparing the transfers taken in until then.
     private fun loaded(epoch: Int, result: LoadResult) {
         if (reattach != Reattach.Loading(epoch)) return
-        reattach = when (result) {
-            is LoadResult.Records -> {
-                logger.debug { "Transfer coordinator $hash16 loaded ${result.transfers.size} saved transfers." }
-                Reattach.Done(epoch, result.transfers.map { it.record.id })
+        try {
+            when (result) {
+                is LoadResult.Records -> {
+                    // Done first, so the steps of the transfers it rebuilds see the load through.
+                    reattach = Reattach.Done(epoch, result.transfers.map { it.record.id })
+                    reattachRecords(result.transfers, result.stagingDirectory)
+                }
+                is LoadResult.MemoryOnly -> {
+                    reattach = Reattach.Refused(result.reason)
+                    takenInBeforeLoad.clear()
+                }
+                is LoadResult.Unreadable -> reattach = Reattach.OutOfReach(result.error)
             }
-            is LoadResult.MemoryOnly -> Reattach.Refused(result.reason)
-            is LoadResult.Unreadable -> Reattach.OutOfReach
+        } finally {
+            val state = reattach
+            val waiters = reattachWaiters.toList()
+            reattachWaiters.clear()
+            if (waiters.isNotEmpty()) later { waiters.forEach { it.complete(state) } }
+            resolvePendingStages()
         }
-        resolvePendingStages()
+    }
+
+    // Applies a load's records, oldest first (§5.17 step 3). Each record no transfer here has, and none taken in
+    // before the load: an unfinished one is rebuilt into its machine, an uploadData's of its copy in
+    // [stagingDirectory], or failed if none can go on from it; a finished one no handle got is kept for listTransfers,
+    // up to the limit, the rest left in the store, as a delivered one that only owes its abort is, for cleanup. The
+    // rebuilt ones then take a client's context, if one is available.
+    private fun reattachRecords(stored: List<StoredTransfer>, stagingDirectory: File?) {
+        val takenIn = takenInBeforeLoad.toSet()
+        takenInBeforeLoad.clear()
+        var rebuilt = 0
+        var kept = 0
+        var failed = 0
+        var skipped = 0
+        var left = 0
+        stored.forEach { transfer ->
+            val record = transfer.record
+            val id = record.id
+            if (id in takenIn || id in entries || id in awaitingWorkManager || id in undelivered) return@forEach
+            if (record.isTerminal) {
+                if (record.delivered) return@forEach
+                if (undelivered.size >= UNDELIVERED_LIMIT) {
+                    left += 1
+                    return@forEach
+                }
+                val finished = UndeliveredTransfer.loaded(record, ++lastSequence)
+                if (finished == null) {
+                    skipped += 1
+                } else {
+                    undelivered[id] = finished
+                    kept += 1
+                }
+                return@forEach
+            }
+            guarded(id, null) {
+                val machine = rebuiltMachine(
+                    transfer,
+                    scope,
+                    stagingDirectory,
+                    environment.inspector::isSameFile,
+                    environment.partialFiles
+                )
+                if (machine == null) {
+                    failed += 1
+                    if (!failUnrebuilt(record, stagingDirectory)) left += 1
+                } else {
+                    takeIn(record, machine)
+                    rebuilt += 1
+                }
+            }
+        }
+        logger.debug {
+            "Transfer coordinator $hash16 loaded ${stored.size} saved transfers: it rebuilt $rebuilt, kept $kept " +
+                "finished ones for a list, failed $failed it can't resume and skipped $skipped with no result; " +
+                "it left $left finished ones in its store, past the $UNDELIVERED_LIMIT it keeps."
+        }
+        bindRebuilt()
+        val waiting = unbound.count { id -> entries[id]?.let { wantsContext(it) } == true }
+        if (waiting > 0) {
+            logger.debug { "Transfer coordinator $hash16: $waiting rebuilt transfers wait for a client of the bucket." }
+        }
+    }
+
+    // Takes in transfer [record], rebuilt into [machine]: it goes on from the record's revision, creation and order,
+    // with no handle until listTransfers makes one and no context until one binds it (§5.10). Not a submit, it neither
+    // waits for WorkManager's probe nor is refused, and counts for the hold from this first step, which shows it.
+    private fun takeIn(record: TransferRecord, machine: TransferMachine) {
+        val entry = TransferEntry(
+            id = record.id,
+            kind = checkNotNull(record.kind as? TransferKind) { "Transfer ${record.id.value}'s kind isn't known." },
+            machine = machine,
+            handle = null,
+            context = null,
+            sequence = ++lastSequence,
+            createdAtMs = record.createdAtMs,
+            reported = machine.progress
+        )
+        entry.recordSequence = record.sequence
+        entry.revision = record.revision
+        entry.record = record
+        entries[record.id] = entry
+        unbound += record.id
+        carryOutStep(entry, emptyList(), dueAt = null)
+    }
+
+    // An unfinished [record] no machine can go on from fails (§5.17 step 3): a download's partial goes first, as a
+    // failed download's does (§5.15), so a death between the two leaves the record to fail again, not an orphan file;
+    // then it is saved failed and undelivered at its next revision, dated now, its upload ID kept for cleanup's abort,
+    // and only then an uploadData's staged copy goes, as an ended upload's does (§5.15). It is kept for listTransfers
+    // unless the limit is reached; returns whether it is.
+    private fun failUnrebuilt(record: TransferRecord, stagingDirectory: File?): Boolean {
+        val error = ReattachErrors.cannotResume(record)
+        val failed = record.copy(
+            revision = record.revision + 1,
+            status = TransferStatus.FAILED,
+            updatedAtMs = clock.wallNow(),
+            delivered = false,
+            lastError = StoredError.of(error)
+        )
+        unrebuiltPartial(record)?.let { writer.deleteFiles(record.id, listOf(it)) }
+        enqueue(record.id, StoreWriter.Write.Upsert(failed))
+        record.stagedCopy(stagingDirectory)?.let { writer.deleteFiles(record.id, listOf(it)) }
+        logger.debug { "Transfer coordinator $hash16 failed saved transfer ${record.id.value}: it can't resume it." }
+        if (undelivered.size >= UNDELIVERED_LIMIT) return false
+        undelivered[record.id] =
+            UndeliveredTransfer(failed, Result.Failure(error), failed.finalProgress, ++lastSequence)
+        return true
+    }
+
+    // The partial file a download's [record] names beside its local file, if it names both.
+    private fun unrebuiltPartial(record: TransferRecord): File? {
+        if (record.kind != TransferKind.DOWNLOAD_FILE) return null
+        val name = record.partialName ?: return null
+        val directory = record.localPath?.takeIf { it.isAbsolute }?.parentFile ?: return null
+        return File(directory, name)
     }
 
     // Gives Due, at the time the wake woke, to every transfer whose deadline has passed, earliest first, and sends each
@@ -1675,6 +2005,7 @@ internal class TransferCoordinator(
         contexts = availableContexts(),
         reattach = reattach,
         abortsInFlight = aborts.keys.toSet(),
+        abortsAwaitingContext = abortsAwaitingContext.keys.toList(),
         slotsInUse = slotHolds.size,
         slotsHeld = entries.values.associate { entry -> entry.id to entry.slotsHeld },
         parked = entries.values.associate { entry -> entry.id to entry.parked.keys.toList() },
@@ -1689,7 +2020,12 @@ internal class TransferCoordinator(
         hold = hold.snapshot(),
         holdRunnable = persistedRunnable + unpersistedRunnable,
         importancePollAt = importancePollAt,
-        awaitingWorkManager = awaitingWorkManager.keys.toList()
+        awaitingWorkManager = awaitingWorkManager.keys.toList(),
+        transferContexts = entries.values.associate { entry -> entry.id to entry.context },
+        undelivered = undelivered.values.toList(),
+        keptResults = entries.values.filter { it.resultKept }.associate { it.id to checkNotNull(it.outcome) },
+        reattachWaiters = reattachWaiters.size,
+        takenInBeforeLoad = takenInBeforeLoad.size
     )
 
     private class RunningEffect(
@@ -1741,7 +2077,16 @@ internal class TransferCoordinator(
         /** How often the importance is read while §5.8 says it may change with no callback: 30 s. */
         const val IMPORTANCE_POLL_INTERVAL = 30_000_000_000L
 
+        /**
+         * How many finished transfers no handle got it keeps for listTransfers from a load, those reattach failed
+         * included, so an app that never lists them doesn't fill its memory (§5.17 step 3); the rest wait in the store.
+         */
+        const val UNDELIVERED_LIMIT = 1_000
+
         private const val STOPPED = "The coordinator has stopped."
+
+        // A transfer rebuilt from the store asks for no request before a client's context binds it.
+        private const val UNBOUND = "A transfer asked for a request before a client's context bound it."
 
         // How long startup cleanup sends a failed abort again, from its record's last write (§5.18, D51): Swift's
         // staleDays.
@@ -1760,22 +2105,6 @@ internal class TransferCoordinator(
     }
 }
 
-/** How far loading the store has come: once per store epoch; the reattach PR rebuilds what a load finds. */
-internal sealed interface Reattach {
-    data object Idle : Reattach
-
-    data class Loading(val epoch: Int) : Reattach
-
-    /** Load [epoch] read the records of [loaded]. */
-    data class Done(val epoch: Int, val loaded: List<TransferId>) : Reattach
-
-    /** The store keeps its records in memory for its life: no hold, staging or sweep (G9). */
-    data class Refused(val reason: MemoryOnlyReason) : Reattach
-
-    /** The store could not be opened or read; the next need asks again. */
-    data object OutOfReach : Reattach
-}
-
 /** What a coordinator holds, for tests. */
 internal data class CoordinatorSnapshot(
     val transfers: List<TransferId>,
@@ -1789,6 +2118,8 @@ internal data class CoordinatorSnapshot(
     val contexts: List<ServiceContext>,
     val reattach: Reattach,
     val abortsInFlight: Set<String>,
+    /** The upload IDs whose aborts wait for a client's context, their rebuilt uploads ended unbound, in order. */
+    val abortsAwaitingContext: List<String>,
     /** The data-request slots its running attempts hold. */
     val slotsInUse: Int,
     val slotsHeld: Map<TransferId, Int>,
@@ -1810,5 +2141,15 @@ internal data class CoordinatorSnapshot(
     /** When the importance is next read for the 30 s poll; null for no poll. */
     val importancePollAt: Long?,
     /** The persisted submits waiting for WorkManager's answer before they start (D53), in order. */
-    val awaitingWorkManager: List<TransferId>
+    val awaitingWorkManager: List<TransferId>,
+    /** Each transfer's client context; null for one rebuilt from the store that no client's has bound yet. */
+    val transferContexts: Map<TransferId, ServiceContext?>,
+    /** The finished transfers no handle got that it keeps for listTransfers, oldest first. */
+    val undelivered: List<UndeliveredTransfer>,
+    /** The results of transfers rebuilt from the store that finished with no handle, kept for listTransfers. */
+    val keptResults: Map<TransferId, TransferOutcome>,
+    /** The lists waiting for the load in flight. */
+    val reattachWaiters: Int,
+    /** The transfers it took in before a load's records were applied, which that load spares. */
+    val takenInBeforeLoad: Int
 )

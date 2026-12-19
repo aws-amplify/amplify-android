@@ -61,6 +61,15 @@ internal interface TransferMachine {
         get() = null
 
     /**
+     * Whether, rebuilt and waiting for a client's context, it wants one now: false while its bind would save and send
+     * nothing, as one saved paused with no parts to check, which takes one only once a command needs it, as Swift's
+     * takes one at its first effect that needs credentials (§5.10), or a download that is ending. Read only before its
+     * bind.
+     */
+    val wantsContext: Boolean
+        get() = true
+
+    /**
      * Whether it still awaits the result of attempt [tag], which it stopped (T6); the coordinator forgets a stop the
      * machine took as ended, as a multipart upload takes one at its 30 s, so whatever that attempt reports is dropped.
      */

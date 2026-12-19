@@ -85,7 +85,11 @@ import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.store.SQLiteTransferStore
+import com.amplifyframework.storage.s3.client.internal.store.StoredKind
+import com.amplifyframework.storage.s3.client.internal.store.StoredStatus
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
+import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreLocation
 import com.amplifyframework.storage.s3.client.internal.transport.AndroidDownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.CreateRequest
@@ -113,6 +117,7 @@ import com.amplifyframework.storage.s3.client.support.Answer
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.DownloadSubmitted
+import com.amplifyframework.storage.s3.client.support.EPOCH_MS
 import com.amplifyframework.storage.s3.client.support.ETAG_2
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport
@@ -129,6 +134,7 @@ import com.amplifyframework.storage.s3.client.support.JvmStagingFiles
 import com.amplifyframework.storage.s3.client.support.MultipartFixture
 import com.amplifyframework.storage.s3.client.support.MultipartFixture.PART_SIZE
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
+import com.amplifyframework.storage.s3.client.support.RecordingTransferStore
 import com.amplifyframework.storage.s3.client.support.S3Call
 import com.amplifyframework.storage.s3.client.support.ScriptedMachine
 import com.amplifyframework.storage.s3.client.support.Submitted
@@ -186,6 +192,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestCoroutineScheduler
@@ -1663,8 +1670,63 @@ class ErrorPrivacyTest {
                 val closed = testContext(IdentityIdProvider { identityId }).apply { close() }
                 engine.submit(TestTransferMachine(engine.log, key = key), context = closed)
             }
+        },
+        // Reattach (§5.17): what a record an earlier process saved ends with when no machine can go on from it, or
+        // when it finished keeping no error; its key names the identity ID, and its file is under the app's files.
+        Source("an upload saved in a state this version doesn't know", null, cause = Cause.NONE, given = { saved }) {
+            reattachFailure(savedRecord(TransferKind.UPLOAD_FILE, StoredStatus.of("uploading")))
+        },
+        Source("a multipart upload saved in an unknown state", null, cause = Cause.NONE, given = { saved }) {
+            val unknown = savedRecord(TransferKind.UPLOAD_FILE, StoredStatus.of("uploading"))
+            reattachFailure(unknown.copy(uploadId = "mpu-1"))
+        },
+        Source("a download saved without its partial's name", null, cause = Cause.NONE, given = { saved }) {
+            reattachFailure(savedRecord(TransferKind.DOWNLOAD_FILE, TransferStatus.IN_PROGRESS))
+        },
+        Source("a transfer of a kind this version doesn't know", null, cause = Cause.NONE, given = { saved }) {
+            reattachFailure(savedRecord(StoredKind.of("upload_stream"), TransferStatus.IN_PROGRESS))
+        },
+        Source("a failed upload saved without its error", null, cause = Cause.NONE, given = { saved }) {
+            reattachFailure(savedRecord(TransferKind.UPLOAD_FILE, TransferStatus.FAILED))
+        },
+        Source("a cancelled transfer of an unknown kind, no error kept", null, cause = Cause.NONE, given = { saved }) {
+            reattachFailure(savedRecord(StoredKind.of("upload_stream"), TransferStatus.CANCELLED))
         }
     )
+
+    // What a reattach source's record holds that no rendering may: its key and its local file's path.
+    private val saved: List<String>
+        get() = listOf(key, File(localPath, "saved.jpg").path)
+
+    // A record an earlier process saved of [kind] in [status], of the private key from a file under the app's files,
+    // without what a machine needs to go on from it but its kind and status.
+    private fun savedRecord(kind: StoredKind, status: StoredStatus) = TransferRecord(
+        id = TransferId.random(),
+        revision = 1,
+        sequence = 1,
+        kind = kind,
+        status = status,
+        key = key,
+        createdAtMs = EPOCH_MS,
+        updatedAtMs = EPOCH_MS,
+        localPath = File(localPath, "saved.jpg")
+    )
+
+    // What reattach ends [record] with, which an earlier process saved: the result an engine of its own keeps for a
+    // list once its store loads. The engine stops afterwards, and its end is checked.
+    private suspend fun reattachFailure(record: TransferRecord): AmplifyS3Exception {
+        val scheduler = TestCoroutineScheduler()
+        val engine = EngineHarness(scheduler, RecordingTransferStore().apply { seed(record) })
+        engine.coordinator.warmStart()
+        scheduler.advanceUntilIdle()
+        val snapshot = CoroutineScope(engine.dispatcher).async { engine.coordinator.snapshot() }
+        scheduler.advanceUntilIdle()
+        val error = (snapshot.await().undelivered.single().outcome as Result.Failure).error
+        CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
+        scheduler.advanceUntilIdle()
+        engine.checkEnd()
+        return error
+    }
 
     // What a saved transfer of the private key fails with when the hold's WorkManager can't be had: [error] is what
     // its getInstance threw. The engine stops afterwards, and its end is checked.

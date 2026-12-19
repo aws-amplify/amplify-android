@@ -118,7 +118,9 @@ class AmplifyS3Client internal constructor(
      * [AmplifyS3LocalFileException] before writing anything; one that runs out of room while it stages fails with it
      * too. It is [S3TransferState.WAITING] while its key resolves and it is staged, or [S3TransferState.PAUSED] if
      * paused meanwhile, and the staging runs on; a pause or a resume then carries over to the upload. The staged copy
-     * is kept while the upload is paused, and deleted once the result is saved.
+     * is kept while the upload is paused, and deleted once the result is saved; one that goes missing, changes or can't
+     * be read during the upload, after the app restarts included, fails it with [AmplifyS3LocalFileException], unless
+     * S3 already has every part of its multipart upload after a restart.
      */
     @JvmOverloads
     fun uploadData(
@@ -257,9 +259,10 @@ class AmplifyS3Client internal constructor(
      * the calls and transfers it started run on with its providers, and a call made as it closes does either; its own
      * SDK clients close once they are done, and [s3Client] stays open. A failed or cancelled multipart upload still
      * sends its AbortMultipartUpload after close(), retries included, signed with this client's credentials, and
-     * close() doesn't wait for it. Idempotent, thread-safe, returns at once. Close clients you are done with: until the
-     * GC collects it, an unclosed client's credentials can still resume saved transfers, and its SDK clients close only
-     * after the transfers that outlive it, or never if none does.
+     * close() doesn't wait for it. From then on, as once the GC collects an unclosed client, no saved transfer takes
+     * its credentials, but one that took them before keeps them. Idempotent, thread-safe, returns at once. Close
+     * clients you are done with: until the GC collects it, an unclosed client's credentials can still resume saved
+     * transfers, and its SDK clients close only after the transfers that outlive it, or never if none does.
      */
     fun close() = closeShell()
 }

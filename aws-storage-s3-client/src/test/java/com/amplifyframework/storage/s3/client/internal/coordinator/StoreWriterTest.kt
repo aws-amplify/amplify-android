@@ -14,10 +14,13 @@
  */
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
+import com.amplifyframework.foundation.logging.LogLevel
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.store.InMemoryTransferStore
 import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
 import com.amplifyframework.storage.s3.client.internal.store.StoreMode
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
+import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.store.TransferStore
 import com.amplifyframework.storage.s3.client.support.JitteredStore
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
@@ -34,6 +37,7 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
@@ -68,14 +72,19 @@ class StoreWriterTest {
     private val acknowledged = CopyOnWriteArrayList<StoreToken>()
     private val loads = CopyOnWriteArrayList<Pair<Int, LoadResult>>()
 
-    // A writer on a lane of the test's scheduler, as a coordinator makes it.
-    private fun TestScope.writer(store: TransferStore) = StoreWriter(
+    // A writer on a lane of the test's scheduler, as a coordinator makes it, its scope's staging directory [staging]'s.
+    private fun TestScope.writer(
+        store: TransferStore,
+        logger: RecordingLogger = RecordingLogger(),
+        staging: () -> File = { error("This test's scope stages nothing.") }
+    ) = StoreWriter(
         store = store,
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler).limitedParallelism(1)),
         hash16 = photos.hash16,
-        logger = RecordingLogger(),
+        logger = logger,
         acknowledge = { acknowledged += it },
-        loaded = { epoch, result -> loads += epoch to result }
+        loaded = { epoch, result -> loads += epoch to result },
+        stagingDirectory = staging
     )
 
     private fun token(id: String, write: Long) = StoreToken(TransferId(id), write)
@@ -150,6 +159,50 @@ class StoreWriterTest {
                 it.second.shouldBeInstanceOf<LoadResult.Unreadable>().error.message shouldBe
                     "The test store failed on purpose."
             }
+        }
+
+    @Test
+    fun `a load reads the staging directory only for an unfinished uploadData naming its copy`() =
+        runTest(timeout = 10.seconds) {
+            // Given: stores each holding one record: an uploadFile with a staged name, a finished uploadData, an
+            // unfinished one naming no copy, and one naming its copy, over writers that count their reads of the
+            // staging directory; then the last record over a writer whose read throws
+            val directory = folder.newFolder()
+            val unfinished = testRecord("data", kind = TransferKind.UPLOAD_DATA).copy(stagedName = "data.data")
+            val records = listOf(
+                testRecord("file").copy(stagedName = "file.data"),
+                unfinished.copy(status = TransferStatus.COMPLETED),
+                unfinished.copy(stagedName = null),
+                unfinished
+            )
+            val reads = AtomicInteger()
+            val logger = RecordingLogger()
+
+            // When: each is loaded
+            records.forEachIndexed { index, record ->
+                val store = InMemoryTransferStore().apply { upsert(record) }
+                writer(store) { directory.also { reads.incrementAndGet() } }.run {
+                    load(epoch = index)
+                    flush()
+                }
+            }
+            val throwing = InMemoryTransferStore().apply { upsert(unfinished) }
+            writer(throwing, logger) { error("No directory.") }.run {
+                load(epoch = 4)
+                flush()
+            }
+
+            // Then: only the record naming its copy had the directory read, once, which its load carries; the read
+            // that threw loads the records with no directory, and logs only the scope and the error's class
+            reads.get() shouldBe 1
+            loads.map { it.second.shouldBeInstanceOf<LoadResult.Records>().stagingDirectory } shouldBe
+                listOf(null, null, null, directory, null)
+            loads.map { result -> (result.second as LoadResult.Records).transfers.map { it.record.id.value } } shouldBe
+                listOf(listOf("file"), listOf("data"), listOf("data"), listOf("data"), listOf("data"))
+            logger.messages shouldBe listOf(
+                LogLevel.Debug to "The writer of store ${photos.hash16} could not read its staging directory, on " +
+                    "java.lang.IllegalStateException."
+            )
         }
 
     @Test

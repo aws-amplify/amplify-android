@@ -102,9 +102,10 @@ import kotlin.time.Instant
  *   found shorter than the bytes kept, as when something cut or deleted it, goes on from what it holds; one the app may
  *   no longer open, found by an attempt or by the move's fsync, an empty object's too, goes on from 0 under the next
  *   partial name, which a confirmed record names before any attempt makes the file, the old file deleted if it can be
- *   (spike S13). A rebuilt download, from its record ([rebuilt]), waits for its client's context; then it goes on from
- *   its checkpoint, a partial without a pin from 0, and a `moving` one, whose repair is part of its move, completes if
- *   its rename was made, else moves.
+ *   (spike S13). A rebuilt download, from its record ([rebuilt]), waits for its client's context, but one saved paused
+ *   wants none until a resume, and one that ends first none ([wantsContext]); once bound it goes on from its
+ *   checkpoint, a partial without a pin from 0, and a `moving` one, whose repair is part of its move, completes if its
+ *   rename was made, else moves.
  * - Two departures from [TransferMachine]'s rules: the sink is the transfer's, which a copy shares, and downloadData's
  *   finish reads it, once its checkpoint is in and no effect writes it.
  */
@@ -178,6 +179,10 @@ internal class DownloadMachine private constructor(
 
     override val deadline: Long?
         get() = (phase as? Phase.BackingOff)?.until
+
+    // Only while waiting for its bind: rebuilt paused, or ending, its bind would save and send nothing.
+    override val wantsContext: Boolean
+        get() = phase is Phase.Reattaching
 
     private val state: S3TransferState
         get() = when (val current = phase) {

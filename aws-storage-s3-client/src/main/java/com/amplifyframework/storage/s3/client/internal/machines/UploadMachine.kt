@@ -28,6 +28,7 @@ import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
@@ -49,6 +50,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
 import com.amplifyframework.storage.s3.client.internal.transport.UploadDataErrors
 import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
 import com.amplifyframework.storage.s3.client.internal.transport.UploadSourceErrors
+import com.amplifyframework.storage.s3.client.internal.transport.storedIdentity
 import java.io.File
 
 /** What an upload asks for, but what it sends, fixed when its operation returns; the machine's copies share it. */
@@ -145,13 +147,20 @@ internal sealed interface UploadSource {
  * - its record is written once the key resolves, at each pause and resume, and at its end (§5.11); uploadData's owns
  *   its staged copy, and its failures of it have the copy's texts, as Swift's do. A stop of the hold run that kept the
  *   process asks for nothing ([holdStopped]), since a single PutObject has nothing to checkpoint, and a multipart
- *   upload's machine, which gets it too, has nothing either (§5.9).
+ *   upload's machine, which gets it too, has nothing either (§5.9);
+ * - rebuilt from its record ([rebuilt]), the app's file or uploadData's staged copy, it waits for a client's context
+ *   (§5.10), the gate's changes asking nothing of it, then saves its restart, inspects its file again, as every
+ *   attempt after the first does, and sends it whole, from byte 0, with its record's stall timeout, else that
+ *   client's (D15); one saved paused stays paused, wanting no context ([wantsContext]), until a resume, which inspects
+ *   the file first.
  */
 internal class UploadMachine private constructor(
     private val upload: UploadRequest,
     // Swapped once for its array's release, as the upload ends or goes to its multipart upload.
     private var source: UploadSource,
-    private val watchdog: StallWatchdog?,
+    private var watchdog: StallWatchdog?,
+    // Whether it takes its client's stall timeout once a context binds it: rebuilt from a record with none of its own.
+    private var inheritsStallTimeout: Boolean,
     private val sameFile: (stored: SourceIdentity, now: SourceIdentity, file: File) -> Boolean,
     phase: Phase,
     private var identity: SourceIdentity?,
@@ -178,6 +187,7 @@ internal class UploadMachine private constructor(
         upload,
         source,
         watchdog,
+        inheritsStallTimeout = false,
         sameFile,
         Phase.Idle,
         identity = null,
@@ -245,6 +255,14 @@ internal class UploadMachine private constructor(
             return (source as? UploadSource.StagedCopy)?.file
         }
 
+    // Rebuilt paused, its bind saves and sends nothing, so it takes a context only once a resume needs one.
+    override val wantsContext: Boolean
+        get() {
+            PumpDispatcher.checkCurrent()
+            multipart?.let { return it.wantsContext }
+            return phase != Phase.Paused
+        }
+
     // A stop of the hold run (§5.9) leaves nothing to save: the record already holds what a relaunch needs, and a
     // PutObject can't go on from a byte, so a killed attempt is sent again whole. The attempt in flight runs on. Handed
     // to a multipart upload, it is that machine's.
@@ -266,6 +284,7 @@ internal class UploadMachine private constructor(
             upload,
             source,
             watchdog?.copy(),
+            inheritsStallTimeout,
             sameFile,
             phase,
             identity,
@@ -297,9 +316,10 @@ internal class UploadMachine private constructor(
             TransferEvent.Due -> due(context)
             // Startup cleanup's verdict on a transfer it loaded (§5.18).
             is TransferEvent.Fail -> cancelLive() + finish(failure(event.error))
-            // Never rebound: reattach is PR 28's. uploadData stages before its upload starts, and a single-part upload
-            // checks, moves and checkpoints nothing, reads no download's response, and asks to confirm no write.
-            is TransferEvent.Bound, TransferEvent.DestinationChecked, is TransferEvent.DestinationFailed,
+            is TransferEvent.Bound -> bound(event.context)
+            // uploadData stages before its upload starts, and a single-part upload checks, moves and checkpoints
+            // nothing, reads no download's response, and asks to confirm no write.
+            TransferEvent.DestinationChecked, is TransferEvent.DestinationFailed,
             is TransferEvent.SpaceChecked, is TransferEvent.Staged, is TransferEvent.StageFailed,
             TransferEvent.StageSkipped, is TransferEvent.AttemptStarted, is TransferEvent.Checkpointed,
             is TransferEvent.CheckpointFailed, is TransferEvent.Moved, is TransferEvent.MoveFailed,
@@ -319,6 +339,21 @@ internal class UploadMachine private constructor(
             // Nothing to inspect: the headers, the size and the path, as after a file's checks.
             is UploadSource.Bytes -> checked(paused = false, context)
         }
+    }
+
+    // A rebuilt upload has its client's context, and that client's stall timeout unless its record had one (D15): it
+    // saves its restart, so its record is dated from this launch, and inspects its file before it sends it again whole
+    // (§5.17 step 4). One paused meanwhile asks for the inspection, then saves itself paused, as Swift's link does, so
+    // the answer is ignored; one rebuilt paused stays paused.
+    private fun bound(context: ServiceContext): List<TransferAction> {
+        if (inheritsStallTimeout) {
+            inheritsStallTimeout = false
+            watchdog = StallWatchdog.of(context.settings.progressStallTimeout)
+        }
+        val current = phase as? Phase.Reattaching ?: return emptyList()
+        val check = verify()
+        if (current.paused) return check + pause()
+        return persist(WriteReason.RESTARTED) + check
     }
 
     // As in Swift, the phase alone decides what an answer does: while Verifying, the first to come decides, one asked
@@ -549,6 +584,11 @@ internal class UploadMachine private constructor(
             phase = Phase.Inspecting(paused = true)
             emptyList()
         }
+        // Its record already says how it stood: it saves itself paused once bound (bound).
+        is Phase.Reattaching -> {
+            phase = Phase.Reattaching(paused = true)
+            emptyList()
+        }
         is Phase.Resolving -> {
             phase = Phase.Resolving(paused = true)
             emptyList()
@@ -575,6 +615,10 @@ internal class UploadMachine private constructor(
     private fun resume(): List<TransferAction> = when (val current = phase) {
         is Phase.Inspecting -> {
             phase = Phase.Inspecting(paused = false)
+            emptyList()
+        }
+        is Phase.Reattaching -> {
+            phase = Phase.Reattaching(paused = false)
             emptyList()
         }
         is Phase.Resolving -> {
@@ -660,6 +704,7 @@ internal class UploadMachine private constructor(
         get() = when (val current = phase) {
             is Phase.Inspecting -> if (current.paused) S3TransferState.PAUSED else S3TransferState.WAITING
             is Phase.Resolving -> if (current.paused) S3TransferState.PAUSED else S3TransferState.WAITING
+            is Phase.Reattaching -> if (current.paused) S3TransferState.PAUSED else S3TransferState.WAITING
             Phase.Paused -> S3TransferState.PAUSED
             is Phase.Running -> S3TransferState.IN_PROGRESS
             // No bytes move: it waits for the file's checks, the key, a slot or its next attempt.
@@ -679,10 +724,13 @@ internal class UploadMachine private constructor(
             S3TransferState.CANCELLED -> TransferStatus.CANCELLED
         }
 
-    /** §5.14's upload phases, but reattach's, which is PR 28's, and the hand-off to a multipart upload. */
+    /** §5.14's single-part upload phases, and the hand-off to a multipart upload. */
     sealed interface Phase {
         /** Not started. */
         data object Idle : Phase
+
+        /** Rebuilt from its record, it waits for a client's context (§5.10); [paused] once paused meanwhile. */
+        data class Reattaching(val paused: Boolean) : Phase
 
         /** Its file is inspected; [paused] once paused meanwhile. */
         data class Inspecting(val paused: Boolean) : Phase
@@ -713,6 +761,69 @@ internal class UploadMachine private constructor(
     }
 
     companion object {
+        /**
+         * The single-part [record] saved unfinished, to go on with in [scope]'s bucket once a client's context binds
+         * it, its file checked by [sameFile]: an uploadFile's of the app's file, or an uploadData's of [stagedCopy],
+         * the client's copy its record names, which it still owns. Its key, request and file identity are the
+         * record's, its progress starts at 0 (T9), and its budget is new. A paused one stays paused. Null for a record
+         * it can't go on from: of another kind, finished or of a status it doesn't know, a multipart upload's, or
+         * without its file or its file's identity, or with an encryption this version can't send.
+         */
+        fun rebuilt(
+            record: TransferRecord,
+            scope: ScopeKey,
+            sameFile: (stored: SourceIdentity, now: SourceIdentity, file: File) -> Boolean,
+            stagedCopy: File? = null
+        ): UploadMachine? {
+            val source = when (record.kind) {
+                TransferKind.UPLOAD_FILE ->
+                    UploadSource.AppFile(record.localPath?.takeIf { it.isAbsolute } ?: return null)
+                TransferKind.UPLOAD_DATA -> UploadSource.StagedCopy(stagedCopy ?: return null)
+                else -> return null
+            }
+            val status = record.status as? TransferStatus ?: return null
+            if (status.isTerminal || status == TransferStatus.MOVING) return null
+            // A multipart upload's, which MultipartUploadMachine.rebuilt goes on with from its parts.
+            if (record.partSize != null || record.uploadId != null) return null
+            val identity = storedIdentity(
+                size = record.sourceSize ?: return null,
+                mtimeNs = record.sourceMtimeNs ?: return null,
+                ctimeNs = record.sourceCtimeNs ?: return null,
+                inode = record.sourceInode ?: return null,
+                device = record.sourceDevice ?: return null
+            )
+            val sse = record.sse?.let { it.toOption() ?: return null }
+            val upload = UploadRequest(
+                id = record.id,
+                path = S3Path.fromString(record.key),
+                scope = scope,
+                accelerate = record.accelerate,
+                contentType = record.contentType ?: UploadHeaders.DEFAULT_CONTENT_TYPE,
+                metadata = record.metadata,
+                sse = sse,
+                stallTimeout = record.stallTimeout,
+                // The record has the route: the threshold that chose it, and the part size, aren't read again.
+                multipartUploadThreshold = identity.size,
+                multipartUploadPartSize = PartPlan.MINIMUM_PART_SIZE
+            )
+            return UploadMachine(
+                upload,
+                source,
+                watchdog = record.stallTimeout?.let(StallWatchdog::of),
+                inheritsStallTimeout = record.stallTimeout == null,
+                sameFile = sameFile,
+                phase = if (status == TransferStatus.PAUSED) Phase.Paused else Phase.Reattaching(paused = false),
+                identity = identity,
+                key = record.key,
+                attempt = 0,
+                budget = RetryBudget(),
+                transferred = 0,
+                item = null,
+                stopped = mutableSetOf(),
+                multipart = null
+            )
+        }
+
         /** What a cancel ends an upload with. */
         fun cancelled() = AmplifyS3CancelledException("The upload was cancelled.", "Start the upload again.")
 

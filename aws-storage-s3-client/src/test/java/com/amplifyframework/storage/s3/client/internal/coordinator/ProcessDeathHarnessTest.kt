@@ -19,6 +19,9 @@ import androidx.work.WorkInfo.State.RUNNING
 import androidx.work.WorkInfo.State.SUCCEEDED
 import com.amplifyframework.storage.s3.client.S3TransferState.COMPLETED
 import com.amplifyframework.storage.s3.client.S3TransferState.PAUSED
+import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
+import com.amplifyframework.storage.s3.client.internal.store.StoredStatus
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
 import com.amplifyframework.storage.s3.client.support.ProcessDeathHarness
@@ -28,6 +31,7 @@ import com.amplifyframework.storage.s3.client.support.sqliteStore
 import com.amplifyframework.storage.s3.client.support.videos
 import com.amplifyframework.storage.s3.client.support.waitsFor
 import io.kotest.matchers.shouldBe
+import java.io.File
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -48,6 +52,17 @@ class ProcessDeathHarnessTest {
 
     @get:Rule
     val folder = TemporaryFolder()
+
+    // Each record [scope]'s store in [directory] holds, read between processes: its ID, revision and status.
+    private suspend fun savedStatuses(
+        directory: File,
+        scope: ScopeKey = photos
+    ): List<Triple<TransferId, Long, StoredStatus>> {
+        val store = sqliteStore(directory, scope)
+        val saved = store.load().map { Triple(it.record.id, it.record.revision, it.record.status) }
+        store.close()
+        return saved
+    }
 
     @Test
     fun `a kill at an input boundary keeps exactly the acknowledged writes, and the next process loads them`() =
@@ -77,24 +92,35 @@ class ProcessDeathHarnessTest {
             advanceUntilIdle()
             paused.operation.pause()
             harness.kill(second)
+            val leftBySecond = savedStatuses(directory)
             val third = harness.start()
             third.coordinator.warmStart()
             advanceUntilIdle()
-            val loadedByThird = third.coordinator.snapshot().reattach
+            val byThird = third.coordinator.snapshot()
             harness.killAll()
 
-            // Then: the second found the first's saved transfer alone; the third found it, the finished one kept for
-            // listTransfers, and the third transfer as last saved, in progress; the file says the same
+            // Then: the second found the first's saved transfer alone, and, as no machine goes on from a test
+            // machine's record, saved it failed (§5.17); the third transfer was left as last saved, in progress, its
+            // pause never written. The third process found all three, kept the two finished ones for listTransfers,
+            // and failed the third transfer's record in turn, keeping it too
             loadedBySecond shouldBe Reattach.Done(epoch = 1, loaded = listOf(running.id))
             finished.handle.state shouldBe COMPLETED
-            loadedByThird shouldBe Reattach.Done(epoch = 1, loaded = listOf(running.id, finished.id, paused.id))
-            val store = sqliteStore(directory)
-            store.load().map { it.record.id to it.record.status } shouldBe listOf(
-                running.id to TransferStatus.IN_PROGRESS,
-                finished.id to TransferStatus.COMPLETED,
-                paused.id to TransferStatus.IN_PROGRESS
+            leftBySecond shouldBe listOf(
+                Triple(running.id, 2L, TransferStatus.FAILED),
+                Triple(finished.id, 2L, TransferStatus.COMPLETED),
+                Triple(paused.id, 1L, TransferStatus.IN_PROGRESS)
             )
-            store.close()
+            byThird.reattach shouldBe Reattach.Done(epoch = 1, loaded = listOf(running.id, finished.id, paused.id))
+            byThird.undelivered.map { it.id to it.record.status } shouldBe listOf(
+                running.id to TransferStatus.FAILED,
+                finished.id to TransferStatus.COMPLETED,
+                paused.id to TransferStatus.FAILED
+            )
+            savedStatuses(directory) shouldBe listOf(
+                Triple(running.id, 2L, TransferStatus.FAILED),
+                Triple(finished.id, 2L, TransferStatus.COMPLETED),
+                Triple(paused.id, 2L, TransferStatus.FAILED)
+            )
         }
 
     @Test
@@ -125,6 +151,7 @@ class ProcessDeathHarnessTest {
             yield()
             val statesAtTheKill = listOf(photo.handle.state, video.handle.state)
             harness.kill(first)
+            val leftByTheKill = listOf(photos, videos).map { savedStatuses(directory, it) }
             val second = harness.start()
             val coordinators = listOf(photos, videos).map { second.runtime.registry.coordinator(it) }
             coordinators.forEach { it.warmStart() }
@@ -132,18 +159,20 @@ class ProcessDeathHarnessTest {
             val loaded = coordinators.map { it.snapshot().reattach }
             harness.killAll()
 
-            // Then: each pause was applied before the kill, yet neither paused write was made: the next process loads
-            // each transfer as its first record left it, in progress, and so do the files
+            // Then: each pause was applied before the kill, yet neither paused write was made: the files hold each
+            // transfer as its first record left it, in progress, and the next process loads each so; no machine goes
+            // on from a test machine's record, so reattach then saved each failed (§5.17)
             statesAtTheKill shouldBe listOf(PAUSED, PAUSED)
+            leftByTheKill shouldBe listOf(
+                listOf(Triple(photo.id, 1L, TransferStatus.IN_PROGRESS)),
+                listOf(Triple(video.id, 1L, TransferStatus.IN_PROGRESS))
+            )
             loaded shouldBe listOf(
                 Reattach.Done(epoch = 1, loaded = listOf(photo.id)),
                 Reattach.Done(epoch = 1, loaded = listOf(video.id))
             )
             listOf(photos to photo.id, videos to video.id).forEach { (scope, id) ->
-                val store = sqliteStore(directory, scope)
-                store.load().map { Triple(it.record.id, it.record.revision, it.record.status) } shouldBe
-                    listOf(Triple(id, 1L, TransferStatus.IN_PROGRESS))
-                store.close()
+                savedStatuses(directory, scope) shouldBe listOf(Triple(id, 2L, TransferStatus.FAILED))
             }
         }
 
@@ -151,7 +180,8 @@ class ProcessDeathHarnessTest {
     fun `a kill leaves the hold work ENQUEUED, and a run in the next process attaches and loads the store`() =
         runTest(timeout = 50.seconds) {
             // Given: a first process with a runnable persisted transfer, whose hold run attached
-            val harness = ProcessDeathHarness(folder.newFolder(), testScheduler)
+            val directory = folder.newFolder()
+            val harness = ProcessDeathHarness(directory, testScheduler)
             val first = harness.start()
             val saved = first.submit(first.machine(persists = true, startsAttempt = false), persisted = true)
             advanceUntilIdle()
@@ -175,10 +205,12 @@ class ProcessDeathHarnessTest {
             checkNotNull(second.holds).start()
             advanceUntilIdle()
 
-            // Then: the run built the scope's coordinator and loaded the saved transfer for reattach; with nothing
-            // rebuilt to run, it ended idle once the debounce passed
+            // Then: the run built the scope's coordinator and loaded the saved transfer for reattach, which failed it,
+            // no machine going on from a test machine's record; with nothing to run, it ended idle once the debounce
+            // passed
             second.coordinator.snapshot().reattach shouldBe Reattach.Done(epoch = 1, loaded = listOf(saved.id))
             harness.work.infos(photos).single().state shouldBe SUCCEEDED
             harness.killAll()
+            savedStatuses(directory) shouldBe listOf(Triple(saved.id, 2L, TransferStatus.FAILED))
         }
 }

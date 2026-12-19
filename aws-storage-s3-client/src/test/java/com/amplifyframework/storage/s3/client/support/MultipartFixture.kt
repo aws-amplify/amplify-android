@@ -240,7 +240,7 @@ internal fun MultipartUploadMachine.answer(
 /**
  * Its phase's name: "uploading", "creating paused", "completing cancelled" (while the Complete sent before the cancel
  * runs), "completing backoff", "confirming backoff paused", "confirming after the cancel" (while a HeadObject sent
- * after it runs), "aborting for the Create" …
+ * after it runs), "aborting for the Create", "reattaching paused", "reconciling backoff paused" …
  */
 internal val MultipartUploadMachine.phaseName: String
     get() = when (val current = phase) {
@@ -266,6 +266,12 @@ internal val MultipartUploadMachine.phaseName: String
         }
         is Phase.Aborting -> if (current.awaitingCreate) "aborting for the Create" else "aborting"
         is Phase.Finished -> current.state.name.lowercase()
+        is Phase.Reattaching -> if (current.paused) "reattaching paused" else "reattaching"
+        is Phase.Reconciling -> listOfNotNull(
+            "reconciling",
+            "backoff".takeIf { current.until != null },
+            "paused".takeIf { current.paused }
+        ).joinToString(" ")
     }
 
 /**

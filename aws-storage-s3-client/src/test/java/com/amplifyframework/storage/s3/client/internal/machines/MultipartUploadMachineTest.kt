@@ -1475,7 +1475,7 @@ class MultipartUploadMachineTest {
                     List(5) { describe(control.answer(cut, countable = false)) } shouldBe List(5) { listOf(request) }
                     control.phaseName shouldBe phase
                     control.deadline.shouldBeNull()
-                    control.view.controlBudgets shouldBe List(4) { RetryBudget() }
+                    control.view.controlBudgets shouldBe List(5) { RetryBudget() }
                 }
             }
         }
