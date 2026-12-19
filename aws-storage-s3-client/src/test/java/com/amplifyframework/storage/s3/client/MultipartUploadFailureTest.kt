@@ -307,7 +307,7 @@ class MultipartUploadFailureTest {
         }
 
     @Test
-    fun `a Complete the gate held at the cancel decides, and one more sent after the cancel isn't held`() =
+    fun `a Complete the gate held at the cancel decides, and its failure cancels and aborts the upload`() =
         engineTest(random = fixedRandom(0.5)) { engine ->
             // Given: an upload of 101 bytes whose part runs; the gate then closes, and S3 takes the part, so the
             // Complete waits for the gate, and S3 will answer it with a 500
@@ -334,29 +334,25 @@ class MultipartUploadFailureTest {
             engine.transport.callsOf(COMPLETE).shouldBeEmpty()
             operation.state shouldNotBe S3TransferState.CANCELLED
 
-            // When: the gate opens, so the Complete goes and fails as the policy retries, then closes before its
-            // 0.375 s backoff ends
+            // When: the gate opens, so the Complete goes and fails with a 500 the policy would retry, and the clock
+            // passes that 0.375 s backoff
             engine.bucketCoordinator.grant(grant(visible = true, epoch = 1))
             runCurrent()
-            engine.bucketCoordinator.grant(grant(visible = false, epoch = 2))
+            val error = operation.result().shouldBeFailure().error
             advanceTo(1.0)
 
-            // Then: the one more Complete, sent after the cancel, ends at once, unsent: the upload is cancelled, and
-            // its abort waits for the gate (departure 2 of PR 24)
-            operation.result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
-            runCurrent()
+            // Then: as in Swift, a Complete in flight at a cancel isn't sent again: its failure cancels the upload at
+            // once, and mpu-1 is aborted
+            error.shouldBeInstanceOf<AmplifyS3CancelledException>()
             engine.transport.callsOf(COMPLETE).size shouldBe 1
-            engine.bucketCoordinator.snapshot().parkedAborts shouldBe 1
-            engine.bucketCoordinator.grant(grant(visible = true, epoch = 2))
-            runCurrent()
             engine.transport.abortedUploads shouldBe listOf("mpu-1")
         }
 
     @Test
-    fun `online, the one more Complete a cancel lets go is sent, and decides`() =
+    fun `online, a Complete in flight at a cancel that fails cancels and aborts the upload, none sent again`() =
         engineTest(random = fixedRandom(0.5)) { engine ->
             // Given: an upload of 101 bytes whose first Complete is held, then answered with a 500, and whose second
-            // S3 takes
+            // S3 would take
             val completing = CompletableDeferred<Unit>()
             engine.transport.script(CREATE, created())
             engine.transport.script(UPLOAD_PART, partUploaded)
@@ -370,20 +366,91 @@ class MultipartUploadFailureTest {
             runCurrent()
             val inFlight = engine.transport.callsOf(COMPLETE).size
 
-            // When: it is cancelled while the Complete runs, which then fails as the policy retries, and the clock
-            // reaches the backoff's end, 0.375 s with a jitter of one half
+            // When: it is cancelled while the Complete runs, which then fails as the policy would retry, and the clock
+            // passes that backoff's end, 0.375 s with a jitter of one half
             operation.cancel()
             runCurrent()
+            val deciding = operation.state
             completing.complete(Unit)
             runCurrent()
-            advanceTo(0.375)
+            advanceTo(1.0)
 
-            // Then: the gate is open, so one more Complete went at once, and decides (D41, PR 24's departure 2): the
-            // upload completed with its object, and nothing was aborted
+            // Then: the Complete decided, as Swift's testAPauseOrCancelWhileTheCompleteWaitsToBeSentAgain's in-flight
+            // leg does: its failure cancelled the upload with no Complete sent again, and mpu-1's abort cleared, so
+            // the taken record went
             inFlight shouldBe 1
-            engine.transport.callsOf(COMPLETE).size shouldBe 2
-            operation.state shouldBe S3TransferState.COMPLETED
-            operation.result().shouldBeSuccess().data.item.versionId shouldBe "version-2"
+            deciding shouldBe S3TransferState.IN_PROGRESS
+            operation.result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
+            runCurrent()
+            engine.transport.callsOf(COMPLETE).size shouldBe 1
+            engine.transport.abortedUploads shouldBe listOf("mpu-1")
+            engine.store.stored.shouldBeEmpty()
+        }
+
+    @Test
+    fun `a cancel while the Complete waits to be sent again ends the upload at once and aborts it`() =
+        engineTest(random = fixedRandom(0.5)) { engine ->
+            // Given: an upload of 101 bytes whose Complete S3 answers with a 500, so it waits until 0.375 s to be sent
+            // again, and would then take
+            engine.transport.script(CREATE, created())
+            engine.transport.script(UPLOAD_PART, partUploaded)
+            engine.transport.script(COMPLETE, throwing(s3Failure(500, "InternalError")), completed())
+            engine.transport.script(ABORT, aborted)
+            val operation = engine.client().uploadFile(path, file(101))
+            runCurrent()
+            val waiting = operation.state
+
+            // When: it is cancelled at 0.1 s, and the clock passes 0.375 s
+            advanceTo(0.1)
+            operation.cancel()
+            runCurrent()
+            val cancelled = operation.state
+            advanceTo(1.0)
+
+            // Then: no Complete is in flight, so the cancel ended the upload at once, as Swift's does, and mpu-1 was
+            // aborted; no Complete was sent again
+            waiting shouldBe S3TransferState.WAITING
+            cancelled shouldBe S3TransferState.CANCELLED
+            operation.result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
+            engine.transport.callsOf(COMPLETE).size shouldBe 1
+            engine.transport.abortedUploads shouldBe listOf("mpu-1")
+        }
+
+    @Test
+    fun `a HeadObject a cancelled upload sends while the gate is closed ends unsent, the upload cancelled at once`() =
+        engineTest { engine ->
+            // Given: an upload of 101 bytes whose Complete is in flight when it is cancelled, and the gate then closes;
+            // S3 will answer the Complete with 404 NoSuchUpload
+            val completing = CompletableDeferred<Unit>()
+            engine.transport.script(CREATE, created())
+            engine.transport.script(UPLOAD_PART, partUploaded)
+            engine.transport.script(COMPLETE, waitsFor(completing, throwing(s3Failure(404, "NoSuchUpload"))))
+            engine.transport.script(HEAD, returning(HeadOutcome(101, "\"etag-mpu\"", EPOCH_MS, "version-9")))
+            val operation = engine.client().uploadFile(path, file(101))
+            runCurrent()
+            val id = TransferId(operation.transferId)
+            operation.cancel()
+            runCurrent()
+            engine.bucketCoordinator.grant(grant(visible = false, epoch = 1))
+            runCurrent()
+
+            // When: the Complete's NoSuchUpload comes
+            completing.complete(Unit)
+            runCurrent()
+
+            // Then: the HeadObject it asks for, sent after the cancel, which the closed gate would hold, ended unsent,
+            // so the upload is cancelled at once, nothing parked and nothing to abort, as S3 has no such upload
+            operation.state shouldBe S3TransferState.CANCELLED
+            operation.result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
+            engine.bucketCoordinator.snapshot().run {
+                parked[id].orEmpty().shouldBeEmpty()
+                parkedAborts shouldBe 0
+            }
+
+            // And: once the gate opens, nothing more is sent
+            engine.bucketCoordinator.grant(grant(visible = true, epoch = 1))
+            runCurrent()
+            engine.transport.callsOf(HEAD).shouldBeEmpty()
             engine.transport.callsOf(ABORT).shouldBeEmpty()
         }
 
@@ -580,9 +647,9 @@ class MultipartUploadFailureTest {
             engine.bucketCoordinator.network(usable.copy(blocked = true, epoch = 1))
             advanceTo(3.0)
 
-            // Then: the cut stopped the Complete, uncounted, so the upload asked at once for the one more a cancel lets
-            // go (D41); sent after the cancel, which the closed gate would hold, it ended unsent: the upload is
-            // cancelled, and its record keeps mpu-1, marked delivered once taken, while the abort waits for the gate
+            // Then: the cut stopped the Complete, uncounted, which after the cancel ends the upload cancelled, with no
+            // Complete sent again, as Swift's does at any failure but NoSuchUpload; its record keeps mpu-1, marked
+            // delivered once taken, while the abort waits for the gate
             deciding shouldBe S3TransferState.IN_PROGRESS
             engine.transport.callsOf(COMPLETE).single().cancelled shouldBe true
             operation.result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3CancelledException>()
