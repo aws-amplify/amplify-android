@@ -20,6 +20,37 @@ import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import kotlin.time.Instant
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.selects.select
+
+/**
+ * A listTransfers call's two phases, once its input is sent: awaits [reply], or [stopped]'s end, which gives
+ * [nothing], then [settle]s true as its last step, in the caller's own context, or false on any other path. A caller
+ * cancelled meanwhile hands out nothing, though select returns a reply already complete without checking that.
+ */
+internal suspend fun <T> awaitAndSettle(
+    reply: Deferred<T>,
+    stopped: Job,
+    nothing: T,
+    settle: (taken: Boolean) -> Unit
+): T {
+    var settled = false
+    try {
+        val listed = select<T> {
+            reply.onAwait { it }
+            stopped.onJoin { nothing }
+        }
+        currentCoroutineContext().ensureActive()
+        settle(true)
+        settled = true
+        return listed
+    } finally {
+        if (!settled) settle(false)
+    }
+}
 
 /**
  * [record]'s transfer of [kind] in [bucket], as listTransfers lists it with [listed]'s operation: its key, its local

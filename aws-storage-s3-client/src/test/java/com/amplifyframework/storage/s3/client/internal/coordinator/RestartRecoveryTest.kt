@@ -79,14 +79,14 @@ import org.junit.rules.TemporaryFolder
 import org.junit.rules.Timeout
 
 /**
- * Restart recovery (§5.22, §7 rule 6, D50): the process-death harness kills a process at each crash window this base
- * can reach, over real SQLite stores and the shared fake WorkManager database, and the next process repairs it with
- * what recovery gives it: a client's construction, whose warm start loads each bucket whose store file exists and
- * starts its startup cleanup, WorkManager's re-run of the hold work, which attaches and reattaches, or, for a result, a
- * list. A run with no client waits 10 s for one, then retries; a client built later binds what waits and replaces the
- * backed-off work, and starts the cleanup the run left waiting for a context: an owed abort, or a staged file's sweep.
- * The mid-PutObject and mid-download windows are ReattachRestartTest's, through a hand-sent warm start, and a multipart
- * upload's are left to PRs 24-25.
+ * Restart recovery (§5.22, §7 rule 6, D50): the process-death harness kills a process at each crash window of a
+ * single-part upload and a download, over real SQLite stores and the shared fake WorkManager database, and the next
+ * process repairs it with what recovery gives it: a client's construction, whose warm start loads each bucket whose
+ * store file exists and starts its startup cleanup, WorkManager's re-run of the hold work, which attaches and
+ * reattaches, or, for a result, a list. A run with no client waits 10 s for one, then retries; a client built later
+ * binds what waits and replaces the backed-off work, and starts the cleanup the run left waiting for a context: an
+ * owed abort, or a staged file's sweep. The mid-PutObject, mid-part (multipart) and mid-download windows are
+ * ReattachRestartTest's, through a hand-sent warm start; multipart's Create and Complete windows are still to add.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RestartRecoveryTest {
@@ -698,12 +698,11 @@ class RestartRecoveryTest {
 
     /**
      * A finished record still owing its multipart upload's abort, as a kill before a cancelled upload's abort went
-     * leaves it (§5.22's owed-abort row, seeded: the multipart uploads are PRs 24-25's): WorkManager's re-run in a
-     * process with no client loads it, and startup cleanup waits for a client's context, sending nothing, while the run
-     * holds for none of it and ends idle 5 s after its load; a client built later starts the cleanup at its
-     * registration, and the abort goes with that client's context. Swift's call waits for a cleanup a client made
-     * during it starts (`testACallWaitsForTheStartupCleanupThatAClientCreatedDuringTheWaitStarts`); the plan's run
-     * doesn't.
+     * leaves it (§5.22's owed-abort row, seeded): WorkManager's re-run in a process with no client loads it, and
+     * startup cleanup waits for a client's context, sending nothing, while the run holds for none of it and ends idle
+     * 5 s after its load; a client built later starts the cleanup at its registration, and the abort goes with that
+     * client's context. Swift's call waits for a cleanup a client made during it starts
+     * (`testACallWaitsForTheStartupCleanupThatAClientCreatedDuringTheWaitStarts`); the plan's run doesn't.
      *
      * - Given: a store holding a cancelled upload's delivered record with its upload ID, and its scope's hold work
      *   ENQUEUED and due

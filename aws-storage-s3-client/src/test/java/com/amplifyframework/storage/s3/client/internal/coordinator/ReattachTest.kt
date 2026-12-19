@@ -17,6 +17,7 @@ package com.amplifyframework.storage.s3.client.internal.coordinator
 import androidx.work.ExistingWorkPolicy.REPLACE
 import androidx.work.WorkInfo.State.SUCCEEDED
 import com.amplifyframework.annotations.ExperimentalAmplifyApi
+import com.amplifyframework.foundation.logging.LogLevel
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3CancelledException
 import com.amplifyframework.storage.s3.client.AmplifyS3Client
@@ -727,6 +728,66 @@ class ReattachTest {
             }
             engine.transport.calls.shouldBeEmpty()
         }
+
+    /**
+     * A load whose read of the staging directory threw carries no directory, so an unfinished uploadData naming its
+     * copy, single-part or multipart, is one no machine can go on from: it is saved failed at its next revision and
+     * kept with the upload's texts, the multipart one's naming its abort, its upload ID kept for cleanup, whose abort
+     * of it is the only request. No copy is deleted, since none can be located, and no pump locates the directory
+     * itself (checkEnd).
+     *
+     * - Given: an engine that keeps no files, so locating its scope's files throws; an uploadData saved in progress
+     *   naming its staged copy, and a multipart one as `mpu-1`, each copy of 100 bytes; a client registered; and S3
+     *   failing the abort with a 403 no retry gets past
+     * - When:
+     *    - the bucket warms up
+     * - Then:
+     *    - the writer logs at debug that it couldn't read the staging directory, naming only the store and the error's
+     *      class, and only cleanup's failed abort warns; each record is saved failed at revision 4 and kept once, the
+     *      multipart one's error saying its upload is to be aborted, its record keeping its upload ID; S3 got only the
+     *      abort of `mpu-1`, and both copies are still there
+     */
+    @Test
+    fun `an uploadData whose load couldn't read the staging directory is saved failed`() = engineTest { engine ->
+        // Given
+        val directory = folder.newFolder()
+        val copies = listOf("a-data", "b-data").map { id ->
+            File(directory, TransferId(id).stagedFileName()).apply { writeBytes(ByteArray(100) { it.toByte() }) }
+        }
+        val records = listOf(
+            savedUploadData(copies[0], id = "a-data", created = 1),
+            savedUploadData(copies[1], id = "b-data", created = 2)
+                .copy(uploadId = "mpu-1", partSize = PartPlan.MINIMUM_PART_SIZE)
+        )
+        engine.store.seed(*records.toTypedArray())
+        engine.register(engine.context)
+        engine.transport.script(ABORT, throwing(s3Failure(403, "InvalidAccessKeyId")))
+
+        // When
+        engine.coordinator.warmStart()
+        advanceUntilIdle()
+
+        // Then
+        val unread = "The writer of store ${photos.hash16} could not read its staging directory, on " +
+            "${IllegalStateException::class.java.name}."
+        engine.logger.messages shouldContain (LogLevel.Debug to unread)
+        engine.logger.messages.filter { (level, _) -> level == LogLevel.Warn }.map { it.second } shouldBe listOf(
+            "Transfer coordinator ${photos.hash16} could not abort multipart upload mpu-1, whose parts S3 keeps " +
+                "until a later cleanup aborts it, for at most 7 days, or the bucket's lifecycle rule removes them."
+        )
+        engine.store.writes shouldBe listOf("upsert a-data 4 failed", "upsert b-data 4 failed")
+        engine.store.stored.map { it.record.status to it.record.uploadId } shouldBe
+            listOf(TransferStatus.FAILED to null, TransferStatus.FAILED to "mpu-1")
+        val kept = engine.snapshot().undelivered
+        kept.map { it.id } shouldBe records.map { it.id }
+        kept.map { it.outcome.failure().message } shouldBe listOf(
+            "The upload saved in the transfer store could not be resumed, so it was stopped.",
+            "The upload saved in the transfer store could not be resumed, so it was stopped, and its multipart " +
+                "upload is to be aborted."
+        )
+        engine.transport.abortsSent shouldBe listOf("mpu-1")
+        copies.forEach { it.exists().shouldBeTrue() }
+    }
 
     /**
      * Finished records no handle got are kept once for listTransfers, each with the result it holds: a completed

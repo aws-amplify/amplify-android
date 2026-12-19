@@ -160,8 +160,9 @@ class StartupCleanupAbortTest {
         unrebuiltMultipartRecordAborted(throwing(s3Failure(403, "AccessDenied")))
 
     // Swift's testAnUnrebuiltMultipartRecordIsAbortedOnceAClientCanAndLosesItsUploadId, with S3 answering the abort with
-    // [answer]: a multipart upload reattach can't rebuild yet is failed and kept as its failed copy, which the cleanup
-    // sees, so its abort is sent once a client binds, and the record lets go of its upload ID, as its kept result does.
+    // [answer]: a multipart upload saved with neither its file nor its part size, which reattach can't rebuild, is
+    // failed and kept as its failed copy, which the cleanup sees, so its abort is sent once a client binds, and the
+    // record lets go of its upload ID, as its kept result does.
     private fun unrebuiltMultipartRecordAborted(answer: Answer) = engineTest { engine ->
         // Given: an upload saved in progress at revision 3 as upload mpu-1, read by a warm start with no client's
         // context
@@ -603,6 +604,32 @@ class StartupCleanupAbortTest {
         engine.transport.abortsSent shouldBe listOf("mpu-1")
         engine.store.record("record").shouldBeNull()
     }
+
+    @Test
+    fun `a kept result whose abort waited behind the gate past its 7 days goes once it clears, not kept`() =
+        engineTest(gate = { RunGate(GrantState(visible = false, holdAttached = false, epoch = 0), usable) }) { engine ->
+            // Given: a hidden process with no hold run, and a cancelled multipart upload's result no list had, 6 days
+            // old, kept for a list, whose abort waits behind the gate and S3 then clears
+            engine.store.seed(earlierRecord("cancelled", status = CANCELLED, ageMs = days(6), uploadId = "mpu-1"))
+            engine.transport.script(ABORT, returning(Unit))
+            engine.startCleanup()
+            runCurrent()
+            val queued = engine.coordinator.snapshot().cleanup.queuedAborts
+            val kept = engine.coordinator.snapshot().undelivered.map { it.id.value }
+
+            // When: with the clock 2 days ahead and no re-run, the process becomes visible, so the abort goes
+            engine.clock.wallOffsetMs = days(2)
+            engine.coordinator.grant(GrantState(visible = true, holdAttached = false, epoch = 0))
+            runCurrent()
+
+            // Then: the settle read the record 8 days old, so it went with its kept entry, as a stale result does,
+            // rather than lose its upload ID and stay
+            queued shouldBe listOf("mpu-1")
+            kept shouldBe listOf("cancelled")
+            engine.transport.abortsSent shouldBe listOf("mpu-1")
+            engine.store.writes shouldBe listOf("delete-all cancelled")
+            engine.coordinator.snapshot().undelivered.shouldBeEmpty()
+        }
 
     /**
      * A cleanup abort holds a user of its context from its launch until its answer, so a closed client's SDK clients

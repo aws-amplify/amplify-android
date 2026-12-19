@@ -15,12 +15,14 @@
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
 import com.amplifyframework.foundation.logging.LogLevel
+import com.amplifyframework.storage.s3.client.AmplifyS3NotFoundException
 import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Transfer
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferHandle
 import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.machines.PartPlan
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.policy.GrantState
 import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
@@ -37,27 +39,39 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferStatus.IN_P
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus.MOVING
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus.PAUSED
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus.WAITING
+import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
+import com.amplifyframework.storage.s3.client.internal.transport.PartsPage
 import com.amplifyframework.storage.s3.client.support.EPOCH_MS
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.COMPLETE
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.HEAD
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.LIST_PARTS
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.UPLOAD_PART
 import com.amplifyframework.storage.s3.client.support.RecordingTransferStore
 import com.amplifyframework.storage.s3.client.support.ScriptedMachine
 import com.amplifyframework.storage.s3.client.support.abortsSent
 import com.amplifyframework.storage.s3.client.support.bindWeakly
 import com.amplifyframework.storage.s3.client.support.collectGarbageUntil
+import com.amplifyframework.storage.s3.client.support.completed
 import com.amplifyframework.storage.s3.client.support.days
 import com.amplifyframework.storage.s3.client.support.earlierRecord
 import com.amplifyframework.storage.s3.client.support.engineTest
 import com.amplifyframework.storage.s3.client.support.into
+import com.amplifyframework.storage.s3.client.support.partUploaded
 import com.amplifyframework.storage.s3.client.support.partial
 import com.amplifyframework.storage.s3.client.support.photos
 import com.amplifyframework.storage.s3.client.support.record
 import com.amplifyframework.storage.s3.client.support.returning
 import com.amplifyframework.storage.s3.client.support.s3Failure
+import com.amplifyframework.storage.s3.client.support.savedMultipartUpload
+import com.amplifyframework.storage.s3.client.support.savedPart
+import com.amplifyframework.storage.s3.client.support.sparseFile
 import com.amplifyframework.storage.s3.client.support.startCleanup
 import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.storage.s3.client.support.throwing
 import com.amplifyframework.storage.s3.client.support.withSource
+import com.amplifyframework.testutils.assertions.shouldBeFailure
 import com.amplifyframework.testutils.assertions.shouldBeSuccess
 import io.kotest.assertions.withClue
 import io.kotest.matchers.booleans.shouldBeFalse
@@ -174,9 +188,9 @@ class StartupCleanupTest {
         }
 
     @Test
-    fun `the cleanup keeps no client's context once its aborts are sent`() = engineTest { engine ->
-        // Given: a running multipart upload, which this version can't rebuild, so reattach fails it and the run
-        // queues its abort, read by a warm start with no client's context
+    fun `the cleanup keeps no client's context once its aborts are answered`() = engineTest { engine ->
+        // Given: a running multipart upload saved with no part size, which reattach can't rebuild, so it fails it and
+        // the run queues its abort, read by a warm start with no client's context
         val local = File(folder.newFolder(), "video.mp4").apply { writeBytes(ByteArray(10)) }
         engine.store.seed(earlierRecord("multipart", uploadId = "mpu-1").withSource(local))
         engine.transport.script(ABORT, returning(Unit))
@@ -195,7 +209,7 @@ class StartupCleanupTest {
     }
 
     @Test
-    fun `an abort queued behind the closed gate keeps the run's context past the run, until it is sent`() =
+    fun `an abort queued behind the closed gate keeps the run's context past the run, until it is answered`() =
         engineTest(gate = { RunGate(GrantState(visible = false, holdAttached = false, epoch = 0), usable) }) { engine ->
             // Given: a hidden process with no hold run, and a delivered record still to be aborted, read by a warm
             // start with no client's context
@@ -210,7 +224,7 @@ class StartupCleanupTest {
             advanceUntilIdle()
             repeat(5) { System.gc() }
 
-            // Then: the queued abort keeps that client's context, as Swift's QueuedAbort does
+            // Then: the queued abort keeps that client's context, though no user of it
             engine.logger.messages.map { it.second } shouldContain
                 "Transfer coordinator ${photos.hash16} deletes 0 of the 0 entries of its staging directory, which no " +
                 "transfer needs."
@@ -221,7 +235,7 @@ class StartupCleanupTest {
             engine.coordinator.grant(GrantState(visible = true, holdAttached = false, epoch = 0))
             advanceUntilIdle()
 
-            // Then: once it was sent, nothing keeps the context; a snapshot is taken only after
+            // Then: once it was answered, nothing keeps the context; a snapshot is taken only after
             engine.transport.abortsSent shouldBe listOf("mpu-1")
             collectGarbageUntil { context.get() == null }
             engine.coordinator.snapshot().cleanup.queuedAborts.shouldBeEmpty()
@@ -341,8 +355,8 @@ class StartupCleanupTest {
     fun `a paused transfer is never failed by age, nor a moving download or an upload with an upload ID`() =
         engineTest { engine ->
             // Given: 30-day-old records of a paused upload and download and of a download moving its partial onto its
-            // local file, and of a running multipart upload with an upload ID, which ListParts and HeadObject decide,
-            // and which this version can't rebuild yet
+            // local file, and of a running multipart upload with an upload ID saved with neither its file nor its part
+            // size, which reattach can't rebuild (the two stale multipart tests below rebuild theirs)
             val directory = folder.newFolder()
             val local = File(directory, "photo.jpg").apply { writeBytes(ByteArray(10)) }
             val multipart = earlierRecord("multipart", status = IN_PROGRESS, ageMs = days(30), uploadId = "mpu-1")
@@ -371,6 +385,48 @@ class StartupCleanupTest {
                 setOf("paused-upload", "paused-download", "moving")
             engine.transport.calls.shouldBeEmpty()
         }
+
+    @Test
+    fun `a stale multipart upload with an upload ID goes on after ListParts`() = engineTest { engine ->
+        // Given: a multipart upload of three parts saved in progress 8 days ago as mpu-1, parts 1 and 2 stored then,
+        // its file unchanged, whose S3 lists parts 1 and 2, takes part 3 and confirms the Complete
+        engine.seedStaleMultipartUpload(1, 2)
+        engine.transport.script(
+            LIST_PARTS,
+            returning(PartsPage(listOf(ListedPart(1, PART, "\"etag-1\""), ListedPart(2, PART, "\"etag-2\"")), null))
+        )
+        engine.transport.script(UPLOAD_PART, partUploaded)
+        engine.transport.script(COMPLETE, completed())
+
+        // When: the transfers are listed
+        val listed = engine.list()
+        advanceUntilIdle()
+
+        // Then: it was listed, and completed with the Complete's ETag after ListParts and part 3 alone; nothing failed
+        // it for its age, and S3 got no abort (Swift's testAStaleMultipartUploadWithAnUploadIDGoesOnAfterListParts)
+        listed.single().upload().result().shouldBeSuccess().data.item.eTag shouldBe "\"etag-mpu\""
+        engine.transport.calls.map { it.operation } shouldBe listOf(LIST_PARTS, UPLOAD_PART, COMPLETE)
+        engine.store.writes.filter { it.endsWith(" failed") }.shouldBeEmpty()
+    }
+
+    @Test
+    fun `a stale multipart upload S3 no longer has fails as HeadObject decides`() = engineTest { engine ->
+        // Given: a multipart upload saved in progress 8 days ago as mpu-1, part 1 stored then, whose ListParts gets
+        // S3's 404 NoSuchUpload, and whose HeadObject gets a 404
+        engine.seedStaleMultipartUpload(1)
+        engine.transport.script(LIST_PARTS, throwing(s3Failure(404, "NoSuchUpload")))
+        engine.transport.script(HEAD, throwing(s3Failure(404)))
+
+        // When: the transfers are listed
+        val listed = engine.list()
+        advanceUntilIdle()
+
+        // Then: it failed with not found, S3's NoSuchUpload, not for its age; S3 got ListParts and HeadObject, and no
+        // abort (Swift's testAStaleMultipartUploadS3NoLongerHasFailsAsHeadObjectDecides)
+        listed.single().upload().result().shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3NotFoundException>()
+            .s3ErrorCode shouldBe "NoSuchUpload"
+        engine.transport.calls.map { it.operation } shouldBe listOf(LIST_PARTS, HEAD)
+    }
 
     @Test
     fun `a record no machine can go on from fails as reattach fails it, whatever its age`() = engineTest { engine ->
@@ -740,8 +796,18 @@ class StartupCleanupTest {
     private fun S3Transfer.upload(): S3Operation<S3UploadResult> =
         kind.shouldBeInstanceOf<S3Transfer.Kind.Upload>().operation
 
+    // A multipart upload of a sparse file of three parts, 5 MiB, 5 MiB and 100 bytes, saved in progress 8 days ago as
+    // mpu-1, with [parts] stored then too, as a part's write dates its record (TransferTable.upsertPart).
+    private fun EngineHarness.seedStaleMultipartUpload(vararg parts: Int) {
+        val eightDaysAgo = EPOCH_MS - days(8)
+        val local = sparseFile(folder.newFolder(), "video.mov", 2 * PART + 100)
+        store.seed(savedMultipartUpload(local).copy(createdAtMs = eightDaysAgo - 1_000, updatedAtMs = eightDaysAgo))
+        store.seedParts(*parts.map { savedPart(it, "\"etag-$it\"").copy(updatedAtMs = eightDaysAgo) }.toTypedArray())
+    }
+
     private companion object {
         val usable = NetworkState(available = true, validated = true, blocked = false, epoch = 0)
+        val PART = PartPlan.MINIMUM_PART_SIZE
 
         const val HOUR_MS = 3_600_000L
     }

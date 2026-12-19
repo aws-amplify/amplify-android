@@ -181,6 +181,51 @@ class StartupCleanupSourceTest {
     }
 
     @Test
+    fun `the check fails an unpaused upload's missing file, under a file too, but leaves a paused one's`() {
+        // Given: a file as an upload saved it, then deleted, and a path whose folder is now a regular file
+        val local = file("photo.jpg")
+        val stored = JvmFileInspector.attributes(local).shouldNotBeNull()
+        local.delete()
+        val underAFile = File(file("folder.jpg"), "photo.jpg")
+
+        // When: each is checked for an upload that isn't paused, and the deleted one for a paused upload
+        val missing = CheckedSource(TransferId("missing"), local, stored, waitsForResume = false)
+        val enotdir = CheckedSource(TransferId("enotdir"), underAFile, stored, waitsForResume = false)
+        val paused = CheckedSource(TransferId("paused"), local, stored, waitsForResume = true)
+
+        // Then: the check itself fails the first two with the missing file's texts, and leaves the paused one's to its
+        // resume
+        missing.check(JvmFileInspector).shouldNotBeNull().error.message shouldBe UploadSourceErrors.missing().message
+        enotdir.check(JvmFileInspector).shouldNotBeNull().error.message shouldBe UploadSourceErrors.missing().message
+        paused.check(JvmFileInspector).shouldBeNull()
+    }
+
+    @Test
+    fun `a running upload whose file only the check finds gone fails with the missing file's texts`(): TestResult {
+        // An inspector whose stat finds the file gone while the restart's own inspection still reads it, so only the
+        // check's verdict can fail the upload
+        val local = file("photo.jpg")
+        val inspector = object : FileInspector by JvmFileInspector {
+            override fun attributes(file: File): SourceIdentity? =
+                if (file == local) null else JvmFileInspector.attributes(file)
+        }
+        return engineTest(inspector = inspector) { engine ->
+            // Given: an upload saved waiting, whose PutObject S3 would take
+            engine.store.seed(earlierRecord("upload-1", status = WAITING).withSource(local))
+            engine.transport.script(PUT, putSucceeds())
+
+            // When
+            engine.startCleanup()
+            advanceUntilIdle()
+
+            // Then: the check's verdict failed it as missing, and the check counted it
+            engine.failure("upload-1").message shouldBe UploadSourceErrors.missing().message
+            engine.logger.messages.map { it.second } shouldContain "Transfer coordinator ${photos.hash16} found 1 " +
+                "unfinished uploads of its store whose local file is missing or changed."
+        }
+    }
+
+    @Test
     fun `the JVM's inspector finds nothing under a file in a folder's place, as the device's ENOTDIR does`() {
         // Given: a path whose folder is a regular file
         val underAFile = File(file("folder.jpg"), "photo.jpg")
@@ -226,7 +271,7 @@ class StartupCleanupSourceTest {
             advanceUntilIdle()
 
             // Then: it completed with one PutObject (Swift's testAPausedUploadWhoseFileIsMissingWaitsForItsResume, of a
-            // single-part upload: this version rebuilds no multipart one)
+            // single-part upload; its multipart half isn't ported)
             operation.result().shouldBeSuccess()
             engine.transport.calls.map { it.operation } shouldBe listOf(PUT)
         }
@@ -346,6 +391,32 @@ class StartupCleanupSourceTest {
             engine.store.record("cancelled").shouldNotBeNull().status shouldBe CANCELLED
             engine.logger.messages.map { it.second } shouldContain "Transfer coordinator ${photos.hash16} found 1 " +
                 "unfinished uploads of its store whose local file is missing or changed."
+        }
+    }
+
+    @Test
+    fun `a list hands out an upload as it stood while its file is checked, and the check then fails it`(): TestResult {
+        // Given: a check that answers only once the test lets it
+        val checked = CompletableDeferred<Unit>()
+        return engineTest(
+            runEffect = { request ->
+                perform(request).also { if (request is EffectRequest.CheckSources) checked.await() }
+            }
+        ) { engine ->
+            // And: an upload saved paused, whose file grew since
+            val local = file("photo.jpg")
+            engine.store.seed(earlierRecord("upload-1", status = PAUSED).withSource(local))
+            local.appendBytes(ByteArray(1))
+
+            // When: the transfers are listed, whose bind starts the cleanup, and then the check answers
+            val operation = engine.list().single().upload()
+            val shown = operation.state
+            checked.complete(Unit)
+            advanceUntilIdle()
+
+            // Then: the list handed it out paused, and its operation failed once its file was checked
+            shown shouldBe S3TransferState.PAUSED
+            operation.result().shouldBeFailure().error.message shouldBe UploadSourceErrors.changed().message
         }
     }
 

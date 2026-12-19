@@ -537,9 +537,9 @@ class TransferBindWaitTest {
         }
 
     /**
-     * A rebuilt transfer that waits for a client wants no hold outside a run's bind wait: a warm start whose client was
-     * gone before it ran rebuilds it with no context, and nothing is asked of WorkManager; a run WorkManager then
-     * starts itself holds it for its 10 s, then retries, with nothing enqueued.
+     * A rebuilt transfer that waits for a client wants no hold outside a run's bind wait: a warm start whose client
+     * went after it ran, before its load answered, rebuilds it with no context, and nothing is asked of WorkManager; a
+     * run WorkManager then starts itself holds it for its 10 s, then retries, with nothing enqueued.
      *
      * - Given: an upload saved in progress, and no client registered
      * - When:
@@ -867,6 +867,53 @@ class TransferBindWaitTest {
 
             // Then
             queriedAtTheStop shouldBe 0
+            engine.fake.queries shouldHaveSize 1
+            engine.enqueued() shouldBe listOf(REPLACE to true)
+            engine.fake.work.infos(photos).single().run {
+                id shouldNotBe started.id
+                state shouldBe ENQUEUED
+                runAttemptCount shouldBe 0
+            }
+        }
+
+    /**
+     * A client registered after a run let go to retry was cancelled, not stopped, as by a bug or a collected future
+     * (spike S14), but before WorkManager has reset the run's work, which then still reads RUNNING at the run's count:
+     * the cancellation asked nothing, the hold unwanted, and kept that count for the next query, as a stop does, so the
+     * bind's query replaces the work, expedited, rather than append a run behind it.
+     *
+     * - Given: a run of hold work an earlier process left, attached by hand, its work never reset, and an upload saved
+     *   in progress with no client
+     * - When:
+     *    - the bind wait ends, the run is cancelled, not stopped, before its worker returns, then a client registers
+     * - Then:
+     *    - the cancellation asked nothing; the bind's one query replaced the work, expedited, with one due now and no
+     *      attempt counted
+     */
+    @Test
+    fun `a client registered after a cancellation of a run let go to retry, before the work's reset, replaces it`() =
+        engineTest(holds = true) { engine ->
+            // Given
+            engine.leftHoldWork()
+            engine.store.seed(savedUpload(source()))
+            engine.transport.script(PUT, waitsFor(CompletableDeferred(), putSucceeds()))
+            val started = checkNotNull(engine.fake.work.startDue(photos))
+            val run = HoldRun(started.id, photos, attempt = 0)
+            engine.coordinator.attachHold(run) shouldBe true
+            runCurrent()
+
+            // When
+            advanceTimeBy(10_000)
+            runCurrent()
+            run.outcome.await() shouldBe HoldOutcome.RETRY
+            engine.coordinator.detachHold(run, stopped = false, retried = false, stopReason = null, cancelled = true)
+            runCurrent()
+            val queriedAtTheCancellation = engine.fake.queries.size
+            engine.register(testContext())
+            runCurrent()
+
+            // Then
+            queriedAtTheCancellation shouldBe 0
             engine.fake.queries shouldHaveSize 1
             engine.enqueued() shouldBe listOf(REPLACE to true)
             engine.fake.work.infos(photos).single().run {
