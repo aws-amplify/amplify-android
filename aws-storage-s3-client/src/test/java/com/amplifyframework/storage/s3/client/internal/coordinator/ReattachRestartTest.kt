@@ -95,10 +95,11 @@ import org.junit.rules.Timeout
 
 /**
  * Reattach across a process death, with the process-death harness (§7 rule 6) over real SQLite stores: a process is
- * killed at an input boundary, and the next resumes what it saved with a warm start (D50), which a client's
- * construction sends once PR 31 wires it (known limit 3), and no submit: §5.22's crash windows mid-PutObject, mid-part
- * of a multipart upload and mid-download; and a record no machine can go on from, failed once and listed once. A paused
- * upload and a paused uploadData are each handed from one process's client to the next one's through a list.
+ * killed at an input boundary, and the next resumes what it saved with nothing but a warm start (D50), the one a
+ * client's construction sends (RestartRecoveryTest drives the construction itself), and no submit: §5.22's crash
+ * windows mid-PutObject, mid-part of a multipart upload and mid-download; and a record no machine can go on from,
+ * failed once and listed once. A paused upload and a paused uploadData are each handed from one process's client to
+ * the next one's through a list.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReattachRestartTest {
@@ -155,8 +156,8 @@ class ReattachRestartTest {
 
     /**
      * An upload killed mid-PutObject is sent again whole by the next process at its warm start, which a client's
-     * construction sends once PR 31 wires it: rebuilt from its record, it takes that client's context, checks its file
-     * and completes (§5.22, the window "mid-part, with the body sent" for a single PutObject).
+     * construction sends: rebuilt from its record, it takes that client's context, checks its file and completes
+     * (§5.22, the window "mid-part, with the body sent" for a single PutObject).
      *
      * - Given: a first process whose upload of a 100-byte file saved its first record and sends its PutObject
      * - When:
@@ -342,8 +343,8 @@ class ReattachRestartTest {
 
     /**
      * A download killed mid-body, after its 8 MiB checkpoint, resumes in the next process from that checkpoint with
-     * `If-Match`, at its warm start, which a client's construction sends once PR 31 wires it, with no submit: reattach
-     * rebuilds it (§5.22, the window "mid-download, before a checkpoint").
+     * `If-Match`, at its warm start, which a client's construction sends, with no submit: reattach rebuilds it (§5.22,
+     * the window "mid-download, before a checkpoint").
      *
      * - Given: a first process killed with 12 MiB of a 20 MiB object in the partial, its checkpoint at 8 MiB
      * - When:

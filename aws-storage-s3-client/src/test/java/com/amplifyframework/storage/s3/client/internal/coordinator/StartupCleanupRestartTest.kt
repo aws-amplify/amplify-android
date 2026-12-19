@@ -25,6 +25,7 @@ import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.AB
 import com.amplifyframework.storage.s3.client.support.ProcessDeathHarness
 import com.amplifyframework.storage.s3.client.support.TestDriver
 import com.amplifyframework.storage.s3.client.support.abortsSent
+import com.amplifyframework.storage.s3.client.support.construct
 import com.amplifyframework.storage.s3.client.support.days
 import com.amplifyframework.storage.s3.client.support.earlierRecord
 import com.amplifyframework.storage.s3.client.support.into
@@ -36,6 +37,7 @@ import com.amplifyframework.storage.s3.client.support.sqliteStore
 import com.amplifyframework.storage.s3.client.support.startCleanup
 import com.amplifyframework.storage.s3.client.support.throwing
 import com.amplifyframework.storage.s3.client.support.withConnection
+import com.amplifyframework.testutils.assertions.shouldBeSuccess
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -53,7 +55,8 @@ import org.junit.rules.Timeout
 
 /**
  * Startup cleanup after a process death (§5.22, §7 rule 6): what a killed process leaves in the scope's real SQLite
- * file and staging directory, repaired by the next process's cleanup.
+ * file and staging directory, repaired by the next process's cleanup, which its client's construction starts for the
+ * two crash windows (an owed abort, a staged file), as recovery does (RestartRecoveryTest).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class StartupCleanupRestartTest {
@@ -96,22 +99,25 @@ class StartupCleanupRestartTest {
             )
             val harness = ProcessDeathHarness(directory, testScheduler)
 
-            // When: the next process's client starts the cleanup, and is killed after it
+            // When: the next process's client construction, whose warm start finds the store's file and loads it,
+            // starts the cleanup, and the process is killed after it
             val second = harness.start()
             second.transport.script(ABORT, throwing(s3Failure(403, "InvalidAccessKeyId")), returning(Unit))
-            second.startCleanup()
+            second.construct()
             advanceUntilIdle()
             harness.kill(second)
 
-            // And: a third process's cleanup tries again
+            // And: a third process's construction tries again
             val third = harness.start()
             third.transport.script(ABORT, returning(Unit))
-            third.startCleanup()
+            third.construct()
             advanceUntilIdle()
             harness.killAll()
 
-            // Then: the second process cleared the first, oldest first, and kept the other, which the third cleared
+            // Then: the second process cleared the first, oldest first, with its client's context, and kept the
+            // other, which the third cleared
             second.transport.abortsSent shouldBe listOf("mpu-2", "mpu-1")
+            second.transportContexts shouldBe listOf(second.context, second.context)
             third.transport.abortsSent shouldBe listOf("mpu-2")
             stored(directory).shouldBeEmpty()
         }
@@ -119,21 +125,22 @@ class StartupCleanupRestartTest {
     @Test
     fun `a staged file a process killed while staging left, with no record, is swept by the next one`() =
         runTest(timeout = 50.seconds) {
-            // Given: a first process killed while staging. The harness's kill cancels the staging, which deletes its
-            // own file, so the file a real death leaves is planted after the kill, with no record (§5.22)
+            // Given: a first process killed while staging, its store opened by a need, as an uploadData's submit opens
+            // it. The harness's kill cancels the staging, which deletes its own file, so the file a real death leaves
+            // is planted after the kill, with no record (§5.22)
             val directory = folder.newFolder()
             val harness = ProcessDeathHarness(directory, testScheduler)
             val first = harness.start()
-            first.coordinator.warmStart()
-            advanceUntilIdle()
+            first.coordinator.listTransfers(first.context).shouldBeSuccess().data.shouldBeEmpty()
             harness.kill(first)
             val staging = harness.location().stagingDirectory.apply { mkdirs() }
             val staged = File(staging, "${TransferId.random().value}.data").apply { writeBytes(ByteArray(8)) }
             staged.exists().shouldBeTrue()
 
-            // When: the next process's client starts its cleanup
+            // When: the next process's client construction, whose warm start finds the store's file and loads it,
+            // starts the cleanup
             val second = harness.start()
-            second.startCleanup()
+            second.construct()
             advanceUntilIdle()
             harness.killAll()
 

@@ -245,6 +245,95 @@ class HoldSchedulerTest {
             logger.messages.count { (level, text) -> level == LogLevel.Warn && "not initialized" in text } shouldBe 1
         }
 
+    @Test
+    fun `a warm start's quiet probe logs a WorkManager it can't have at debug, leaving the warning to a need's`() =
+        runTest(timeout = 10.seconds) {
+            // Given: WorkManager's own process, where the app initialises WorkManager later than a warm start asks
+            val logger = RecordingLogger()
+            val scheduler = WorkManagerHoldScheduler(
+                context,
+                logger,
+                instance = { throw IllegalStateException("WorkManager is not initialized properly.") },
+                runsWorkers = { _, _ -> true },
+                sdkInt = 30
+            )
+
+            // When: a warm start probes quietly, and a need then probes
+            val quiet = scheduler.probe(quiet = true)
+            val loggedByTheWarmStart = logger.messages.toList()
+            val loud = scheduler.probe()
+
+            // Then: both found none; the quiet probe logged at debug only, so the need's still logged the warning
+            quiet.shouldBeInstanceOf<IllegalStateException>()
+            loud.shouldBeInstanceOf<IllegalStateException>()
+            loggedByTheWarmStart shouldBe
+                listOf(LogLevel.Debug to "WorkManager is not initialized yet (java.lang.IllegalStateException).")
+            logger.messages.filter { it.first == LogLevel.Warn }.map { it.second } shouldBe listOf(
+                "WorkManager is not initialized (java.lang.IllegalStateException), so new persisted transfers and " +
+                    "listTransfers fail, and saved transfers can't continue in the background, until it is: let its " +
+                    "initializer run, or initialize it in Application.onCreate. Initialized any later, it can crash " +
+                    "the app whenever the system starts it in the background for saved transfers."
+            )
+        }
+
+    @Test
+    fun `a quiet query logs a WorkManager it can't have at debug, leaving the warning to a loud one`() =
+        runTest(timeout = 10.seconds) {
+            // Given: WorkManager's own process, where the app initialises WorkManager later than a warm start's load
+            // raises the hold
+            val logger = RecordingLogger()
+            val scheduler = WorkManagerHoldScheduler(
+                context,
+                logger,
+                instance = { throw IllegalStateException("WorkManager is not initialized properly.") },
+                runsWorkers = { _, _ -> true },
+                sdkInt = 30
+            )
+
+            // When: a query asks quietly, and its re-query then asks as any other does
+            val quiet = scheduler.query(photos, quiet = true)
+            val loggedByTheQuietOne = logger.messages.toList()
+            val loud = scheduler.query(photos)
+
+            // Then: both found none, with what getInstance threw; the quiet one logged at debug only, so the loud one
+            // still logged the warning
+            quiet.shouldBeInstanceOf<HoldAnswer.Unavailable>().error.shouldBeInstanceOf<IllegalStateException>()
+            loud.shouldBeInstanceOf<HoldAnswer.Unavailable>()
+            loggedByTheQuietOne shouldBe
+                listOf(LogLevel.Debug to "WorkManager is not initialized yet (java.lang.IllegalStateException).")
+            logger.messages.filter { it.first == LogLevel.Warn }.map { it.second } shouldBe listOf(
+                "WorkManager is not initialized (java.lang.IllegalStateException), so new persisted transfers and " +
+                    "listTransfers fail, and saved transfers can't continue in the background, until it is: let its " +
+                    "initializer run, or initialize it in Application.onCreate. Initialized any later, it can crash " +
+                    "the app whenever the system starts it in the background for saved transfers."
+            )
+        }
+
+    @Test
+    fun `whether this process runs WorkManager's workers is read from the manifest alone, without WorkManager`() {
+        // Given: schedulers whose WorkManager mustn't be asked for, in the manifest's worker process and in another
+        val checked = mutableListOf<Configuration?>()
+        fun scheduler(here: Boolean) = WorkManagerHoldScheduler(
+            context,
+            RecordingLogger(),
+            instance = { error("WorkManager was asked for.") },
+            runsWorkers = { _, configuration ->
+                checked += configuration
+                here
+            },
+            sdkInt = 30
+        )
+        val workers = scheduler(here = true)
+        val other = scheduler(here = false)
+
+        // When: each is asked twice
+        val answers = List(2) { workers.runsWorkersHere() } + List(2) { other.runsWorkersHere() }
+
+        // Then: by the manifest, with no configuration, read once each
+        answers shouldBe listOf(true, true, false, false)
+        checked shouldBe listOf(null, null)
+    }
+
     private companion object {
         const val PID = 4242
         const val SYSTEM_JOB_SERVICE = "androidx.work.impl.background.systemjob.SystemJobService"

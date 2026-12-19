@@ -161,8 +161,8 @@ internal class TransferEntry(
     /** Whether an uncounted failure of it has been logged, which happens once per transfer (D43). */
     var loggedUncounted = false
 
-    /** Whether the coordinator counts it runnable for the hold (§5.9): unfinished, and not shown paused. */
-    var holdRunnable = false
+    /** How the coordinator counts it for the hold (§5.9): runnable once unfinished and not shown paused. */
+    var holdCount = HoldCount.NONE
 
     /** Whether it was cancelled: a control request it sends after that, which the gate would hold, isn't held. */
     var cancelRequested = false
@@ -202,6 +202,21 @@ internal sealed interface AbortState {
 
     /** It failed otherwise, and the policy gave up on it: the record keeps the upload ID for startup cleanup. */
     data object Failed : AbortState
+}
+
+/** How a transfer counts for the hold (§5.9): a runnable one is unfinished and not shown paused. */
+internal enum class HoldCount {
+    /** Not runnable. */
+    NONE,
+
+    /** Runnable and never persisted: it wants the hold only while the process isn't visible. */
+    UNPERSISTED,
+
+    /** Runnable and persisted, with a client's context. */
+    PERSISTED,
+
+    /** Rebuilt from the store and runnable, waiting for a client's context: it counts only during a bind wait. */
+    WAITING_FOR_CONTEXT
 }
 
 /**
