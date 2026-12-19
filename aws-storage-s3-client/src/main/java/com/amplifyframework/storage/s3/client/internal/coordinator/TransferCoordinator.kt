@@ -22,6 +22,7 @@ import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferControl
 import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.ClientLifecycle
 import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
@@ -127,12 +128,21 @@ import kotlinx.coroutines.selects.select
  *   longer wants is cancelled, and a staged file that reaches no machine is deleted, in order with the writes. A
  *   staging isn't an attempt: the gate doesn't hold it, a block doesn't cut it, and its transfer hears the gate's
  *   changes only once an attempt of its upload runs.
+ * - **Users (§5.16).** A transfer holds a user of its client's context from its submit until its delivery. Each effect
+ *   it launches that carries the context or its transport, sent, unsent or cut short, holds one of its own from its
+ *   launch until its result is applied; its staging, which carries neither, holds none, as Swift's stageData. Each
+ *   upload ID's abort holds one from its request until its last try is answered, through its parks and backoffs, each
+ *   try with one more. So a closed client's SDK clients close only once its last transfer is delivered, its last such
+ *   effect has ended and its last abort is done. Binding skips a closed context, and each settle closes the context,
+ *   if still held, of a client the GC collected (D36).
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
 internal class TransferCoordinator(
     val scope: ScopeKey,
     private val environment: EngineEnvironment,
+    /** Closes the held context of each client the GC collected without close() since its last call; non-blocking. */
+    private val closeCollected: () -> Unit = {},
     /** The contexts registered for the scope, read lock-only: a rebuilt transfer's fallback after the bound ones. */
     private val registered: () -> List<ServiceContext>
 ) : ScopeCoordinator,
@@ -217,7 +227,8 @@ internal class TransferCoordinator(
     // The slot being granted, until its attempt starts in the grant's step, or it lapses.
     private var grant: PendingGrant? = null
 
-    // Aborts waiting for the gate; whether a transfer's control request or an abort waits for it.
+    // Aborts waiting for the gate, each run with the user it holds; whether a transfer's control request or an abort
+    // waits for it.
     private val parkedAborts = ArrayDeque<AbortRun>()
     private var hasParked = false
 
@@ -281,11 +292,20 @@ internal class TransferCoordinator(
 
     /**
      * Takes [request] in: non-blocking, so the transfer APIs call it under their locks, and the `Submit` reaches the
-     * inbox before any command of its handle. A coordinator that stopped fails the handle at once and returns false.
+     * inbox before any command of its handle. It takes a user of the request's context, which the transfer holds until
+     * its delivery, so the context's SDK clients outlive its client's close (§5.16). A closed context, or a coordinator
+     * that stopped, fails the handle at once, and it returns false.
      */
     fun submit(request: TransferRequest): Boolean {
+        // Admitted or failed closed, never lost: this one atomic step decides against a racing close. A rebuilt
+        // transfer binds its context, so a collected client's is refused too (D36).
+        val admitted = if (request.rebuilt == null) request.context.acquire() else request.context.acquireForBind()
+        if (!admitted) {
+            request.handle.refuse(ClientLifecycle.closedClient())
+            return false
+        }
         if (inbox.trySend(CoordinatorInput.Submit(request)).isSuccess) return true
-        request.handle.refuse(CoordinatorErrors.stopped())
+        refuse(request, CoordinatorErrors.stopped())
         return false
     }
 
@@ -454,8 +474,8 @@ internal class TransferCoordinator(
     }
 
     // After every input, in §5.5's order: the stagings that keep their bytes in memory, what the open gate held back
-    // and the free slots; the polls and the hold's decision, whose deadlines the wake then arms for; the release queue;
-    // then the barriers. listTransfers adds its hand-outs before the barriers.
+    // and the free slots; the polls and the hold's decision, whose deadlines the wake then arms for; the release queue
+    // and the collected clients; then the barriers. listTransfers adds its hand-outs before the barriers.
     private fun settle() {
         PumpDispatcher.checkCurrent()
         answerStageSkips()
@@ -468,6 +488,9 @@ internal class TransferCoordinator(
         hold.settle(holdWanted())
         armWake()
         releases.poll().forEach { inbox.trySend(CoordinatorInput.Released(it)) }
+        // A client the GC collected without close() has its context, if still held, closed as close() closes it, at the
+        // release poll's cadence (D36).
+        closeCollected()
         releaseBarriers()
     }
 
@@ -501,7 +524,7 @@ internal class TransferCoordinator(
         environment.monitors.start()
         if (request.id in entries || request.id in awaitingWorkManager) {
             logger.debug { "Transfer coordinator $hash16 refused transfer ${request.id.value}: its ID is in use." }
-            request.handle.refuse(CoordinatorErrors.duplicateTransfer())
+            refuse(request, CoordinatorErrors.duplicateTransfer())
             return
         }
         // A persisted transfer starts once WorkManager is found, or found not needed in a process its workers don't run
@@ -520,7 +543,7 @@ internal class TransferCoordinator(
     private fun probeWorkManager() {
         if (probing) return
         probing = true
-        launch(null, EffectRequest.ProbeWorkManager(checkNotNull(holds)), io)
+        launch(null, EffectRequest.ProbeWorkManager(checkNotNull(holds)), io, user = null)
     }
 
     // WorkManager's answer: each waiting transfer starts and hears the commands its handle sent meanwhile, or, having
@@ -538,7 +561,7 @@ internal class TransferCoordinator(
         waiting.forEach { awaiting ->
             val request = awaiting.request
             if (failure != null) {
-                request.handle.refuse(CoordinatorErrors.workManagerUnavailable(failure))
+                refuse(request, CoordinatorErrors.workManagerUnavailable(failure))
             } else {
                 guarded(request.id, CoordinatorInput.Submit(request)) {
                     start(request, awaiting.sequence, awaiting.createdAtMs)
@@ -581,19 +604,20 @@ internal class TransferCoordinator(
 
     private fun bindNow(context: ServiceContext) {
         var known = false
-        // Each weak reference read once; the cleared ones go.
+        // Each weak reference read once; the cleared ones go, and so do the closed ones, which never bind again (D36).
         bound.removeAll { reference ->
             val held = reference.get()
             if (held === context) known = true
-            held == null
+            held == null || !held.isBindable
         }
-        if (!known) bound += WeakReference(context)
+        if (!known && context.isBindable) bound += WeakReference(context)
     }
 
-    // The contexts a rebuilt transfer may take, in §5.10's order: those bound here first, then those registered.
+    // The contexts a rebuilt transfer may take, in §5.10's order: those bound here first, then those registered, none
+    // closed or left by a collected client; it takes the first whose acquireForBind succeeds, as the user it holds.
     private fun availableContexts(): List<ServiceContext> {
-        val first = bound.mapNotNull { it.get() }
-        return first + registered().filter { candidate -> first.none { it === candidate } }
+        val first = bound.mapNotNull { it.get() }.filter { it.isBindable }
+        return first + registered().filter { candidate -> candidate.isBindable && first.none { it === candidate } }
     }
 
     // Gives [event] to the machine at [now] and carries out what it returns, in order; a finished transfer absorbs it
@@ -685,13 +709,18 @@ internal class TransferCoordinator(
             return
         }
         when (action) {
-            is TransferAction.ResolveKey -> launch(entry, EffectRequest.ResolveKey(action.path, entry.context), io)
+            is TransferAction.ResolveKey ->
+                launch(entry, EffectRequest.ResolveKey(action.path, entry.context), io, user = userFor(entry))
             is TransferAction.Inspect ->
-                launch(entry, EffectRequest.Inspect(action.file, environment.inspector), blockingIo)
-            is TransferAction.CheckDestination ->
-                launch(entry, EffectRequest.CheckDestination(action.destination, downloadFiles), blockingIo)
+                launch(entry, EffectRequest.Inspect(action.file, environment.inspector), blockingIo, user = null)
+            is TransferAction.CheckDestination -> launch(
+                entry,
+                EffectRequest.CheckDestination(action.destination, downloadFiles),
+                blockingIo,
+                user = null
+            )
             is TransferAction.CheckFreeSpace ->
-                launch(entry, EffectRequest.FreeSpace(action.directory, downloadFiles), blockingIo)
+                launch(entry, EffectRequest.FreeSpace(action.directory, downloadFiles), blockingIo, user = null)
             is TransferAction.Stage -> stage(entry, action.source)
             is TransferAction.WantSlot -> {
                 entry.slotWants.addLast(action.tag)
@@ -702,10 +731,15 @@ internal class TransferCoordinator(
             is TransferAction.CancelAttempt -> cancelAttempt(entry, action.tag)
             is TransferAction.StopAttempt -> stopAttempt(entry, action.tag)
             is TransferAction.Checkpoint ->
-                launch(entry, EffectRequest.Checkpoint(action.tag, action.sink, action.bytes), blockingIo)
-            is TransferAction.Move ->
-                launch(entry, EffectRequest.Move(action.partial, action.destination, downloadFiles), blockingIo)
-            is TransferAction.DeletePartial -> launch(entry, EffectRequest.DeleteFile(action.file), blockingIo)
+                launch(entry, EffectRequest.Checkpoint(action.tag, action.sink, action.bytes), blockingIo, user = null)
+            is TransferAction.Move -> launch(
+                entry,
+                EffectRequest.Move(action.partial, action.destination, downloadFiles),
+                blockingIo,
+                user = null
+            )
+            is TransferAction.DeletePartial ->
+                launch(entry, EffectRequest.DeleteFile(action.file), blockingIo, user = null)
             is TransferAction.Persist -> persist(entry, action.record, action.reason, action.confirm)
             is TransferAction.PersistPart -> persistPart(entry, action.part)
             is TransferAction.Finish -> finish(entry, action.outcome)
@@ -756,7 +790,8 @@ internal class TransferCoordinator(
     ): EffectId {
         val counter = ProgressCounter(tag, request.payload) { inbox.trySend(CoordinatorInput.Progress(it.tag, it)) }
         val transport = environment.transports(entry.context)
-        val effect = launch(entry, EffectRequest.Attempt(tag, request, transport, counter), io, run = send)
+        val attempt = EffectRequest.Attempt(tag, request, transport, counter)
+        val effect = launch(entry, attempt, io, run = send, user = userFor(entry))
         entry.attempts[tag] = AttemptState(effect, request, gate)
         return effect
     }
@@ -816,10 +851,11 @@ internal class TransferCoordinator(
         }
     }
 
-    // Writes the bytes to the transfer's own file in the scope's staging directory, off the pump (§5.15).
+    // Writes the bytes to the transfer's own file in the scope's staging directory, off the pump (§5.15). It carries
+    // neither the context nor its transport, so it holds no user, as Swift's stageData carries no context (§5.16).
     private fun launchStage(entry: TransferEntry, source: StagingSource) {
         val request = EffectRequest.Stage(source, entry.id.stagedFileName(), stagingDirectory, environment.stagingFiles)
-        entry.stageEffect = launch(entry, request, io)
+        entry.stageEffect = launch(entry, request, io, user = null)
     }
 
     // Told at the next settle, so its machine hears it as an input of its own, not inside the step that asked.
@@ -844,12 +880,16 @@ internal class TransferCoordinator(
     }
 
     // Runs [request] on [dispatcher], tracked until its one result is applied; with [run] false its body never runs, as
-    // if a cancel had come first.
+    // if a cancel had come first. [user] is the user of its transfer's context its caller took for it, given back once
+    // its result is applied (§5.16): an effect that carries the context or its transport, sent or not, holds one; a
+    // staging, the blocking-I/O lane's checks and file changes, and the hold's own effects hold none. It has no
+    // default, so each launch says which.
     private fun launch(
         entry: TransferEntry?,
         request: EffectRequest,
         dispatcher: CoroutineDispatcher,
-        run: Boolean = true
+        run: Boolean = true,
+        user: ServiceContext?
     ): EffectId {
         val id = EffectId(++lastEffect)
         val outcome = AtomicReference<EffectOutcome>(EffectOutcome.Cancelled)
@@ -860,7 +900,7 @@ internal class TransferCoordinator(
         val job = pumpScope.launch(context) {
             if (started.compareAndSet(false, true)) outcome.set(environment.runEffect(request))
         }
-        effects[id] = RunningEffect(job, request, entry?.id, started)
+        effects[id] = RunningEffect(job, request, entry?.id, started, user)
         // Exactly once, even for a job cancelled before it started, whose task then ends at once, its body never run.
         job.invokeOnCompletion { inbox.trySend(CoordinatorInput.Effect(id, outcome.get())) }
         return id
@@ -881,18 +921,23 @@ internal class TransferCoordinator(
         // A download's slot, which it holds until its copy loop has stopped, whatever became of its transfer (§5.13).
         releaseSlot(id)
         val effect = effects.remove(id) ?: return
-        when (val request = effect.request) {
-            is EffectRequest.Abort -> abortEnded(request.request, outcome)
-            // A query that threw is a failed one, which the hold machine asks again after 30 s. One that read the work,
-            // or found the process holds nothing, needs no probe before a persisted transfer starts.
-            is EffectRequest.HoldQuery -> {
-                val answer = (outcome as? EffectOutcome.HoldQueried)?.answer
-                if (answer is HoldAnswer.Work || answer == HoldAnswer.OtherProcess) workManagerChecked = true
-                hold.answered(request.token, answer)
+        try {
+            when (val request = effect.request) {
+                is EffectRequest.Abort -> abortEnded(request.request, outcome)
+                // A query that threw is a failed one, which the hold machine asks again after 30 s. One that read the
+                // work, or found the process holds nothing, needs no probe before a persisted transfer starts.
+                is EffectRequest.HoldQuery -> {
+                    val answer = (outcome as? EffectOutcome.HoldQueried)?.answer
+                    if (answer is HoldAnswer.Work || answer == HoldAnswer.OtherProcess) workManagerChecked = true
+                    hold.answered(request.token, answer)
+                }
+                // The scheduler logs a WorkManager it can't have; the next need asks again.
+                is EffectRequest.ProbeWorkManager -> probed(outcome)
+                else -> transferEffectEnded(id, effect, outcome)
             }
-            // The scheduler logs a WorkManager it can't have; the next need asks again.
-            is EffectRequest.ProbeWorkManager -> probed(outcome)
-            else -> transferEffectEnded(id, effect, outcome)
+        } finally {
+            // Last, even when its machine throws, so the SDK clients it used close only once its result is applied.
+            effect.user?.release()
         }
     }
 
@@ -1097,8 +1142,12 @@ internal class TransferCoordinator(
         val last = if (entry.broken) entry.reported else entry.machine.progress
         entry.handle.finish(outcome, last)
         entry.deliveredToHandle = true
+        // Its user goes at its delivery, taken or not, as Swift's closeRecord lets go of the transfer's context: a
+        // closed client's SDK clients wait for no result() (§5.16). An effect still running that carries the context or
+        // its transport holds a user of its own.
+        giveBackUser(entry)
         // Never listed, so nothing more to keep; a persisted one stays until its result is taken.
-        if (!entry.persisted) entries.remove(entry.id)
+        if (!entry.persisted) removeEntry(entry)
         // In order with the writes, so before its record goes (§5.15); a broken machine can't delete its partial.
         val files = listOfNotNull(entry.ownedFile, entry.partialFile.takeIf { entry.broken }).distinct()
         if (files.isNotEmpty()) writer.deleteFiles(entry.id, files)
@@ -1127,17 +1176,17 @@ internal class TransferCoordinator(
                 !taken -> Unit
                 record?.owesAbort == true -> {
                     rewrite(entry) { it.copy(delivered = true) }
-                    entries.remove(entry.id)
+                    removeEntry(entry)
                 }
                 else -> forget(entry)
             }
         }
     }
 
-    // Deletes its record, if it has one, and lets the transfer go.
+    // Deletes its record, if it has one, and lets the transfer go through removeEntry.
     private fun forget(entry: TransferEntry) {
         if (entry.record != null) enqueue(entry, StoreWriter.Write.Delete)
-        entries.remove(entry.id)
+        removeEntry(entry)
     }
 
     // Writes its record again with [change] at the next revision, unless unchanged; this dates nothing (§5.11).
@@ -1150,6 +1199,37 @@ internal class TransferCoordinator(
             entry.revision = written.revision
             entry.record = written
         }
+    }
+
+    // The only way an entry leaves; whether its record stays is the caller's to say. A user of its context it still
+    // holds goes with it (§5.16): a safety net, since every removal comes after its delivery, which gave it back.
+    private fun removeEntry(entry: TransferEntry) {
+        if (entries.remove(entry.id) === entry) giveBackUser(entry)
+    }
+
+    // Gives back the user [entry]'s submit took, once: the last user of a closed client closes its SDK clients.
+    private fun giveBackUser(entry: TransferEntry) {
+        if (!entry.holdsUser) return
+        entry.holdsUser = false
+        entry.context.release()
+    }
+
+    // A user of its own for an effect that carries [entry]'s context or its transport, from its launch until its result
+    // is applied, or for an abort's run, from its request until its last try is answered, so one that outlives its
+    // transfer's delivery never meets the SDK clients closed, as Swift's effects hold their ServiceContext (§5.16).
+    // Safe to take: the entry holds its own until its delivery, and only its steps, which end before that, launch its
+    // effects and request its aborts.
+    private fun userFor(entry: TransferEntry): ServiceContext {
+        check(entry.holdsUser) { "Transfer ${entry.id.value} launched an effect after its delivery." }
+        entry.context.retain()
+        return entry.context
+    }
+
+    // Fails the handle of a submit the coordinator never took in, and gives back the user its submit took. A handle
+    // that already has its result was an entry's, delivered and removed before a later step threw, and the entry
+    // gave the user back then.
+    private fun refuse(request: TransferRequest, error: AmplifyS3Exception) {
+        if (request.handle.refuse(error)) request.context.release()
     }
 
     // A transfer that isn't persisted can't be listed, so once its operation is collected nothing can get its result.
@@ -1165,7 +1245,10 @@ internal class TransferCoordinator(
         if (entry.record?.uploadId == request.uploadId) entry.abort = AbortState.Pending(request.uploadId)
         // One abort per upload ID at a time, its retries included (T4).
         if (request.uploadId in aborts) return
-        val run = AbortRun(EffectRequest.Abort(request, environment.transports(entry.context)), gate)
+        // Its user from its request until its last try is answered, parked, backing off or sent, since it can outlive
+        // its transfer's delivery: a closed client's abort still goes with that client's credentials (§5.16).
+        val effect = EffectRequest.Abort(request, environment.transports(entry.context))
+        val run = AbortRun(effect, userFor(entry), gate)
         aborts[request.uploadId] = run
         sendAbort(run)
     }
@@ -1180,10 +1263,12 @@ internal class TransferCoordinator(
         }
     }
 
-    // Sent under the gate it then keeps for its countability (G2).
+    // Sent under the gate it then keeps for its countability (G2), with a user of its own, which effectEnded gives
+    // back after each try: the run keeps its own between tries.
     private fun launchAbort(run: AbortRun) {
         run.start = gate
-        launch(null, run.effect, io)
+        run.user.retain()
+        launch(null, run.effect, io, user = run.user)
     }
 
     // S3's not found (NoSuchUpload, NoSuchBucket, a bare 404) clears it too, as in Swift. Another failure is sent again
@@ -1196,7 +1281,8 @@ internal class TransferCoordinator(
         val failure = (outcome as? EffectOutcome.AbortFailed)?.error
         val answer = AbortAnswer.of(outcome)
         if (answer != AbortAnswer.CLEARED && run != null && failure != null && retried(run, failure)) return
-        aborts -= request.uploadId
+        // Done: the run gives back its user, before effectEnded gives back its try's.
+        aborts.remove(request.uploadId)?.user?.release()
         when (answer) {
             AbortAnswer.CLEARED -> logger.debug { "Transfer coordinator $hash16 aborted a multipart upload." }
             AbortAnswer.REFUSED -> logger.warn {
@@ -1456,7 +1542,7 @@ internal class TransferCoordinator(
         override fun now(): Long = clock.now()
 
         override fun query(token: Long) {
-            launch(null, EffectRequest.HoldQuery(token, scope, checkNotNull(holds)), io)
+            launch(null, EffectRequest.HoldQuery(token, scope, checkNotNull(holds)), io, user = null)
         }
 
         // From apply, in apply order (G6); the operation's result comes back as an input.
@@ -1555,7 +1641,7 @@ internal class TransferCoordinator(
         val entry = entries[id]
         if (entry == null) {
             // A submit that failed before its transfer was taken in.
-            (input as? CoordinatorInput.Submit)?.request?.handle?.refuse(failure)
+            (input as? CoordinatorInput.Submit)?.request?.let { refuse(it, failure) }
             return
         }
         entry.broken = true
@@ -1611,7 +1697,9 @@ internal class TransferCoordinator(
         val request: EffectRequest,
         val owner: TransferId?,
         /** Set by whichever comes first: the body starting, or a cancel, which then keeps it from running. */
-        val started: AtomicBoolean
+        val started: AtomicBoolean,
+        /** The context of which it holds a user until its result is applied; null for none (§5.16). */
+        val user: ServiceContext?
     )
 
     // Released once every write numbered up to [writes] is acknowledged.
@@ -1626,9 +1714,10 @@ internal class TransferCoordinator(
         val commands = mutableListOf<TransferCommand>()
     }
 
-    // An upload ID's abort: its request, its own budget (§5.6, D41), the gate it was last sent under (G2), and the end
-    // of its backoff while it waits to go again.
-    private class AbortRun(val effect: EffectRequest.Abort, var start: RunGate) {
+    // An upload ID's abort: its request; the user of its context it holds from its request until its last try is
+    // answered, each try taking one more (§5.16); its own budget (§5.6, D41); the gate it was last sent under (G2); and
+    // the end of its backoff while it waits to go again.
+    private class AbortRun(val effect: EffectRequest.Abort, val user: ServiceContext, var start: RunGate) {
         val budget = RetryBudget()
         var dueAt: Long? = null
     }

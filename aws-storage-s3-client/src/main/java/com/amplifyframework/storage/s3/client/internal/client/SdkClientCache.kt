@@ -17,9 +17,16 @@ package com.amplifyframework.storage.s3.client.internal.client
 import aws.sdk.kotlin.services.s3.S3Client
 import aws.sdk.kotlin.services.s3.withConfig
 import aws.smithy.kotlin.runtime.client.LogMode
+import com.amplifyframework.foundation.logging.Logger
+import com.amplifyframework.storage.s3.client.AmplifyS3ConfigurationException
+import com.amplifyframework.storage.s3.client.internal.coordinator.GuardedLogger
 import com.amplifyframework.storage.s3.client.internal.transport.TransferProgressInterceptor
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Runnable
 
 /**
  * One client's SDK clients, of three kinds, each one per region and acceleration setting: request clients for the
@@ -30,7 +37,8 @@ import kotlin.concurrent.withLock
  * settings. Transfer copies replace its retry strategy and its attempt and call timeouts (D41); data copies also log
  * nothing, since Swift's URLSession transfers log nothing, while control copies keep its log mode, as Swift's control
  * calls do. All keep the user-agent interceptor, and share the engine, the credentials and the learned clock skew; none
- * is `s3Client`, so closing `s3Client` breaks none of them.
+ * is `s3Client`, so closing `s3Client` breaks none of them. [close] closes every one of them once, and from then on the
+ * cache hands out none (§5.16).
  */
 internal class SdkClientCache(
     private val root: S3Client,
@@ -48,36 +56,86 @@ internal class SdkClientCache(
     private val lock = ReentrantLock()
     private val clients = hashMapOf(Key(Kind.REQUEST, defaultRegion, accelerate = false) to root)
 
-    /** The client for [region], with acceleration or without; every call for one pair returns one instance. */
+    // Guarded by lock: set once by close, after which nothing is made or handed out.
+    private var closed = false
+
+    // Completed by close's task once it has closed every client.
+    private val allClosed = CompletableDeferred<Unit>()
+
+    /**
+     * The client for [region], with acceleration or without; every call for one pair returns one instance.
+     *
+     * @throws AmplifyS3ConfigurationException, the closed-client error, once [close] has run.
+     */
     fun client(region: String, accelerate: Boolean): S3Client = lookup(Key(Kind.REQUEST, region, accelerate))
 
     /**
      * The data client for [region], with acceleration or without (D41): one attempt per call, no timeout, no logging,
      * and the progress interceptor; every call for one pair returns one instance.
+     *
+     * @throws AmplifyS3ConfigurationException, the closed-client error, once [close] has run.
      */
     fun dataClient(region: String, accelerate: Boolean): S3Client = lookup(Key(Kind.DATA, region, accelerate))
 
     /**
      * The control client for [region] (D41): one attempt per call and no timeout, with `configureClient`'s log mode,
      * never accelerated (D33); every call for one region returns one instance.
+     *
+     * @throws AmplifyS3ConfigurationException, the closed-client error, once [close] has run.
      */
     fun controlClient(region: String): S3Client = lookup(Key(Kind.CONTROL, region, accelerate = false))
 
+    // Every kind's lookup: a closed cache hands out nothing and keeps nothing it makes.
     private fun lookup(key: Key): S3Client {
-        lock.withLock { clients[key] }?.let { return it }
+        lock.withLock {
+            if (closed) throw ClientLifecycle.closedClient()
+            clients[key]
+        }?.let { return it }
         // Made outside the lock, which guards only the map; when two first calls race, the first stored wins and the
-        // other copy is closed at once, so it holds no share of the engine.
+        // other copy is closed at once, so it holds no share of the engine, as is a copy made while the cache closed.
         val made = when (key.kind) {
             Kind.REQUEST -> copy(root, key.region, key.accelerate)
             Kind.DATA -> dataCopy(root, key.region, key.accelerate)
             Kind.CONTROL -> controlCopy(root, key.region)
         }
-        val stored = lock.withLock { clients.getOrPut(key) { made } }
+        val stored = lock.withLock { if (closed) null else clients.getOrPut(key) { made } }
         if (stored !== made) made.close()
-        return stored
+        return stored ?: throw ClientLifecycle.closedClient()
     }
 
+    /**
+     * Closes [root] and every copy, of every kind, once, on [dispatcher], since a close can shut the engine's
+     * sockets; a close that throws, an exception or an error, is logged to [logger] at debug, by class, and the others
+     * still close. From the call on, a lookup of any kind fails and makes nothing; a later call does nothing.
+     */
+    fun close(dispatcher: CoroutineDispatcher, logger: Logger) {
+        val closing = lock.withLock {
+            if (closed) return
+            closed = true
+            clients.values.toList()
+        }
+        val guarded = GuardedLogger.of(logger)
+        dispatcher.dispatch(
+            EmptyCoroutineContext,
+            Runnable {
+                closing.forEach { closeOne(it, guarded) }
+                allClosed.complete(Unit)
+            }
+        )
+    }
+
+    /** Returns once [close]'s task has closed the root and every copy; tests. */
+    suspend fun awaitClosed() = allClosed.await()
+
     private companion object {
+        // A close that throws, as an SDK-managed engine's or credentials provider's can, mustn't keep the others open
+        // or end the lane's thread, which on Android would end the process.
+        fun closeOne(client: S3Client, logger: Logger) = try {
+            client.close()
+        } catch (e: Throwable) {
+            logger.debug { "An SDK client of a closed AmplifyS3Client failed to close: ${e.javaClass.name}." }
+        }
+
         fun copyOf(root: S3Client, region: String, accelerate: Boolean): S3Client = root.withConfig {
             this.region = region
             enableAccelerate = accelerate

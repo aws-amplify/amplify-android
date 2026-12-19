@@ -16,5 +16,8 @@ package com.amplifyframework.storage.s3.client.internal.api
 
 import com.amplifyframework.storage.s3.client.AmplifyS3Client
 
-// PR 01 shell; the close PR detaches the client here.
-internal fun AmplifyS3Client.closeShell() = Unit
+/**
+ * close's body, still named for the PR 01 shell so AmplifyS3Client.kt keeps its call: it marks the client closed and
+ * returns. Its SDK clients close once nothing it admitted uses them; s3Client and an engine the app set never do.
+ */
+internal fun AmplifyS3Client.closeShell() = core.lifecycle.close()

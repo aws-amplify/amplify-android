@@ -40,8 +40,8 @@ import java.io.File
 
 /**
  * A transfer its coordinator drives: confined to the pump. It holds the handle strongly until the transfer is
- * delivered and forgotten, the operation weakly, and the submitting client's context strongly, so the transfer keeps
- * its credentials after that client is closed.
+ * delivered and forgotten, the operation weakly, and the submitting client's context strongly, with one of its users
+ * until its delivery (T3), so the transfer keeps its credentials and SDK clients after that client is closed (§5.16).
  */
 internal class TransferEntry(
     val id: TransferId,
@@ -87,6 +87,12 @@ internal class TransferEntry(
      * abort does.
      */
     var deliveredToHandle = false
+
+    /**
+     * Whether it still holds the user of [context] its submit took: given back once, at its delivery (T3), as Swift's
+     * coordinator lets go of a transfer's context there, delivered to a handle or kept for listTransfers (§5.16).
+     */
+    var holdsUser = true
 
     /** Whether its machine threw: it is failed, and given nothing again. */
     var broken = false
@@ -202,10 +208,11 @@ internal class HandleRef<T : Any> private constructor(
     val taken: Boolean
         get() = handle.isTaken
 
-    /** Fails a handle whose transfer was never taken in, at the bytes and total it shows, without its machine. */
-    fun refuse(error: AmplifyS3Exception) {
-        finish(Result.Failure(error), handle.snapshot)
-    }
+    /**
+     * Fails a handle whose transfer was never taken in, at the bytes and total it shows, without its machine; returns
+     * whether this call finished it.
+     */
+    fun refuse(error: AmplifyS3Exception): Boolean = finish(Result.Failure(error), handle.snapshot)
 
     /**
      * Finishes the handle with [outcome], its final snapshot at [last]'s bytes and total in the state the result has:

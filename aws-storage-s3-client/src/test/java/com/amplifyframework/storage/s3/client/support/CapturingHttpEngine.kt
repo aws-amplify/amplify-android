@@ -20,6 +20,7 @@ import aws.smithy.kotlin.runtime.http.HttpStatusCode
 import aws.smithy.kotlin.runtime.http.config.EngineFactory
 import aws.smithy.kotlin.runtime.http.engine.HttpClientEngineBase
 import aws.smithy.kotlin.runtime.http.engine.HttpClientEngineConfig
+import aws.smithy.kotlin.runtime.http.engine.callContext
 import aws.smithy.kotlin.runtime.http.request.HttpRequest
 import aws.smithy.kotlin.runtime.http.response.HttpResponse
 import aws.smithy.kotlin.runtime.operation.ExecutionContext
@@ -50,7 +51,9 @@ internal class CapturingHttpEngine(
 
     override suspend fun roundTrip(context: ExecutionContext, request: HttpRequest): HttpCall {
         lock.withLock { received += request }
-        return HttpCall(request, respond(request))
+        // The call's own context, as every engine must give it, so the call ends with the SDK's complete() and a
+        // managed engine can shut down once its last client closes.
+        return HttpCall(request, respond(request), coroutineContext = callContext())
     }
 
     override fun shutdown() {
