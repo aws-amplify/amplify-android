@@ -38,7 +38,10 @@ class S3ServerSideEncryption private constructor(internal val algorithm: String,
         @JvmField
         val AWS_KMS: S3ServerSideEncryption = S3ServerSideEncryption("aws:kms", null)
 
-        /** SSE-KMS with a customer managed key; needs `kms:GenerateDataKey`, and `kms:Decrypt` for multipart. */
+        /**
+         * SSE-KMS with a customer managed key; an upload with a [keyId] that is empty or not printable ASCII fails with
+         * a validation error; needs `kms:GenerateDataKey`, and `kms:Decrypt` for multipart.
+         */
         @JvmStatic
         fun awsKms(keyId: String): S3ServerSideEncryption = S3ServerSideEncryption("aws:kms", keyId)
     }

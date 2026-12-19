@@ -50,6 +50,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.PartRequest
 import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.TransportErrors
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
+import com.amplifyframework.storage.s3.client.internal.transport.UploadSourceErrors
 import com.amplifyframework.storage.s3.client.support.MultipartFixture.KEY
 import com.amplifyframework.storage.s3.client.support.MultipartFixture.MIB
 import com.amplifyframework.storage.s3.client.support.MultipartFixture.PART_SIZE
@@ -317,20 +318,13 @@ class MultipartUploadMachineTest {
         machine.answer(created)
         machine.give(savedUploadId)
         machine.uploadEveryPart()
-        val bare = machine.deepCopy() as MultipartUploadMachine
 
-        // When: the Complete returns "etag-object-2" and version-1; and, afresh, a Complete returns neither, as the
-        // transport reads a 2xx without them, such as an empty 200 (PR 19)
+        // When: the Complete returns "etag-object-2" and version-1
         val actions = machine.answer(AttemptOutcome.Completed(CompleteOutcome("\"etag-object-2\"", "version-1")))
-        val bareActions = bare.answer(AttemptOutcome.Completed(CompleteOutcome(null, null)))
 
         // Then: it writes a completed record with the result's fields and finishes with the item: the key, the file's
         // size, that ETag and version ID, the content type and the metadata, and no date; no abort. The Create, the
-        // records and the item keep the metadata as given, as Swift's do; only the transport encodes it. The bare
-        // Complete completes too, with an item and a record that have no ETag or version ID
-        describe(bareActions) shouldBe listOf("persist completed TERMINAL", "finish completed")
-        completedItem(bareActions).shouldNotBeNull().let { listOf(it.eTag, it.versionId) } shouldBe listOf(null, null)
-        records(bareActions).single().resultETag.shouldBeNull()
+        // records and the item keep the metadata as given, as Swift's do; only the transport encodes it
         describe(actions) shouldBe listOf("persist completed TERMINAL", "finish completed")
         val item = S3Item(
             path = KEY,
@@ -2417,6 +2411,277 @@ class MultipartUploadMachineTest {
         (records(failed) + records(actions)).forEach { it.uploadId.shouldBeNull() }
     }
 
+    // The app's file before each part (D47)
+
+    // An upload of [parts] parts of 5 MiB of the app's file, which it inspects before each part's want: the file is
+    // still the one the route inspected while its identity is.
+    private fun checkingMachine(parts: Int = 3): MultipartUploadMachine {
+        val size = parts * PART_SIZE
+        return machine(
+            size = size,
+            source = PartSource.OfFile(local, identity(size)) { stored, now, _ ->
+                stored == now
+            }
+        )
+    }
+
+    // The inspection's answer for [checkingMachine]'s file of [parts] parts, found as the route inspected it.
+    private fun found(parts: Int = 3) = TransferEvent.Inspected(identity(parts * PART_SIZE))
+
+    @Test
+    fun `an app's file is inspected before each part's want, one inspection at a time`() = machineTest {
+        // Given: an upload of three parts of the app's file
+        val machine = checkingMachine()
+
+        // When: it is created; it is due while the inspection runs; the file is found as it was; part 1's slot is
+        // granted, and the file is found as it was again
+        val created = machine.create()
+        val asked = machine.sourceCheck
+        val due = machine.give(TransferEvent.Due)
+        val first = machine.give(found())
+        val granted = machine.startPart(1)
+        val second = machine.give(found())
+
+        // Then: once the upload ID's write is done, the file is inspected before part 1's want, and no second
+        // inspection is asked while one runs; each grant starts its part and inspects the file before the next want
+        describe(created) shouldBe listOf("inspect")
+        asked shouldBe SourceCheck.ASKED
+        describe(due).shouldBeEmpty()
+        describe(first) shouldBe listOf("want 1.1")
+        describe(granted) shouldBe listOf("send 1.1", "inspect")
+        describe(second) shouldBe listOf("want 2.1")
+        machine.sourceCheck shouldBe SourceCheck.NONE
+    }
+
+    @Test
+    fun `a file that changed, or can't be inspected, before a part ends the upload and aborts it`() = machineTest {
+        // Given: two uploads of three parts of the app's file, part 1 running in each
+        val changed = checkingMachine()
+        val missing = checkingMachine()
+        listOf(changed, missing).forEach { machine ->
+            machine.create()
+            machine.give(found())
+            machine.startPart(1)
+        }
+
+        // When: one's inspection before part 2 finds another file, and the other's fails
+        val other = identity(3 * PART_SIZE).copy(mtimeNs = 9_000_000_000)
+        val ending = changed.give(TransferEvent.Inspected(other))
+        val failing = missing.give(TransferEvent.InspectFailed(UploadSourceErrors.missing()))
+
+        // Then: each stops part 1 and saves its failure at once, the upload ID with it; once part 1 reports, it
+        // fails with the file's localFile error and aborts mpu-1
+        listOf(ending, failing).forEach { describe(it) shouldBe listOf("persist failed TERMINAL", "stop 1.1") }
+        records(ending).single().uploadId shouldBe UPLOAD_ID
+        val finished = changed.give(ended(tag(1), AttemptOutcome.Interrupted, countable = false))
+        describe(finished) shouldBe listOf("persist failed TERMINAL", "abort mpu-1", "finish local_file")
+        finishedError(finished).shouldNotBeNull().message shouldBe
+            "The file to upload changed after the upload started."
+        val gone = missing.give(ended(tag(1), AttemptOutcome.Interrupted, countable = false))
+        finishedError(gone).shouldNotBeNull().message shouldBe "The file to upload is missing."
+    }
+
+    @Test
+    fun `a pause makes an inspection in flight stale, and its answer asks again once resumed`() = machineTest {
+        // Given: an upload of the app's file whose inspection before part 1 runs
+        val machine = checkingMachine()
+        machine.create()
+
+        // When: it is paused and resumed before the answer comes, then the answer comes, then another
+        val paused = machine.give(pause)
+        val resumed = machine.give(resume)
+        val stale = machine.give(found())
+        val fresh = machine.give(found())
+
+        // Then: the answer asked before the pause starts nothing, since the file may have changed meanwhile: it asks
+        // again, and the new answer starts part 1's want
+        describe(paused) shouldBe listOf("persist paused PAUSED")
+        describe(resumed) shouldBe listOf("persist waiting RESUMED")
+        describe(stale) shouldBe listOf("inspect")
+        describe(fresh) shouldBe listOf("want 1.1")
+
+        // And: an answer that comes while paused starts nothing, and the resume inspects the file anew
+        val other = checkingMachine()
+        other.create()
+        other.give(pause)
+        describe(other.give(found())).shouldBeEmpty()
+        describe(other.give(resume)) shouldBe listOf("persist waiting RESUMED", "inspect")
+    }
+
+    @Test
+    fun `a deep copy copies its inspection`() = machineTest {
+        // Given: an upload of the app's file whose inspection runs, and a copy of it
+        val machine = checkingMachine()
+        machine.create()
+        val copy = machine.deepCopy() as MultipartUploadMachine
+
+        // When: the copy is paused
+        copy.give(pause)
+
+        // Then: only the copy's inspection is stale; the machine's answer starts part 1's want
+        copy.sourceCheck shouldBe SourceCheck.STALE
+        machine.sourceCheck shouldBe SourceCheck.ASKED
+        describe(machine.give(found())) shouldBe listOf("want 1.1")
+    }
+
+    @Test
+    fun `an inspection's answer that comes once the upload is ending starts nothing`() = machineTest {
+        // Given: an upload of three parts of the app's file, part 1 running and the inspection before part 2's want
+        // asked, and a copy of it then
+        val machine = checkingMachine()
+        machine.create()
+        machine.give(found())
+        val granted = machine.startPart(1)
+        val copy = machine.deepCopy() as MultipartUploadMachine
+
+        // When: each is cancelled, part 1 stopping; then the inspection finds the file gone in one and as it was in
+        // the copy; then the machine's stopped part ends
+        val cancelled = machine.give(cancel)
+        copy.give(cancel)
+        val gone = machine.give(TransferEvent.InspectFailed(UploadSourceErrors.missing()))
+        val same = copy.give(found())
+        val finished = machine.give(ended(tag(1), AttemptOutcome.Interrupted, countable = false))
+
+        // Then: neither answer acts while the upload aborts, so no failed record follows the cancelled one and no part
+        // is wanted; the upload ends cancelled and is aborted
+        describe(granted) shouldBe listOf("send 1.1", "inspect")
+        describe(cancelled) shouldBe listOf("persist cancelled TERMINAL", "stop 1.1")
+        describe(gone).shouldBeEmpty()
+        describe(same).shouldBeEmpty()
+        describe(finished) shouldBe listOf("persist cancelled TERMINAL", "abort mpu-1", "finish cancelled")
+    }
+
+    @Test
+    fun `a part the block cut inspects the file again before it wants its slot, its budget untouched`() = machineTest {
+        // Given: a one-part upload of the app's file, whose part runs
+        val machine = checkingMachine(parts = 1)
+        machine.create()
+        machine.give(found(parts = 1))
+        machine.startPart(1)
+
+        // When: the coordinator cuts its first five attempts short, the network having been blocked for 2 s, each
+        // ending failed with the cut's interruption, not countable (§5.8 rule 2); each time the file is found as it
+        // was and the part's slot granted; then S3 fails the sixth with a 500
+        val cut = AttemptOutcome.Failed(AttemptInterruption.blocked())
+        val retried = (1..5).map { attempt ->
+            val asked = describe(machine.give(ended(tag(1, attempt), cut, countable = false)))
+            val deadline = machine.deadline
+            val wanted = describe(machine.give(found(parts = 1)))
+            machine.startPart(1)
+            Triple(asked, deadline, wanted)
+        }
+        val failedOnce = machine.give(ended(tag(1, 6), internalError))
+
+        // Then: each cut inspects the file again at once, with no backoff, then wants the part's slot, for the closed
+        // gate to hold (D47); the 500 is a first counted failure, backing off 0.25 s at a jitter of one half, as the
+        // cuts spent nothing of the part's budget
+        retried shouldBe (2..6).map { Triple(listOf("inspect"), null, listOf("want 1.$it")) }
+        describe(failedOnce).shouldBeEmpty()
+        machine.deadline shouldBe nanos(0.25)
+    }
+
+    @Test
+    fun `once S3 holds every part, the file is inspected once more, and only the same file sends the Complete`() =
+        machineTest {
+            // Given: three uploads of two parts of the app's file, each with part 1 uploaded and part 2 running
+            fun sending() = checkingMachine(parts = 2).also { machine ->
+                machine.create()
+                machine.give(found(parts = 2))
+                machine.startPart(1)
+                machine.give(found(parts = 2))
+                machine.startPart(2)
+                machine.upload(1)
+            }
+            val same = sending()
+            val changed = sending()
+            val missing = sending()
+
+            // When: S3 takes each one's part 2; the inspection then finds the file as it was, another, or none
+            val last = same.upload(2)
+            val checking = same.phaseName
+            val state = same.progress.state
+            val completing = same.give(found(parts = 2))
+            changed.upload(2)
+            val other = identity(2 * PART_SIZE).copy(mtimeNs = 9_000_000_000)
+            val ending = changed.give(TransferEvent.Inspected(other))
+            missing.upload(2)
+            val gone = missing.give(TransferEvent.InspectFailed(UploadSourceErrors.missing()))
+
+            // Then: the file is inspected before the Complete, since no request reads it after part 2's check (D47),
+            // the upload showing in progress; the same file sends the Complete of both parts
+            describe(last) shouldBe listOf("persist part 2", "inspect")
+            checking shouldBe "checking"
+            state shouldBe S3TransferState.IN_PROGRESS
+            describe(completing) shouldBe listOf("complete 1,2")
+
+            // And: a changed or missing file ends the upload with its localFile error, no Complete sent, and aborts
+            // mpu-1, so no object joins two versions of the file
+            listOf(ending, gone).forEach {
+                describe(it) shouldBe listOf("persist failed TERMINAL", "abort mpu-1", "finish local_file")
+            }
+            finishedError(ending).shouldNotBeNull().message shouldBe
+                "The file to upload changed after the upload started."
+            finishedError(gone).shouldNotBeNull().message shouldBe "The file to upload is missing."
+        }
+
+    @Test
+    fun `while the file is checked before the Complete, a pause is a no-op and a cancel ends the upload at once`() =
+        machineTest {
+            // Given: two uploads of one part of the app's file, which S3 holds, each inspecting the file again
+            fun checking() = checkingMachine(parts = 1).also { machine ->
+                machine.create()
+                machine.give(found(parts = 1))
+                machine.startPart(1)
+                check(describe(machine.upload(1)) == listOf("persist part 1", "inspect"))
+            }
+            val paused = checking()
+            val cancelled = checking()
+
+            // When: one is paused and its answer comes; the other is cancelled, and its answer comes after
+            val pausing = paused.give(pause)
+            val completing = paused.give(found(parts = 1))
+            val cancelling = cancelled.give(cancel)
+            val late = cancelled.give(found(parts = 1))
+
+            // Then: S3 holds every part, so the pause asks for nothing and the answer sends the Complete (T7); the
+            // cancel, with no Complete sent, ends the upload cancelled and aborts it at once, and the late answer
+            // starts nothing (T2)
+            describe(pausing).shouldBeEmpty()
+            describe(completing) shouldBe listOf("complete 1")
+            describe(cancelling) shouldBe listOf("persist cancelled TERMINAL", "abort mpu-1", "finish cancelled")
+            describe(late).shouldBeEmpty()
+        }
+
+    @Test
+    fun `it awaits a stopped part until it reports or its 30 s are over, and the control request in flight`() =
+        machineTest {
+            // Given: an upload of two parts whose Create is in flight
+            val machine = machine(parts = 2)
+            machine.give(TransferEvent.Start, resolved)
+
+            // When / Then: it awaits the Create's attempt, and no other control attempt
+            machine.awaitsStop(tag(0, 1)).shouldBeTrue()
+            machine.awaitsStop(tag(0, 2)).shouldBeFalse()
+
+            // When: both parts run, then it is paused at 0 s
+            machine.answer(created)
+            machine.give(savedUploadId)
+            machine.startPart(1)
+            machine.startPart(2)
+            val running = machine.awaitsStop(tag(1))
+            machine.give(pause)
+
+            // Then: it awaits both stopped parts; part 1's until it reports, and part 2's until its 30 s are over,
+            // when the coordinator may forget it (T6)
+            running.shouldBeFalse()
+            machine.awaitsStop(tag(1)).shouldBeTrue()
+            machine.awaitsStop(tag(2)).shouldBeTrue()
+            machine.give(ended(tag(1), AttemptOutcome.Interrupted, countable = false))
+            machine.awaitsStop(tag(1)).shouldBeFalse()
+            machine.give(TransferEvent.Due, at = 30.0)
+            machine.awaitsStop(tag(2)).shouldBeFalse()
+        }
+
     @Test
     fun `each TransferMachine member checks that it runs on its coordinator's pump`() {
         // Given: an upload, used off any pump
@@ -2430,7 +2695,8 @@ class MultipartUploadMachineTest {
             { machine.wantsStaging },
             { machine.ownedFile },
             { machine.holdStopped() },
-            { machine.deepCopy() }
+            { machine.deepCopy() },
+            { machine.awaitsStop(tag(1)) }
         ).forEach { call ->
             shouldThrow<IllegalStateException> { call() }.message shouldBe
                 "Transfer engine code ran off its coordinator's pump."

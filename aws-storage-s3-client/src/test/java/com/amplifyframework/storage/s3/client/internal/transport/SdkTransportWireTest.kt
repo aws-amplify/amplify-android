@@ -41,6 +41,7 @@ import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldNotContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.matchers.types.shouldBeSameInstanceAs
 import java.io.FileNotFoundException
@@ -319,7 +320,7 @@ class SdkTransportWireTest {
 
                 // When / Then: each fails with the header rules' own error, and nothing reached the server
                 headers.forEach { (metadata, contentType) ->
-                    val expected = UploadHeaders.failure(metadata, contentType).shouldNotBeNull().message
+                    val expected = UploadHeaders.failure(metadata, contentType, null).shouldNotBeNull().message
                     val calls = listOf<suspend () -> Unit>(
                         {
                             wire.transport.putObject(
@@ -619,32 +620,42 @@ class SdkTransportWireTest {
         }
 
     @Test
-    fun `a Complete without an ETag completes, as Swift's does, and one the SDK can't parse is transient`() =
+    fun `a Complete's 2xx without an ETag names no object, and is transient as one the SDK can't parse`() =
         runTest(timeout = 60.seconds) {
             WireClient().use { wire ->
                 // Given: an empty 200 to a Complete, with a version ID, which the SDK takes for a result without an
-                // ETag (spike J4 1o), and a Complete 200 holding only the XML declaration, which it can't parse (1n)
+                // ETag (spike J4 1o); a Complete 200 whose ETag is empty; and a Complete 200 holding only the XML
+                // declaration, which the SDK can't parse (1n)
                 wire.server.enqueue(ok(null, "x-amz-version-id" to "v9"))
+                wire.server.enqueue(ok(completed("")))
                 wire.server.enqueue(ok("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n"))
                 val complete: suspend () -> CompleteOutcome = {
                     wire.transport.completeMultipartUpload(
                         CompleteRequest(wire.target(), "upload-1", listOf(CompletedPart(1, "\"a\"")))
                     )
                 }
+                val names = listOf("an empty 200", "an empty ETag", "a body the SDK can't parse")
 
-                // When
-                val outcome = complete()
-                val thrown = runCatching { complete() }.exceptionOrNull().shouldNotBeNull().asThrown()
-
-                // Then: the first completed the upload without an ETag (TransferCoordinator+Multipart.swift:336); the
-                // second is the SDK's own failure, transient, so counted, and an unknown error that says S3's response
-                // couldn't be read
-                outcome shouldBe CompleteOutcome(null, "v9")
-                RetryPolicy.classify(failed(thrown)) shouldBe RetryClass.TRANSIENT
-                val mapped = RetryPolicy.mapped(failed(thrown), S3Action.COMPLETE_MULTIPART)
-                mapped.shouldBeInstanceOf<AmplifyS3UnknownException>()
-                mapped.message shouldBe "S3's response could not be read."
-                wire.server.requestCount shouldBe 2
+                // When / Then: each fails after its one request; the first two with the transport's error, as Swift's
+                // Complete effect reads such an answer (107f92dfc, MultipartEffect.swift's completed), naming no key,
+                // the last with the SDK's own; each is transient, so counted, on the Complete's own count, and an
+                // unknown error that says S3's response couldn't be read
+                names.forEachIndexed { index, name ->
+                    withClue(name) {
+                        val before = wire.server.requestCount
+                        val thrown = runCatching { complete() }.exceptionOrNull().shouldNotBeNull().asThrown()
+                        if (index < 2) {
+                            thrown.shouldBeInstanceOf<CompletedWithoutETagException>()
+                            thrown.toString() shouldNotContain "photos"
+                        }
+                        wire.server.requestCount shouldBe before + 1
+                        RetryPolicy.classify(failed(thrown)) shouldBe RetryClass.TRANSIENT
+                        val mapped = RetryPolicy.mapped(failed(thrown), S3Action.COMPLETE_MULTIPART)
+                        mapped.shouldBeInstanceOf<AmplifyS3UnknownException>()
+                        mapped.message shouldBe "S3's response could not be read."
+                        mapped.recoverySuggestion shouldBe "This is usually temporary. Retry the operation later."
+                    }
+                }
             }
         }
 

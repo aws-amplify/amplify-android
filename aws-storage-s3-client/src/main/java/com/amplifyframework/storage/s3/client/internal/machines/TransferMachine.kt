@@ -60,6 +60,12 @@ internal interface TransferMachine {
     val ownedFile: File?
         get() = null
 
+    /**
+     * Whether it still awaits the result of attempt [tag], which it stopped (T6); the coordinator forgets a stop the
+     * machine took as ended, as a multipart upload takes one at its 30 s, so whatever that attempt reports is dropped.
+     */
+    fun awaitsStop(tag: AttemptTag): Boolean = true
+
     /** Applies [event]: changes the machine, and returns what the coordinator carries out, in order. */
     fun transition(event: TransferEvent, context: MachineContext): List<TransferAction>
 

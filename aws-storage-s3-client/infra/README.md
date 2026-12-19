@@ -128,7 +128,9 @@ multipart upload that leaves no upload behind, and a second region. It needs:
 - Transfer Acceleration on the primary bucket.
 - A second bucket in another region, listed in `storage.buckets`, with versioning on.
 - A customer-managed KMS key that only the identity pool's two roles can use: `kms:GenerateDataKey` and `kms:Decrypt`,
-  with `kms:ViaService` set to `s3.<region>.amazonaws.com`.
+  with `kms:ViaService` set to `s3.<region>.amazonaws.com`. Its ID goes in the app's `amplify_outputs.json` as
+  `custom.s3_client_integ.customer_managed_key_id` (`backend.addOutput({ custom: … })`), which
+  `IntegConfig.customerManagedKeyId()` reads; without it the customer-managed-key test skips.
 - On those two roles, `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` on the same paths, and
   `s3:ListBucketMultipartUploads` on each bucket. S3 has no `s3:prefix` condition for that action, so the grant can't
   be limited to `public/s3-client-integ/`, where the tests list uploads: any identity, guests included, can list the key

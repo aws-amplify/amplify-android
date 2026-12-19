@@ -24,6 +24,7 @@ import com.amplifyframework.storage.s3.client.internal.TransferControl
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.CredentialsRecorder
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
+import com.amplifyframework.storage.s3.client.internal.errors.S3Action
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptRequest
@@ -36,7 +37,9 @@ import com.amplifyframework.storage.s3.client.internal.machines.TransferOutcome
 import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.GrantState
 import com.amplifyframework.storage.s3.client.internal.policy.NetworkState
+import com.amplifyframework.storage.s3.client.internal.policy.RetryBudget
 import com.amplifyframework.storage.s3.client.internal.policy.RetryClass
+import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
 import com.amplifyframework.storage.s3.client.internal.policy.RetryPolicy
 import com.amplifyframework.storage.s3.client.internal.policy.RunGate
 import com.amplifyframework.storage.s3.client.internal.policy.plusSaturating
@@ -87,10 +90,10 @@ import kotlinx.coroutines.selects.select
  *   once the transfer's last write is acknowledged (T3), and a taken result's record is then deleted (D35).
  * - **The run gate (§5.8).** No request starts while the gate is closed: a data request's slot isn't granted, and a
  *   control request or an abort waits, its transfer shown `WAITING`; one in flight runs on, unless the network has
- *   been blocked for 2 s without a break, which cuts every attempt in flight short as an uncounted interruption, its
- *   transfer shown `WAITING` from the cut. Each attempt keeps the gate it started under, so a failure with no response
- *   counts only if it ran wholly visible on a usable network (G1, G2), and its transfer hears how the gate changes
- *   under it, for its watchdog (§5.19).
+ *   been blocked for 2 s without a break, which cuts every attempt in flight but a CreateMultipartUpload short as an
+ *   uncounted interruption, its transfer shown `WAITING` from the cut. Each attempt keeps the gate it started under,
+ *   so a failure with no response counts only if it ran wholly visible on a usable network (G1, G2), and its transfer
+ *   hears how the gate changes under it, for its watchdog (§5.19).
  * - **Slots (D45).** At most four slots are held across the scope's transfers, one per running data request; a free
  *   slot goes to the transfer that wants one and holds fewest, then to the earliest submitted. A grant its machine
  *   doesn't use is offered to the transfer's next want; one that takes it for none of its wants, or asks again in a
@@ -98,7 +101,14 @@ import kotlinx.coroutines.selects.select
  *   does. A stopped or cancelled upload gives its slot up at once, though its request may run on until its effect ends
  *   (MC 23); a download only once its effect has ended (G10).
  * - **The wake (§5.19).** One coroutine sleeps until the earliest deadline, re-armed only when a step moves it
- *   earlier; its tick gives `Due` to every transfer whose deadline has passed, then finds the next with one scan.
+ *   earlier; its tick gives `Due` to every transfer whose deadline has passed and sends each abort whose backoff is
+ *   over, then finds the next with one scan.
+ * - **Aborts (T4).** At most one per upload ID at a time, its retries included, each on its own budget, as any request
+ *   (D41). A failed or cancelled multipart upload's record keeps its upload ID until the abort of its own upload ends:
+ *   S3's not found clears it, as an abort does, and so does its `AccessDenied`, which a later try would meet too; any
+ *   other failure the policy gives up on leaves it for startup cleanup. A cancel withdraws the Create its transfer
+ *   parked, and a control request the transfer sends after its cancel isn't held for the gate: either ends
+ *   interrupted, unsent.
  * - **The hold (§5.9).** While a persisted transfer is runnable, or one that isn't while the process is known not to
  *   be visible, its hold machine keeps the scope's hold work enqueued, and each run attached here holds the process
  *   until nothing has been runnable for 5 s; from API 31 a run grants only while job-backed (§5.8). At a stop of one,
@@ -107,7 +117,8 @@ import kotlinx.coroutines.selects.select
  *   WorkManager's own process, one that can't be had fails it before it writes or sends anything (D53). While
  *   visibility rests on the importance alone, work waits with no grant, or a run here with no network is attached in
  *   a hidden process, it has the importance read every 30 s, since neither an FGS nor a job's start or end has a
- *   callback.
+ *   callback. A finished transfer isn't runnable, so no hold waits for the abort it leaves: one the process doesn't
+ *   outlive leaves the upload ID in the record it saved, for startup cleanup.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
@@ -171,7 +182,9 @@ internal class TransferCoordinator(
     private val effects = HashMap<EffectId, RunningEffect>()
     private val bound = mutableListOf<WeakReference<ServiceContext>>()
     private val barriers = ArrayDeque<PendingBarrier>()
-    private val abortsInFlight = HashSet<String>()
+
+    // Each upload ID's abort until it clears or the policy fails it: sent, waiting for the gate or backing off (T4).
+    private val aborts = HashMap<String, AbortRun>()
     private var reattach: Reattach = Reattach.Idle
     private var storeEpoch = 0
     private var lastEffect = 0L
@@ -197,7 +210,7 @@ internal class TransferCoordinator(
     private var grant: PendingGrant? = null
 
     // Aborts waiting for the gate; whether a transfer's control request or an abort waits for it.
-    private val parkedAborts = ArrayDeque<EffectRequest.Abort>()
+    private val parkedAborts = ArrayDeque<AbortRun>()
     private var hasParked = false
 
     // The earliest deadline seen since the wake was last armed: the dirty flag that arms it, never a scan.
@@ -459,7 +472,7 @@ internal class TransferCoordinator(
             awaiting.commands += command
             return
         }
-        entries[id]?.let { step(it, TransferEvent.Command(command)) }
+        entries[id]?.let { commanded(it, command) }
         if (command == TransferCommand.RESUME) hold.transition()
     }
 
@@ -586,6 +599,7 @@ internal class TransferCoordinator(
         entry.ownedFile = entry.machine.ownedFile
         actions.forEach { carryOut(entry, it) }
         if (entry.outcome == null) {
+            forgetEndedStops(entry)
             publish(entry)
             countRunnable(entry)
             entry.deadline = entry.machine.deadline
@@ -603,6 +617,21 @@ internal class TransferCoordinator(
         entries.values.filter { it.outcome == null }.forEach { entry ->
             guarded(entry) { carryOutStep(entry, entry.machine.holdStopped(), dueAt = entry.dueAt) }
         }
+    }
+
+    // A cancel then withdraws a Create the gate holds back, unsent, as Swift's cancelEffectsWaitingForContext drops
+    // one; a Complete or HeadObject held before the cancel still runs, since it decides (§5.13).
+    private fun commanded(entry: TransferEntry, command: TransferCommand) {
+        step(entry, TransferEvent.Command(command))
+        if (command != TransferCommand.CANCEL || entry.outcome != null) return
+        entry.cancelRequested = true
+        entry.parked.filterValues { it is AttemptRequest.Create }.keys.toList().forEach { stopAttempt(entry, it) }
+    }
+
+    // A stop its machine took as ended, at its 30 s, is forgotten: what it reports later is dropped (T6, 0bd41d251).
+    private fun forgetEndedStops(entry: TransferEntry) {
+        if (entry.attempts.values.none { it.stopping }) return
+        entry.attempts.entries.removeAll { (tag, attempt) -> attempt.stopping && !entry.machine.awaitsStop(tag) }
     }
 
     // A changed snapshot only; a terminal one before Finish is the machine's bug, which publish refuses. A transfer its
@@ -689,11 +718,19 @@ internal class TransferCoordinator(
                 slotHolds[effect] = entry
             }
             gate.isOpen -> launchAttempt(entry, tag, request)
+            // A HeadObject a cancelled upload sends ends at once, unsent (§5.13).
+            entry.cancelRequested -> launchUnsent(entry, tag, request)
             else -> {
                 entry.parked[tag] = request
                 hasParked = true
             }
         }
+    }
+
+    // Attempt [tag], stopped before it was sent: its effect never runs, and it reports once as interrupted.
+    private fun launchUnsent(entry: TransferEntry, tag: AttemptTag, request: AttemptRequest) {
+        launchAttempt(entry, tag, request, send = false)
+        entry.attempts.getValue(tag).stopping = true
     }
 
     // Sends attempt [tag] now, under the gate it then keeps for its countability (G2); with [send] false it never sends,
@@ -726,8 +763,7 @@ internal class TransferCoordinator(
     private fun stopAttempt(entry: TransferEntry, tag: AttemptTag) {
         withdraw(entry, tag)
         entry.parked.remove(tag)?.let { request ->
-            launchAttempt(entry, tag, request, send = false)
-            entry.attempts.getValue(tag).stopping = true
+            launchUnsent(entry, tag, request)
             return
         }
         val attempt = entry.attempts[tag] ?: return
@@ -995,33 +1031,53 @@ internal class TransferCoordinator(
         // In order with the writes, so before its record goes (§5.15); a broken machine can't delete its partial.
         val files = listOfNotNull(entry.ownedFile, entry.partialFile.takeIf { entry.broken }).distinct()
         if (files.isNotEmpty()) writer.deleteFiles(entry.id, files)
+        if (entry.persisted) closeRecord(entry)
     }
 
     // A result() call of the entry's own handle returned the result (D35); a refused duplicate shares its ID and this
     // control, never its result, so any other handle's notice is dropped.
     private fun taken(id: TransferId) {
         val entry = entries[id] ?: return
-        if (entry.deliveredToHandle && entry.handle.taken) settleDelivered(entry)
+        if (entry.deliveredToHandle && entry.handle.taken) closeRecord(entry)
     }
 
-    // A delivered result's record goes, or, while an abort is owed, stays marked delivered (D35). The listTransfers PR
-    // settles its hand-outs here, from ListSettled: taken drops any notice no result() of the entry's own handle sent.
-    private fun settleDelivered(entry: TransferEntry) {
+    // Swift's closeRecord, at delivery, taking (D35) and the abort's end: a pending abort keeps the upload ID, marked
+    // delivered once taken; a cleared or refused one deletes a taken record and drops an untaken one's ID; a failed one
+    // keeps the ID for startup cleanup, marked delivered once taken; with none, a taken record goes unless it owes an
+    // abort, which keeps it marked delivered. The listTransfers PR settles its hand-outs here too.
+    private fun closeRecord(entry: TransferEntry) {
+        if (!entry.deliveredToHandle) return
+        val taken = entry.handle.taken
         val record = entry.record
-        when {
-            record == null -> entries.remove(entry.id)
-            record.owesAbort -> if (!record.delivered) {
-                // The multipart PRs settle it once its abort clears or fails.
-                val delivered = record.copy(revision = entry.revision + 1, delivered = true)
-                if (enqueue(entry, StoreWriter.Write.Upsert(delivered))) {
-                    entry.revision = delivered.revision
-                    entry.record = delivered
+        when (entry.abort) {
+            is AbortState.Pending -> if (taken) rewrite(entry) { it.copy(delivered = true) }
+            AbortState.Cleared -> if (taken) forget(entry) else rewrite(entry) { it.copy(uploadId = null) }
+            AbortState.Failed, null -> when {
+                !taken -> Unit
+                record?.owesAbort == true -> {
+                    rewrite(entry) { it.copy(delivered = true) }
+                    entries.remove(entry.id)
                 }
+                else -> forget(entry)
             }
-            else -> {
-                enqueue(entry, StoreWriter.Write.Delete)
-                entries.remove(entry.id)
-            }
+        }
+    }
+
+    // Deletes its record, if it has one, and lets the transfer go.
+    private fun forget(entry: TransferEntry) {
+        if (entry.record != null) enqueue(entry, StoreWriter.Write.Delete)
+        entries.remove(entry.id)
+    }
+
+    // Writes its record again with [change] at the next revision, unless unchanged; this dates nothing (§5.11).
+    private fun rewrite(entry: TransferEntry, change: (TransferRecord) -> TransferRecord) {
+        val record = entry.record ?: return
+        val changed = change(record)
+        if (changed == record) return
+        val written = changed.copy(revision = entry.revision + 1)
+        if (enqueue(entry, StoreWriter.Write.Upsert(written))) {
+            entry.revision = written.revision
+            entry.record = written
         }
     }
 
@@ -1030,26 +1086,77 @@ internal class TransferCoordinator(
         val entry = entries[id] ?: return
         if (entry.persisted || entry.outcome != null) return
         logger.debug { "Transfer coordinator $hash16 cancels transfer ${id.value}: its operation was released." }
-        step(entry, TransferEvent.Command(TransferCommand.CANCEL))
+        commanded(entry, TransferCommand.CANCEL)
     }
 
     private fun abort(entry: TransferEntry, request: AbortRequest) {
-        // One abort per upload ID at a time (T4); the multipart PRs retry it and settle the record it leaves.
-        if (!abortsInFlight.add(request.uploadId)) return
-        val abort = EffectRequest.Abort(request, environment.transports(entry.context))
-        // A request like any other: it waits while the gate is closed (G1).
+        // Of its own upload, which its record names: the record waits for it, or for the one in flight of that ID.
+        if (entry.record?.uploadId == request.uploadId) entry.abort = AbortState.Pending(request.uploadId)
+        // One abort per upload ID at a time, its retries included (T4).
+        if (request.uploadId in aborts) return
+        val run = AbortRun(EffectRequest.Abort(request, environment.transports(entry.context)), gate)
+        aborts[request.uploadId] = run
+        sendAbort(run)
+    }
+
+    // A request like any other: it waits while the gate is closed (G1).
+    private fun sendAbort(run: AbortRun) {
         if (gate.isOpen) {
-            launch(null, abort, io)
+            launchAbort(run)
         } else {
-            parkedAborts.addLast(abort)
+            parkedAborts.addLast(run)
             hasParked = true
         }
     }
 
+    // Sent under the gate it then keeps for its countability (G2).
+    private fun launchAbort(run: AbortRun) {
+        run.start = gate
+        launch(null, run.effect, io)
+    }
+
+    // S3's not found (NoSuchUpload, NoSuchBucket, a bare 404) clears it too, as in Swift. Another failure is sent again
+    // as the policy decides, on the abort's own budget (§5.6, D41); once the policy fails it, Swift's AbortAnswer
+    // reads it (d643a9a9e): S3's AccessDenied, which a later try would meet too, clears it, and any other failure
+    // leaves the upload ID for a later launch's cleanup. Either warns once with the upload ID, neither a key nor a
+    // path.
     private fun abortEnded(request: AbortRequest, outcome: EffectOutcome) {
-        abortsInFlight -= request.uploadId
-        val result = if (outcome == EffectOutcome.Aborted) "aborted" else "could not abort"
-        logger.debug { "Transfer coordinator $hash16 $result a multipart upload." }
+        val run = aborts[request.uploadId]
+        val failure = (outcome as? EffectOutcome.AbortFailed)?.error
+        val answer = AbortAnswer.of(outcome)
+        if (answer != AbortAnswer.CLEARED && run != null && failure != null && retried(run, failure)) return
+        aborts -= request.uploadId
+        when (answer) {
+            AbortAnswer.CLEARED -> logger.debug { "Transfer coordinator $hash16 aborted a multipart upload." }
+            AbortAnswer.REFUSED -> logger.warn {
+                "Transfer coordinator $hash16 was refused the abort of multipart upload ${request.uploadId} " +
+                    "(AccessDenied): the credentials need s3:AbortMultipartUpload. No record keeps the upload; its " +
+                    "parts stay until the bucket's lifecycle rule removes them."
+            }
+            AbortAnswer.FAILED -> logger.warn {
+                "Transfer coordinator $hash16 could not abort multipart upload ${request.uploadId}, whose parts S3 " +
+                    "keeps until a later launch aborts it, if its record was saved, for at most $STALE_DAYS days, or " +
+                    "the bucket's lifecycle rule removes them."
+            }
+        }
+        val waiting = entries.values.filter { it.abort == AbortState.Pending(request.uploadId) }
+        waiting.forEach { entry ->
+            entry.abort = if (answer == AbortAnswer.FAILED) AbortState.Failed else AbortState.Cleared
+            guarded(entry) { closeRecord(entry) }
+        }
+    }
+
+    // Whether the policy sends [run] again after [failure]: at once, or once its backoff ends, which the wake serves;
+    // the records waiting for it wait on.
+    private fun retried(run: AbortRun, failure: Throwable): Boolean {
+        val countable = RunGate.countable(run.start, gate)
+        val decision = retry.decide(AttemptOutcome.Failed(failure), S3Action.ABORT_MULTIPART, countable, run.budget)
+        when (decision) {
+            RetryDecision.RetryNow -> sendAbort(run)
+            is RetryDecision.RetryAfter -> run.dueAt = clock.now().plusSaturating(decision.delay).also(::note)
+            is RetryDecision.Fail -> return false
+        }
+        return true
     }
 
     // A need for the store: the first persisted submit, a warm start or a hold run, which start the gate's monitors
@@ -1077,8 +1184,8 @@ internal class TransferCoordinator(
         }
     }
 
-    // Gives Due, at the time the wake woke, to every transfer whose deadline has passed, earliest first, then finds the
-    // next deadline with the one scan a tick makes; a stale tick does nothing.
+    // Gives Due, at the time the wake woke, to every transfer whose deadline has passed, earliest first, and sends each
+    // abort whose backoff is over, then finds the next deadline with the scan a tick makes; a stale tick does nothing.
     private fun ticked(generation: Long, now: Long) {
         if (!wake.accept(generation)) return
         val due = ArrayList<Pair<TransferEntry, Long>>()
@@ -1098,6 +1205,11 @@ internal class TransferCoordinator(
                 }
             }
         }
+        // An abort whose backoff is over goes again, or waits for the gate.
+        aborts.values.filter { run -> run.dueAt?.let { it <= now } == true }.forEach { run ->
+            run.dueAt = null
+            sendAbort(run)
+        }
         // settle() polls after this input, and arms the next poll.
         if (releasePollAt?.let { it <= now } == true) releasePollAt = null
         if (blockCutAt?.let { it <= now } == true) {
@@ -1111,6 +1223,7 @@ internal class TransferCoordinator(
         }
         hold.ticked(now, holdWanted())
         entries.values.forEach { if (it.outcome == null) note(it.activeDeadline) }
+        aborts.values.forEach { note(it.dueAt) }
         note(releasePollAt)
         note(importancePollAt)
         // A cut still to come, which a tick for an earlier deadline took the wake from.
@@ -1135,16 +1248,18 @@ internal class TransferCoordinator(
         }
     }
 
-    // Every attempt in flight, once the network has been blocked for 2 s without a break: none moves a byte behind a
-    // block, so each is cancelled as a stop is, its result to follow as an uncounted interruption, which starts its
-    // request again once the gate reopens. Its transfer shows WAITING from the cut, even while an effect ignores the
-    // cancel, rather than IN_PROGRESS until a timeout or a freeze (§5.8 rule 2, spikes S6, S10). Shorter blocks, such
-    // as a job's end, leave them alone.
+    // Every attempt in flight but a Create, once the network has been blocked for 2 s without a break: none moves a
+    // byte behind a block, so each is cancelled as a stop is, its result to follow as an uncounted interruption, which
+    // starts its request again once the gate reopens. Its transfer shows WAITING from the cut, even while an effect
+    // ignores the cancel, rather than IN_PROGRESS until a timeout or a freeze (§5.8 rule 2, spikes S6, S10). Shorter
+    // blocks, such as a job's end, leave them alone. A Create runs on to its answer or its timeout, its transfer
+    // already WAITING: only its answer names an upload S3 may have made, which a cancel meanwhile aborts (T8).
     private fun cutShort() {
-        val touched = entries.values.filter { entry -> entry.attempts.values.any { it.live } }
+        val cuttable = { attempt: AttemptState -> attempt.live && attempt.request !is AttemptRequest.Create }
+        val touched = entries.values.filter { entry -> entry.attempts.values.any(cuttable) }
         var cut = 0
         touched.forEach { entry ->
-            entry.attempts.values.filter { it.live }.forEach { attempt ->
+            entry.attempts.values.filter(cuttable).forEach { attempt ->
                 attempt.interruption = AttemptInterruption.blocked()
                 if (attempt.freesSlotAtStop) releaseSlot(attempt.effect)
                 cancel(attempt.effect)
@@ -1161,7 +1276,7 @@ internal class TransferCoordinator(
         if (cut > 0) {
             logger.debug {
                 "Transfer coordinator $hash16: the network has been blocked for 2 s, so it stopped every attempt in " +
-                    "flight, $cut in all; each starts again, uncounted, once the gate is open."
+                    "flight but a Create, $cut in all; each starts again, uncounted, once the gate is open."
             }
         }
     }
@@ -1180,7 +1295,7 @@ internal class TransferCoordinator(
                 countRunnable(entry)
             }
         }
-        while (true) launch(null, parkedAborts.removeFirstOrNull() ?: break, io)
+        while (true) launchAbort(parkedAborts.removeFirstOrNull() ?: break)
     }
 
     // Each free slot to the transfer that wants one and holds fewest, then the earliest submitted (D45). A grant its
@@ -1400,7 +1515,7 @@ internal class TransferCoordinator(
         boundContexts = bound.mapNotNull { it.get() },
         contexts = availableContexts(),
         reattach = reattach,
-        abortsInFlight = abortsInFlight.toSet(),
+        abortsInFlight = aborts.keys.toSet(),
         slotsInUse = slotHolds.size,
         slotsHeld = entries.values.associate { entry -> entry.id to entry.slotsHeld },
         parked = entries.values.associate { entry -> entry.id to entry.parked.keys.toList() },
@@ -1438,6 +1553,13 @@ internal class TransferCoordinator(
         val commands = mutableListOf<TransferCommand>()
     }
 
+    // An upload ID's abort: its request, its own budget (§5.6, D41), the gate it was last sent under (G2), and the end
+    // of its backoff while it waits to go again.
+    private class AbortRun(val effect: EffectRequest.Abort, var start: RunGate) {
+        val budget = RetryBudget()
+        var dueAt: Long? = null
+    }
+
     companion object {
         /**
          * The slots a scope's running data requests hold at once, across its transfers (D45): Swift's unmeasured part
@@ -1458,6 +1580,10 @@ internal class TransferCoordinator(
         const val IMPORTANCE_POLL_INTERVAL = 30_000_000_000L
 
         private const val STOPPED = "The coordinator has stopped."
+
+        // How long startup cleanup sends a failed abort again, from its record's last write (§5.18, D51): Swift's
+        // staleDays.
+        private const val STALE_DAYS = 7
 
         // The failures with no response the uncounted log is for, a request timeout among them (D43, spike S8).
         private val loggedUncountedClasses =
