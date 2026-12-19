@@ -101,9 +101,9 @@ class AmplifyS3Client internal constructor(
      * whose abort after a failure or a cancel `result()` doesn't wait for; [local] must not change. Two metadata names
      * equal but for case fail a multipart upload with [AmplifyS3ValidationException] before any request. After a
      * restart, one that isn't paused, has no multipart upload S3 began, and hadn't run for more than 7 days fails with
-     * [AmplifyS3TransferException], and one whose [local] changed, or is gone while it isn't paused, with
-     * [AmplifyS3LocalFileException], unless S3 already has every part of its multipart upload, which S3's answers then
-     * decide without the file; a paused one whose file is gone is checked again at its resume.
+     * [AmplifyS3TransferException]. One whose [local] changed fails with [AmplifyS3LocalFileException], as does one
+     * whose [local] is gone, unless it is paused: that one is checked again at its resume. Neither applies to one whose
+     * multipart upload S3 already has every part of, paused or not: S3's answers then decide it without the file.
      */
     @JvmOverloads
     fun uploadFile(
