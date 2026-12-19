@@ -15,6 +15,7 @@
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
 import android.content.Context
+import com.amplifyframework.storage.s3.client.internal.client.CollectedClients
 import com.amplifyframework.storage.s3.client.internal.registry.CoordinatorRegistry
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import java.util.concurrent.locks.ReentrantLock
@@ -28,10 +29,18 @@ internal class TransferRuntime(val environment: EngineEnvironment) {
     /** Each scope's coordinator and registered client contexts. */
     val registry: CoordinatorRegistry<TransferCoordinator> = CoordinatorRegistry(build = ::build)
 
-    // Lock-only, under the registry's lock; the coordinator reads the registry's contexts later, from its pump. It hears
-    // the monitors from here on, starting with their state now, so no change between its build and this is lost.
-    private fun build(scope: ScopeKey) = TransferCoordinator(scope, environment) { registry.contexts(scope) }
-        .also(environment.monitors::subscribe)
+    /**
+     * Its clients and their contexts, weakly: the next poll after the GC collects a client without close() closes its
+     * context, if a transfer, an effect or an abort still holds it (D36).
+     */
+    val collectedClients = CollectedClients()
+
+    // Lock-only, under the registry's lock; the coordinator reads the registry's contexts later, from its pump, and
+    // polls for collected clients after each input. It hears the monitors from here on, starting with their state now,
+    // so no change between its build and this is lost.
+    private fun build(scope: ScopeKey) =
+        TransferCoordinator(scope, environment, collectedClients::closeCollected) { registry.contexts(scope) }
+            .also(environment.monitors::subscribe)
 
     /**
      * Stops every coordinator for good, as tests do after each test: queued writes and pending deletes are done, stores

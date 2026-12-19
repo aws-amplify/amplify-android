@@ -88,7 +88,9 @@ class AmplifyS3Client internal constructor(
     internal val core: ClientCore
 
     init {
-        val parts = createClient(context, credentialsProvider, clientConfiguration, options, dependencies)
+        // The runtime and the context hold this client only weakly, to see whether the GC has collected it, and the
+        // runtime holds its context weakly too, so providers that reach this client don't keep it alive (D36).
+        val parts = createClient(context, credentialsProvider, clientConfiguration, options, dependencies, owner = this)
         s3Client = parts.s3Client
         core = parts.core
     }
@@ -252,9 +254,12 @@ class AmplifyS3Client internal constructor(
 
     /**
      * Detaches the client: every API then fails with [AmplifyS3ConfigurationException] before any other check, while
-     * the calls and transfers it started run on with its providers; [s3Client] stays open. Idempotent, thread-safe,
-     * returns at once. Close clients you are done with: until the GC collects it, an unclosed client's credentials
-     * can still resume saved transfers.
+     * the calls and transfers it started run on with its providers, and a call made as it closes does either; its own
+     * SDK clients close once they are done, and [s3Client] stays open. A failed or cancelled multipart upload still
+     * sends its AbortMultipartUpload after close(), retries included, signed with this client's credentials, and
+     * close() doesn't wait for it. Idempotent, thread-safe, returns at once. Close clients you are done with: until the
+     * GC collects it, an unclosed client's credentials can still resume saved transfers, and its SDK clients close only
+     * after the transfers that outlive it, or never if none does.
      */
     fun close() = closeShell()
 }

@@ -14,6 +14,9 @@
  */
 package com.amplifyframework.storage.s3.client.internal.client
 
+import aws.sdk.kotlin.services.s3.S3Client
+import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
+import com.amplifyframework.storage.s3.client.AmplifyS3ConfigurationException
 import com.amplifyframework.storage.s3.client.AmplifyS3Exception
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
 import com.amplifyframework.storage.s3.client.AmplifyS3ValidationException
@@ -23,24 +26,33 @@ import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.errors.RedactedCause
 import com.amplifyframework.storage.s3.client.internal.failedOperation
 import com.amplifyframework.storage.s3.client.support.CancellationGate
+import com.amplifyframework.storage.s3.client.support.RecordingLogger
 import com.amplifyframework.storage.s3.client.support.asThrown
+import com.amplifyframework.storage.s3.client.support.testConfiguration
+import com.amplifyframework.storage.s3.client.support.testContext
 import com.amplifyframework.testutils.assertions.shouldBeFailure
 import com.amplifyframework.testutils.assertions.shouldBeSuccess
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldNotContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.matchers.types.shouldBeSameInstanceAs
+import io.mockk.every
 import io.mockk.mockk
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 
 class ClientCoreTest {
-    private val core = ClientCore(mockk(), mockk(), ClientLifecycle(), ClientDependencies(logger = mockk()), mockk())
+    private val context = testContext()
+    private val core =
+        ClientCore(mockk(), context, ClientLifecycle(context), ClientDependencies(logger = mockk()), mockk())
     private val invalid = AmplifyS3ValidationException("The path is empty.", "Pass a key.")
 
     // A foreign error whose message names a local path, which no text or stack trace may repeat.
@@ -113,6 +125,146 @@ class ClientCoreTest {
             other.progress.toList() shouldBe listOf(S3TransferProgress(0, 3, S3TransferState.FAILED))
             cancelled.result().shouldBeFailure().error.shouldBeUnexpected("java.util.concurrent.CancellationException")
         }
+
+    @Test
+    fun `a request holds a user of the context while its body runs, and gives it back however it ends`() =
+        runTest(timeout = 10.seconds) {
+            // Given: bodies that return, fail with a typed error, fail with a foreign one, and are cancelled, each
+            // reading how many users hold the context as it runs
+            val seen = mutableListOf<Long>()
+            val bodies = listOf<suspend () -> String>(
+                { "value" },
+                { throw invalid },
+                { throw foreign() },
+                { throw CancellationException("cancelled") }
+            )
+
+            // When
+            bodies.forEach { body ->
+                runCatching {
+                    core.request {
+                        seen += context.userCount
+                        body()
+                    }
+                }
+            }
+
+            // Then: each held one user while it ran, and none is held after any of them
+            seen shouldBe listOf(1L, 1L, 1L, 1L)
+            context.userCount shouldBe 0
+        }
+
+    @Test
+    fun `a closed client's request fails with the closed error before its body runs, and its transfer has failed`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a closed client
+            core.lifecycle.close()
+            var ran = false
+
+            // When
+            val error = core.request {
+                ran = true
+                "value"
+            }.shouldBeFailure().error
+            val operation = core.transfer<S3UploadResult>(totalBytes = 3) {
+                ran = true
+                throw invalid
+            }
+
+            // Then: the closed error, with no cause, and neither body ran; the transfer's one snapshot is failed
+            error.shouldBeClosedError()
+            operation.result().shouldBeFailure().error.shouldBeClosedError()
+            operation.progress.toList() shouldBe listOf(S3TransferProgress(0, 3, S3TransferState.FAILED))
+            ran shouldBe false
+            context.userCount shouldBe 0
+        }
+
+    @Test
+    fun `a transfer's start holds a user, so a close during it closes no SDK client until it returns`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a client whose root copy counts its closes, which close on this test's scheduler
+            val root = mockk<S3Client>(relaxed = true)
+            val closes = AtomicInteger()
+            every { root.close() } answers { closes.incrementAndGet() }
+            val counted = ServiceContext(
+                settings = ClientSettings.validate(testConfiguration, AmplifyS3ClientOptions.defaults()),
+                identityIdProvider = null,
+                clients = SdkClientCache(root, testConfiguration.region),
+                closeOn = StandardTestDispatcher(testScheduler),
+                logger = RecordingLogger()
+            )
+            val client = ClientCore(mockk(), counted, ClientLifecycle(counted), ClientDependencies(), mockk())
+            val started = failedOperation<S3UploadResult>(invalid)
+            var looked: S3Client? = null
+            var users = 0L
+            var closedDuring = -1
+
+            // When: its start closes the client, then looks up its SDK client, as a start that takes its clients before
+            // its submit does, and lets the close lane run
+            val returned = client.transfer {
+                client.lifecycle.close()
+                looked = counted.clients.client(testConfiguration.region, accelerate = false)
+                users = counted.userCount
+                testScheduler.advanceUntilIdle()
+                closedDuring = closes.get()
+                started
+            }
+
+            // Then: the start got the open root copy and returned its operation, holding one user while it ran
+            returned shouldBeSameInstanceAs started
+            looked shouldBeSameInstanceAs root
+            users shouldBe 1
+            closedDuring shouldBe 0
+
+            // And: its user, the last, went back as it returned, so the root copy closed once, on the lane
+            counted.userCount shouldBe 0
+            testScheduler.advanceUntilIdle()
+            closes.get() shouldBe 1
+        }
+
+    @Test
+    fun `a close between the closed check and the user's acquire fails the request closed`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a lifecycle whose check passes, as one made before the close, and a context closed since
+            val open = ClientCore(mockk(), context, ClientLifecycle(testContext()), ClientDependencies(), mockk())
+            context.close()
+
+            // When
+            val error = open.request { "value" }.shouldBeFailure().error
+
+            // Then: the acquire refused it, with the same closed error, and took no user
+            error.shouldBeClosedError()
+            context.userCount shouldBe 0
+        }
+
+    @Test
+    fun `a close between the closed check and the user's acquire fails the transfer closed`() =
+        runTest(timeout = 10.seconds) {
+            // Given: a lifecycle whose check passes, as one made before the close, and a context closed since
+            val open = ClientCore(mockk(), context, ClientLifecycle(testContext()), ClientDependencies(), mockk())
+            context.close()
+            var ran = false
+
+            // When
+            val operation = open.transfer<S3UploadResult>(totalBytes = 3) {
+                ran = true
+                failedOperation(invalid)
+            }
+
+            // Then: the acquire refused it, with the same closed error: its start never ran, its one snapshot is
+            // failed, and no user was taken
+            operation.result().shouldBeFailure().error.shouldBeClosedError()
+            operation.progress.toList() shouldBe listOf(S3TransferProgress(0, 3, S3TransferState.FAILED))
+            ran shouldBe false
+            context.userCount shouldBe 0
+        }
+
+    private fun AmplifyS3Exception.shouldBeClosedError() {
+        shouldBeInstanceOf<AmplifyS3ConfigurationException>()
+        message shouldBe "This AmplifyS3Client is closed."
+        recoverySuggestion shouldBe "Create a new AmplifyS3Client, and use it instead of this one."
+        cause.shouldBeNull()
+    }
 
     // The unknown error for an exception of class [className]: fixed texts, and a cause that names only the class.
     private fun AmplifyS3Exception.shouldBeUnexpected(className: String) {
