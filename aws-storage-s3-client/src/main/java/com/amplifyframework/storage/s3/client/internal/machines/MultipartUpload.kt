@@ -82,7 +82,7 @@ internal sealed interface PartSource {
     /**
      * A file, with the identity its route inspected (D47). With [sameFile], the engine inspector's identity rule, it is
      * inspected again before each part's attempt and before the Complete, as uploadFile's file and uploadData's staged
-     * copy are; without, never.
+     * copy are, but for a rebuilt upload's Complete of parts S3 already held; without, never.
      */
     class OfFile(
         val file: File,
