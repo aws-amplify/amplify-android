@@ -32,8 +32,8 @@ import kotlinx.coroutines.test.TestCoroutineScheduler
  * on [scheduler]. A test kills one at any input boundary, as a process death would: nothing queued is applied or
  * written, its hold runs end reporting nothing, the connection closes and the scope's lock is released, and
  * WorkManager's next start finds RUNNING work ENQUEUED, before the next process starts. Unlike a death, a kill cancels
- * each effect, so a staging in flight deletes its partial file: a test of that crash plants the file itself. Recovery
- * adds the warm start.
+ * each effect, so a staging in flight deletes its partial file: a test of that crash plants the file itself. A
+ * process's client construction warms up each scope whose store file is in the directory, as production's does (§5.4).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class ProcessDeathHarness(private val directory: File, private val scheduler: TestCoroutineScheduler) {
@@ -59,7 +59,8 @@ internal class ProcessDeathHarness(private val directory: File, private val sche
             holds = true,
             work = work,
             directory = directory,
-            cleanupInterval = cleanupInterval
+            cleanupInterval = cleanupInterval,
+            storeExists = { scope -> location(scope).storeFile.isFile }
         )
         running += engine
         return engine

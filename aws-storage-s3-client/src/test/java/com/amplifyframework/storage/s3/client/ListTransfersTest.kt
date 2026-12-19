@@ -916,11 +916,12 @@ class ListTransfersTest {
         probe.complete(Unit)
         val listed = listing.await()
 
-        // Then: nothing was read until WorkManager answered; then the store was, and the list is empty (§4.7)
+        // Then: nothing was read until WorkManager answered; then the store was, and the list is empty (§4.7). It was
+        // asked twice: by the client's warm start, which found no store file, and by the call
         whileProbed.shouldBeEmpty()
         listed.shouldBeSuccess().data.shouldBeEmpty()
         engine.store.log shouldBe listOf("open", "load")
-        holds.probes.get() shouldBe 1
+        holds.probes.get() shouldBe 2
     }
 
     @Test
@@ -940,9 +941,10 @@ class ListTransfersTest {
             val listed = client.listTransfers()
 
             // Then: the first call fails with WorkManager's configuration error, its suggestion the list's, having
-            // read nothing; the second asks again, reads the store and lists nothing (D53)
+            // read nothing; the second asks again, reads the store and lists nothing (D53). The client's warm start
+            // asked once too, before the first call
             readWhileRefused.shouldBeEmpty()
-            probesWhileRefused shouldBe 1
+            probesWhileRefused shouldBe 2
             val error = refused.shouldBeFailure().error.shouldBeInstanceOf<AmplifyS3ConfigurationException>()
             error.message shouldBe
                 "WorkManager is not initialized: saved transfers can't continue in the background without it."
@@ -952,7 +954,7 @@ class ListTransfersTest {
             error.cause.shouldBeInstanceOf<RedactedCause>().className shouldBe "java.lang.IllegalStateException"
             listed.shouldBeSuccess().data.shouldBeEmpty()
             engine.store.log shouldBe listOf("open", "load")
-            holds.probes.get() shouldBe 2
+            holds.probes.get() shouldBe 3
         }
 
     @Test

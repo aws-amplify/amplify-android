@@ -35,5 +35,8 @@ internal class HoldRun(val id: UUID, val scope: ScopeKey, val attempt: Int, val 
     override fun toString(): String = "HoldRun($id, $attempt)"
 }
 
-/** How the coordinator lets a run go: [IDLE] once nothing is runnable for 5 s, [RETRY] when it shuts down. */
+/**
+ * How the coordinator lets a run go (D44): [IDLE] once nothing is runnable for 5 s; [RETRY] while saved transfers wait
+ * for a client's context, at once when the store's file can't be read, and when it shuts down.
+ */
 internal enum class HoldOutcome { IDLE, RETRY }

@@ -48,10 +48,10 @@ internal class ClientParts(val s3Client: S3Client, val core: ClientCore)
 
 /**
  * The constructor's work, with no I/O: validate, build the SDK client and the root copy the client's own requests
- * derive from, then register the client's context for each configured scope. No coordinator, store or work is made.
- * The context and the runtime hold [owner], the client being built, only weakly, and the runtime its context too, so
- * the GC can collect it even when its providers reach it. A context a transfer, an effect or an abort still holds is
- * then closed as close() closes it (D36).
+ * derive from, register the client's context for each configured scope, then launch the warm start (§5.4), which
+ * runs off this thread. No coordinator, store or work is made here. The context and the runtime hold [owner], the
+ * client being built, only weakly, and the runtime its context too, so the GC can collect it even when its providers
+ * reach it. A context a transfer, an effect or an abort still holds is then closed as close() closes it (D36).
  *
  * @throws AmplifyS3ValidationException for an invalid value or a `configureClient` guard, the first in order.
  * @throws AmplifyS3ConfigurationException if the SDK client can't be built.
@@ -93,7 +93,7 @@ internal fun createClient(
     // sweep point, outside its lock (D36, D54); this one is tracked from now on.
     runtime.collectedClients.closeCollected()
     runtime.collectedClients.track(owner, serviceContext)
-    // Last, and lock-only: configureClient has already run, so no app code runs under the registry's lock.
+    // Lock-only: configureClient has already run, so no app code runs under the registry's lock.
     runtime.registry.register(serviceContext, settings.configuredScopes)
     if (settings.defaultUrlExpirationExceedsS3Maximum) {
         dependencies.logger.warn {
@@ -103,6 +103,8 @@ internal fun createClient(
         }
     }
     val lifecycle = ClientLifecycle(serviceContext)
+    // Last: it only launches, so WorkManager and the stores are read off this thread, once the context is registered.
+    runtime.warmStart(settings.configuredScopes, serviceContext)
     return ClientParts(s3Client, ClientCore(appContext, serviceContext, lifecycle, dependencies, runtime, owner))
 }
 

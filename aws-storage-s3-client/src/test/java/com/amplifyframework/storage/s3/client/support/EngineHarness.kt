@@ -118,8 +118,10 @@ internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = Servi
  * renamed by [files], the JVM's, with their fake free space. Each scope's files, its staging directory among them, are
  * in [directory], a test's own, and the room staging finds is [stagingFiles]'; an engine without [directory] stages
  * nothing that succeeds, and startup cleanup sweeps nothing. A file download reattach rebuilds writes its partial
- * through [partialFiles]' sink. The cleanup runs again only with a [cleanupInterval]. Nothing runs until the test
- * advances the scheduler.
+ * through [partialFiles]' sink. The cleanup runs again only with a [cleanupInterval]. A client's warm start, and a load
+ * that can't reach a store, find a scope's store file where [storeExists] says, by default nowhere, as its stores keep
+ * none; the device is unlocked where [userUnlocked] says, by default always. Nothing runs until the test advances the
+ * scheduler.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class EngineHarness(
@@ -146,7 +148,9 @@ internal class EngineHarness(
     /** Where handles resume their waiters: the test's dispatcher unless a test passes one, as an unconfined lane. */
     delivery: TransferDelivery? = null,
     // Off unless a test asks: every other engine test's advanceUntilIdle would reach a 24 h re-run.
-    cleanupInterval: Long? = null
+    cleanupInterval: Long? = null,
+    storeExists: (ScopeKey) -> Boolean = { false },
+    userUnlocked: () -> Boolean = { true }
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
@@ -188,6 +192,8 @@ internal class EngineHarness(
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
         locations = checkedLocations,
+        storeExists = storeExists,
+        userUnlocked = userUnlocked,
         transports = { context ->
             madeFor += WeakReference(context)
             transports(context)
@@ -309,9 +315,10 @@ internal class EngineHarness(
  * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, its sources inspected by
  * [inspector], its coordinators hearing [monitors] if a test passes them, its releases the GC's with [gcReleases], its
  * file downloads' local files on [files], its scopes' files in [directory] with the room [stagingFiles] gives, its
- * rebuilt file downloads' partials through [partialFiles]' sinks, its cleanup run again every [cleanupInterval],
- * bounded at [timeout] (D67), then stops the engine's runtime and checks what every engine test must
- * ([EngineHarness.checkEnd]); a body that fails kills the runtime instead ([EngineHarness.running]).
+ * rebuilt file downloads' partials through [partialFiles]' sinks, its cleanup run again every [cleanupInterval], its
+ * store files where [storeExists] says, bounded at [timeout] (D67), then stops the engine's runtime and checks what
+ * every engine test must ([EngineHarness.checkEnd]); a body that fails kills the runtime instead
+ * ([EngineHarness.running]).
  */
 internal fun engineTest(
     store: RecordingTransferStore = RecordingTransferStore(),
@@ -330,6 +337,7 @@ internal fun engineTest(
     stagingFiles: JvmStagingFiles = JvmStagingFiles(),
     partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) },
     cleanupInterval: Long? = null,
+    storeExists: (ScopeKey) -> Boolean = { false },
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = timeout) {
     val engine = EngineHarness(
@@ -348,7 +356,8 @@ internal fun engineTest(
         directory = directory,
         stagingFiles = stagingFiles,
         partialFiles = partialFiles,
-        cleanupInterval = cleanupInterval
+        cleanupInterval = cleanupInterval,
+        storeExists = storeExists
     )
     engine.running { body(it) }
 }
