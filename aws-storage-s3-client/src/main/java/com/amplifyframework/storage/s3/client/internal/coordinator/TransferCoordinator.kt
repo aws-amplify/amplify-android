@@ -718,7 +718,7 @@ internal class TransferCoordinator(
                 slotHolds[effect] = entry
             }
             gate.isOpen -> launchAttempt(entry, tag, request)
-            // The one more Complete, or a HeadObject, a cancelled upload sends ends at once, unsent (§5.13).
+            // A HeadObject a cancelled upload sends ends at once, unsent (§5.13).
             entry.cancelRequested -> launchUnsent(entry, tag, request)
             else -> {
                 entry.parked[tag] = request
