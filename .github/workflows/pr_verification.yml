@@ -10,13 +10,9 @@ on:
   pull_request:
     branches:
       - 'main'
-      # AmplifyS3Client stack only; removed by s3-client/32-landing-prep.
-      - 'feat/amplify-s3-client'
-      - 's3-client/**'
   push:
     branches:
       - 'main'
-      - 'feat/amplify-s3-client'
   workflow_dispatch:
 
 permissions:
@@ -149,20 +145,3 @@ jobs:
 
       - name: Verify API scopes
         run: scripts/verify_api_scopes.sh
-
-  # AmplifyS3Client stack only; removed before landing. No other job compiles device tests.
-  s3-client-device-tests-compile:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Setup Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          java-version: '17'
-          distribution: 'corretto'
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-      - name: Compile the AmplifyS3Client device tests
-        run: ./gradlew :aws-storage-s3-client:assembleDebugAndroidTest

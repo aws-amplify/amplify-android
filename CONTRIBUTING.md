@@ -150,6 +150,8 @@ described below:
  - `aws-api-appsync` - AppSync implementation details that are shared
     accross multiple plugins implementations (`aws-api`, `aws-datastore`)
  - `aws-storage-s3` - A plugin for the Storage category, leveraging S3, Cognito
+ - `aws-storage-s3-client` - An experimental standalone S3 client, `AmplifyS3Client`,
+    independent of the Storage category; see its README
  - `aws-predictions` - A plugin for Predictions category, leveraging
     numerous Amazon machine learnings services.
  - `aws-predictions-tensorflow` - A plugin for the Predictions category
