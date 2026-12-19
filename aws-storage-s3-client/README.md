@@ -253,14 +253,17 @@ the sections below.
   on at the first need after the unlock, signed by its credentials provider, which must answer by then. Amplify Auth
   can't be configured before the unlock: it reads credential-encrypted storage as it configures, and the uncaught
   error crashes the process. So with Amplify Auth's credentials, call `Amplify.configure`, and build the clients, only
-  once `UserManagerCompat.isUserUnlocked` is true: in `Application.onCreate` when it already is, else once the unlock
-  comes, from an `ACTION_BOOT_COMPLETED` receiver or one registered at run time for `Intent.ACTION_USER_UNLOCKED`,
-  which manifest receivers don't get (on Android 14 and later a cached app gets it late). Then call `listTransfers` for
-  each of their buckets: the call reads the store and binds the saved transfers. Before the unlock, start no persisted
-  transfer, call no `listTransfers`, and start no `downloadData` while the app isn't visible: each asks for
-  WorkManager. Nor initialise WorkManager then: keep its default initializer, which runs at the unlock, or call
-  `WorkManager.initialize` only once `UserManagerCompat.isUserUnlocked` is true, never unguarded in
-  `Application.onCreate`; with a `Configuration.Provider`, nothing may ask for WorkManager before the unlock.
+  once the user is unlocked. In `Application.onCreate`, first register a receiver at run time for
+  `Intent.ACTION_USER_UNLOCKED`, which manifest receivers don't get (on Android 14 and later a cached app gets it late),
+  then check `UserManagerCompat.isUserUnlocked`: if it is true, configure and build at once, else once the unlock comes,
+  from that receiver or an `ACTION_BOOT_COMPLETED` one. If the check comes first, an unlock between it and the
+  registration reaches neither, and the process stays unconfigured; one between the registration and the check reaches
+  both, so do it only once. Then call `listTransfers` for each of their buckets: the call reads the store and binds the
+  saved transfers. Before the unlock, start no persisted transfer, call no `listTransfers`, and start no `downloadData`
+  while the app isn't visible: each asks for WorkManager. Nor initialise WorkManager then: keep its default initializer,
+  which runs at the unlock, or call `WorkManager.initialize` only once `UserManagerCompat.isUserUnlocked` is true, never
+  unguarded in `Application.onCreate`; with a `Configuration.Provider`, nothing may ask for WorkManager before the
+  unlock.
 
 An app that sets up WorkManager itself, for its own `WorkerFactory`, removes WorkManager's default initializer from its
 manifest, as WorkManager's guide says, and returns `null` for the client's worker:
