@@ -338,17 +338,22 @@ class RetryClassificationTest {
         val fixture = Fixture()
         val unparsable = fixture.failure(S3Call.COMPLETE, s3Response(200, "<?xml version=\"1.0\"?>\n\n"))
 
-        // When / Then: transient, as Swift's SDK calls classify a ResponseDecodingError, so 1 + 3 attempts on the
-        // shared tier whatever the attempt's countability (Swift's Complete has 1 + 9 of its own; PR 24), then the
-        // unreadable response's unknown error (gate 4.12)
+        // When / Then: transient, as Swift's SDK calls classify a ResponseDecodingError, so counted whatever the
+        // attempt's countability, then the unreadable response's unknown error (gate 4.12): a Complete's after its own
+        // 1 + 9 attempts, as Swift's completeDecision counts a body the SDK can't parse, and another request's after
+        // 1 + 3 on the shared tier
         unparsable.error.javaClass.name shouldBe S3ErrorMapper.DESERIALIZATION_EXCEPTION
         RetryPolicy.classify(unparsable) shouldBe RetryClass.TRANSIENT
-        val policy = RetryPolicy(fixedRandom(0.5))
-        val budget = RetryBudget()
-        val decisions = List(4) { policy.decide(unparsable, S3Action.COMPLETE_MULTIPART, false, budget) }
-        decisions.take(3).all { it is RetryDecision.RetryAfter && it.counted } shouldBe true
-        decisions[3].shouldBeInstanceOf<RetryDecision.Fail>().error.message shouldBe
-            "S3's response could not be read."
+        listOf(S3Action.COMPLETE_MULTIPART to 10, S3Action.LIST_PARTS to 4).forEach { (action, attempts) ->
+            withClue(action) {
+                val policy = RetryPolicy(fixedRandom(0.5))
+                val budget = RetryBudget()
+                val decisions = List(attempts) { policy.decide(unparsable, action, false, budget) }
+                decisions.dropLast(1).all { it is RetryDecision.RetryAfter && it.counted } shouldBe true
+                decisions.last().shouldBeInstanceOf<RetryDecision.Fail>().error.message shouldBe
+                    "S3's response could not be read."
+            }
+        }
     }
 
     @Test

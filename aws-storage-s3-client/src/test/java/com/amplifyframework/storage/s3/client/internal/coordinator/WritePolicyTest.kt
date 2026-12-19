@@ -70,19 +70,23 @@ class WritePolicyTest {
     }
 
     @Test
-    fun `a transfer's first write follows its key, comes once, and nothing follows its terminal one`() {
+    fun `a transfer's first write follows its key, comes once, and only a terminal one follows its terminal one`() {
         // Given: records of an upload in progress and finished
         val running = record(TransferStatus.IN_PROGRESS)
         val finished = record(TransferStatus.COMPLETED)
 
         // When / Then: the first write is KEY_RESOLVED, or a terminal one with nothing before it, which the
-        // coordinator then skips; a rebuilt transfer, already written, restarts
+        // coordinator then skips; a rebuilt transfer, already written, restarts; a terminal write may follow the
+        // terminal one, as a multipart upload's finish writes its outcome again with what it learned since, but
+        // nothing else may
         shouldNotThrowAny {
             check(running, KEY_RESOLVED, written = false)
             check(finished, TERMINAL, written = false)
             check(running, RESTARTED, written = true)
             check(running, PAUSED, written = true)
             check(finished, TERMINAL, written = true)
+            check(finished, TERMINAL, written = true, finished = true)
+            check(record(TransferStatus.CANCELLED), TERMINAL, written = true, finished = true)
         }
         refused(running, PAUSED, written = false) shouldBe
             "Transfer transfer wrote for PAUSED before the write that follows its key."

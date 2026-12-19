@@ -65,7 +65,8 @@ internal enum class WriteReason(private val kinds: Set<TransferKind>) {
 internal object WritePolicy {
     /**
      * Checks [record], written for [reason] by transfer [id] of [kind]; [written] says whether the transfer has a
-     * record, and [finished] whether its last write was the terminal one.
+     * record, and [finished] whether its last write was the terminal one, which only a terminal write may follow, as a
+     * multipart upload's does at its finish, with what it learned since the outcome was decided.
      *
      * @throws IllegalStateException for a write the policy doesn't allow.
      */
@@ -84,7 +85,7 @@ internal object WritePolicy {
         check((reason == WriteReason.TERMINAL) == record.isTerminal) {
             "$name wrote its record as ${record.status.storedName} for $reason."
         }
-        check(!finished) { "$name wrote after its terminal record." }
+        check(!finished || reason == WriteReason.TERMINAL) { "$name wrote after its terminal record." }
         check(written || reason == WriteReason.KEY_RESOLVED || reason == WriteReason.TERMINAL) {
             "$name wrote for $reason before the write that follows its key."
         }
