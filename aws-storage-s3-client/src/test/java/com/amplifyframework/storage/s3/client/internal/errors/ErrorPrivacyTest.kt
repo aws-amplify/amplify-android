@@ -55,6 +55,7 @@ import com.amplifyframework.storage.s3.client.S3Item
 import com.amplifyframework.storage.s3.client.S3ListOptions
 import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Path
+import com.amplifyframework.storage.s3.client.S3ServerSideEncryption
 import com.amplifyframework.storage.s3.client.S3StallTimeout
 import com.amplifyframework.storage.s3.client.S3SubpathStrategy
 import com.amplifyframework.storage.s3.client.S3UploadFileOptions
@@ -99,6 +100,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
+import com.amplifyframework.storage.s3.client.internal.transport.TransportErrors
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
 import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
 import com.amplifyframework.storage.s3.client.internal.transport.copyBody
@@ -109,8 +111,12 @@ import com.amplifyframework.storage.s3.client.support.DownloadSubmitted
 import com.amplifyframework.storage.s3.client.support.ETAG_2
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.COMPLETE
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.CREATE
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.GET
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.PUT
+import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.UPLOAD_PART
 import com.amplifyframework.storage.s3.client.support.FileDownloadSubmitted
 import com.amplifyframework.storage.s3.client.support.JvmDownloadFiles
 import com.amplifyframework.storage.s3.client.support.JvmFileInspector
@@ -130,6 +136,7 @@ import com.amplifyframework.storage.s3.client.support.give
 import com.amplifyframework.storage.s3.client.support.javaNull
 import com.amplifyframework.storage.s3.client.support.moves
 import com.amplifyframework.storage.s3.client.support.putSucceeds
+import com.amplifyframework.storage.s3.client.support.returning
 import com.amplifyframework.storage.s3.client.support.s3DeleteResult
 import com.amplifyframework.storage.s3.client.support.s3ErrorXml
 import com.amplifyframework.storage.s3.client.support.s3Response
@@ -502,6 +509,9 @@ class ErrorPrivacyTest {
 
     // An upload ID, which S3's NoSuchUpload body names.
     private val uploadId = "VXBsb2FkIElEIGZvciBlbHZpbmcncyBteS1tb3ZpZS5tMnRzIHVwbG9hZA"
+
+    // A customer managed key's ARN, naming its account, with a curly quote pasted into it.
+    private val kmsKeyId = "arn:aws:kms:us-east-1:123456789012:key/my\u2019key"
 
     // A content type that names the identity ID, with a character a header can't carry.
     private val contentType = "image/$identityId-é"
@@ -1161,10 +1171,35 @@ class ErrorPrivacyTest {
             JvmFileInspector.refusalOf(sourceDirectory)
         },
         Source("a metadata name a header can't hold", null, cause = Cause.NONE, given = { listOf("$key:") }) {
-            checkNotNull(UploadHeaders.failure(mapOf("$key:" to "value"), null))
+            checkNotNull(UploadHeaders.failure(mapOf("$key:" to "value"), null, null))
         },
         Source("a content type outside printable ASCII", null, cause = Cause.NONE, given = { listOf(contentType) }) {
-            checkNotNull(UploadHeaders.failure(emptyMap(), contentType))
+            checkNotNull(UploadHeaders.failure(emptyMap(), contentType, null))
+        },
+        // The header rules PR 25 adds: metadata over S3's 2,048 bytes as sent, and a KMS key ID a header can't carry.
+        Source("metadata over 2,048 bytes as sent, its value naming the key", null, cause = Cause.NONE, given = {
+            listOf(key)
+        }) {
+            checkNotNull(UploadHeaders.failure(mapOf("caption" to key.repeat(70)), null, null))
+        },
+        Source(
+            "a KMS key ID with a character a header can't carry, naming an account",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(kmsKeyId) }
+        ) {
+            checkNotNull(UploadHeaders.failure(emptyMap(), null, S3ServerSideEncryption.awsKms(kmsKeyId)))
+        },
+        Source("an empty KMS key ID", null, holdsSecret = false, cause = Cause.NONE) {
+            checkNotNull(UploadHeaders.failure(emptyMap(), null, S3ServerSideEncryption.awsKms("")))
+        },
+        Source("a Complete's InvalidPart, whose message names the key", "could not be found") {
+            failure(S3Call.COMPLETE) {
+                s3Response(
+                    400,
+                    s3ErrorXml("InvalidPart", "One or more of the specified parts could not be found: $key")
+                )
+            }
         },
         // The hold: a saved transfer in a process whose WorkManager can't be had, its getInstance failing as a
         // damaged work database would, naming the database's path.
@@ -1374,8 +1409,7 @@ class ErrorPrivacyTest {
             }
         },
         // uploadFile (PR 23): its own checks before and after its call returns, a file changed before a later attempt,
-        // the multipart route not implemented yet, a cancel, S3's refusal of its PutObject, and another request's
-        // answer.
+        // a cancel, S3's refusal of its PutObject, and another request's answer.
         Source("an upload of a relative file named as the key", null, cause = Cause.NONE, given = { listOf(key) }) {
             uploadFailure { client, _ -> client.uploadFile(S3Path.fromString(key), File(key)) }
         },
@@ -1403,15 +1437,77 @@ class ErrorPrivacyTest {
                 }
             }
         },
+        // uploadFile's multipart route (PR 25): a part S3 refuses, a file changed before a part, and a cancel.
         Source(
-            "an upload of a file over the threshold, a multipart upload not implemented yet",
+            "a multipart upload's part that S3 refuses, naming the principal and the object's ARN",
+            "not authorized"
+        ) {
+            val refused = sdkFailure(s3Response(403, s3ErrorXml("AccessDenied", accessDeniedMessage)))
+            multipartUploadFailure({
+                script(CREATE, returning("mpu-1"))
+                script(UPLOAD_PART, throwing(refused))
+                script(ABORT, returning(Unit))
+            }) { client, _ ->
+                client.uploadFile(S3Path.fromIdentityId { "private/$it/photo.jpg" }, uploadSource("refused-part.jpg"))
+            }
+        },
+        Source(
+            "a multipart upload whose file changed before its part, under a path naming the identity ID",
             null,
             cause = Cause.NONE,
-            given = { listOf(File(sourceDirectory, "large.jpg").path, key) }
+            given = { listOf(File(sourceDirectory, "changed-part.jpg").path, key) }
         ) {
-            val threshold = AmplifyS3ClientOptions { multipartUploadThreshold = 10 }
-            uploadFailure(options = threshold) { client, _ ->
-                client.uploadFile(S3Path.fromString(key), uploadSource("large.jpg"))
+            val created = CompletableDeferred<Unit>()
+            multipartUploadFailure({
+                script(CREATE, waitsFor(created, returning("mpu-1")))
+                script(ABORT, returning(Unit))
+            }) { client, scheduler ->
+                val local = uploadSource("changed-part.jpg")
+                client.uploadFile(S3Path.fromString(key), local).also {
+                    scheduler.advanceUntilIdle()
+                    local.writeBytes(ByteArray(100) { 1 })
+                    local.setLastModified(local.lastModified() + 10_000)
+                    created.complete(Unit)
+                }
+            }
+        },
+        Source("a cancelled multipart upload", null, cause = Cause.NONE, given = { listOf(key) }) {
+            multipartUploadFailure({
+                script(CREATE, returning("mpu-1"))
+                script(UPLOAD_PART, waitsFor(CompletableDeferred(), returning("\"etag-1\"")))
+                script(ABORT, returning(Unit))
+            }) { client, scheduler ->
+                client.uploadFile(S3Path.fromString(key), uploadSource("cancelled-multipart.jpg")).also { operation ->
+                    scheduler.advanceUntilIdle()
+                    operation.cancel()
+                }
+            }
+        },
+        // Its refusal of metadata names equal but for case (Swift's c7588e4c4), before any request.
+        Source(
+            "a multipart upload's metadata names equal but for case, their values naming the key",
+            null,
+            cause = Cause.NONE,
+            given = { listOf(key, "Caption", "caption") }
+        ) {
+            multipartUploadFailure({}) { client, _ ->
+                client.uploadFile(
+                    S3Path.fromString(key),
+                    uploadSource("case-names.jpg"),
+                    S3UploadFileOptions { metadata = mapOf("Caption" to key, "caption" to key) }
+                )
+            }
+        },
+        // The transport's error for a Complete's 2xx that names no object (Swift's 107f92dfc), sent again on the
+        // Complete's own 1 + 9: its text, the transport's own, holds no key.
+        Source("a Complete whose 2xx names no object, its count spent", "names no object", holdsSecret = false) {
+            multipartUploadFailure({
+                script(CREATE, returning("mpu-1"))
+                script(UPLOAD_PART, returning("\"etag-1\""))
+                script(COMPLETE, *Array(10) { throwing(TransportErrors.completedWithoutETag()) })
+                script(ABORT, returning(Unit))
+            }) { client, _ ->
+                client.uploadFile(S3Path.fromString(key), uploadSource("unnamed-object.jpg"))
             }
         },
         Source("a cancelled upload", null, cause = Cause.NONE, given = { listOf(key) }) {
@@ -1524,6 +1620,27 @@ class ErrorPrivacyTest {
         CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
         scheduler.advanceUntilIdle()
         engine.checkEnd()
+        return error
+    }
+
+    // A multipart upload's failure on a client of a test engine of its own whose threshold is 10 bytes, so a file of
+    // 100 is one part: [script] scripts the transport; [start] starts it, advancing the engine's [scheduler] as needed.
+    private suspend fun multipartUploadFailure(
+        script: FakeTransport.() -> Unit,
+        start: (client: AmplifyS3Client, scheduler: TestCoroutineScheduler) -> S3Operation<S3UploadResult>
+    ): AmplifyS3Exception {
+        val scheduler = TestCoroutineScheduler()
+        val engine = EngineHarness(scheduler)
+        engine.transport.script()
+        val options = AmplifyS3ClientOptions {
+            identityIdProvider = IdentityIdProvider { identityId }
+            multipartUploadThreshold = 10
+        }
+        val operation = start(testClient(options = options, runtime = engine.runtime), scheduler)
+        scheduler.advanceUntilIdle()
+        val error = operation.result().shouldBeFailure().error
+        CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
+        scheduler.advanceUntilIdle()
         return error
     }
 

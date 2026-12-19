@@ -231,6 +231,44 @@ class TransferGateTest {
     }
 
     @Test
+    fun `an abort's failures with no response count only as an attempt's would, so a held run's abort goes on`() =
+        engineTest(gate = { held }, random = fixedRandom(0.5)) { engine ->
+            // Given: a gate open for a hold run while the process is hidden, so no attempt is countable (G2), and an
+            // abort that gets no response five times, then is taken
+            engine.transport.script(ABORT, *Array(5) { throwing(socketTimeout()) }, returning(Unit))
+
+            // When
+            engine.aborting()
+            advanceUntilIdle()
+
+            // Then: none of the failures spent the abort's budget, so it went six times, past the transient tier's
+            // four, and cleared; nothing warned
+            engine.transport.calls.count { it.operation == ABORT } shouldBe 6
+            engine.coordinator.snapshot().abortsInFlight.shouldBeEmpty()
+            engine.logger.messages.none { (level, _) -> level == LogLevel.Warn } shouldBe true
+        }
+
+    @Test
+    fun `an abort that waited for the gate counts its failures by the gate it was sent under`() = engineTest(
+        gate = { hidden },
+        random = fixedRandom(0.5)
+    ) { engine ->
+        // Given: a closed gate, and an abort that waits for it, and gets no response each time it is sent
+        engine.transport.script(ABORT, *Array(4) { throwing(socketTimeout()) })
+        engine.aborting()
+        advanceUntilIdle()
+
+        // When: the process becomes visible, so the abort is sent, and fails each time
+        engine.coordinator.grant(GrantState(visible = true, holdAttached = false, epoch = 0))
+        advanceUntilIdle()
+
+        // Then: each attempt ran wholly visible on a usable network, so each counted (G2): 1 + 3, then one warning
+        engine.transport.calls.count { it.operation == ABORT } shouldBe 4
+        engine.coordinator.snapshot().abortsInFlight.shouldBeEmpty()
+        engine.logger.messages.count { (level, _) -> level == LogLevel.Warn } shouldBe 1
+    }
+
+    @Test
     fun `a transfer whose control request waits for the gate shows WAITING, and its machine's state once it is sent`() =
         engineTest { engine ->
             // Given: a transfer shaped like a multipart upload's end, whose one part runs, so it shows IN_PROGRESS

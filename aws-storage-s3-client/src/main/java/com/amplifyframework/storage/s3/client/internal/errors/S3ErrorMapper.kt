@@ -30,6 +30,7 @@ import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3NotFoundException
 import com.amplifyframework.storage.s3.client.AmplifyS3ServiceException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
+import com.amplifyframework.storage.s3.client.internal.transport.CompletedWithoutETagException
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.UnknownHostException
@@ -159,6 +160,11 @@ internal object S3ErrorMapper {
             "NoSuchBucket" -> reply.notFound("The bucket does not exist. $summary", Text.CHECK_BUCKET)
             "NoSuchUpload" -> reply.notFound(
                 "The multipart upload no longer exists. $summary",
+                "Start the upload again."
+            )
+            // CompleteMultipartUpload's, once ListParts couldn't repair it (§5.7).
+            "InvalidPart" -> reply.service(
+                "A part of the multipart upload isn't one S3 holds. $summary",
                 "Start the upload again."
             )
             in S3ResponseDetails.signatureFormatCodes -> signatureFormat(code, details, reply)
@@ -297,7 +303,8 @@ internal object S3ErrorMapper {
                     "uses it.",
                 RedactedCause(error)
             )
-            error.isUnreadableResponse() ->
+            // A Complete's 2xx that names no object reads as one the SDK couldn't parse, as in Swift (107f92dfc).
+            error.isUnreadableResponse() || error is CompletedWithoutETagException ->
                 AmplifyS3UnknownException(Text.UNREADABLE_RESPONSE, Text.RETRY_LATER, RedactedCause(error))
             related.any { it is UnknownHostException } -> AmplifyS3UnknownException(
                 "S3's host could not be found.",

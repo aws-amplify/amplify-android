@@ -31,7 +31,6 @@ import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.coordinator.PumpDispatcher
 import com.amplifyframework.storage.s3.client.internal.coordinator.WriteReason
 import com.amplifyframework.storage.s3.client.internal.errors.S3Action
-import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import com.amplifyframework.storage.s3.client.internal.policy.GateChange
 import com.amplifyframework.storage.s3.client.internal.policy.RetryBudget
 import com.amplifyframework.storage.s3.client.internal.policy.RetryDecision
@@ -66,18 +65,22 @@ internal class UploadRequest(
     /** The upload's own stall timeout, which its records keep; null inherits the client's (D15). */
     val stallTimeout: S3StallTimeout?,
     /** A file larger than this many bytes is a multipart upload. */
-    val multipartUploadThreshold: Long
+    val multipartUploadThreshold: Long,
+    /** The client's part size, which a multipart upload's parts start from. */
+    val multipartUploadPartSize: Long
 ) {
     // Never the path, the key or the metadata (D25).
     override fun toString(): String = "UploadRequest(${id.value}, ${scope.hash16}, accelerate=$accelerate)"
 }
 
 /**
- * uploadFile's single-part upload, a pure and total [TransferMachine], confined to its coordinator's pump (§5.14,
- * §5.15):
+ * uploadFile's upload, a pure and total [TransferMachine], confined to its coordinator's pump (§5.14, §5.15): one
+ * PutObject, or a multipart upload.
  * - in §4.7's order: a relative `local` fails at once; the file is inspected without being opened, so only a regular
- *   file the app can read goes on (D47); then the headers are checked (D17); a file larger than the threshold (`>`) is
- *   a multipart upload, which fails as not implemented yet; then the path resolves;
+ *   file the app can read goes on (D47); then the headers are checked (D17), with the metadata names' case, as in
+ *   Swift, for a file larger than the threshold (`>`), which then goes to a [MultipartUploadMachine], started, and
+ *   paused if the upload was, which gets every event from then on; otherwise the path resolves, and the rest of this
+ *   list is the single-part route's;
  * - each attempt is one PutObject of the whole file, with its content type, metadata and SSE (D16), in a data-request
  *   slot (D45); every attempt after the first inspects the file again before it wants its slot, and one that isn't the
  *   file the upload inspected first, by [sameFile], fails the upload with `localFile`;
@@ -89,8 +92,8 @@ internal class UploadRequest(
  *   follows the run gate (§5.8, spike S6): held while the gate is closed, armed for a full interval when it opens again
  *   or the network's epoch grows, and a stall after any change cancels the attempt and backs off, uncounted;
  * - its record is written once the key resolves, at each pause and resume, and at its end (§5.11); a stop of the hold
- *   run that kept the process asks for nothing ([holdStopped]), since a single PutObject has nothing to checkpoint
- *   (§5.9).
+ *   run that kept the process asks for nothing ([holdStopped]), since a single PutObject has nothing to checkpoint,
+ *   and a multipart upload's machine, which gets it too, has nothing either (§5.9).
  */
 internal class UploadMachine private constructor(
     private val upload: UploadRequest,
@@ -103,7 +106,10 @@ internal class UploadMachine private constructor(
     private var budget: RetryBudget,
     private var transferred: Long,
     private var item: S3Item?,
-    private val stopped: MutableSet<AttemptTag>
+    private val stopped: MutableSet<AttemptTag>,
+    // The multipart upload a file larger than the threshold went to, which gets every event from then on, the gate's
+    // changes among them, which its parts' watchdog follows.
+    private var multipart: MultipartUploadMachine?
 ) : TransferMachine {
     /**
      * A machine for [upload]: [watchdog] is the upload's own, null for none; [sameFile] is the identity rule of the
@@ -124,7 +130,8 @@ internal class UploadMachine private constructor(
         budget = RetryBudget(),
         transferred = 0,
         item = null,
-        stopped = mutableSetOf()
+        stopped = mutableSetOf(),
+        multipart = null
     )
 
     /** Where the upload is; like every member, read only on its coordinator's pump. */
@@ -142,12 +149,14 @@ internal class UploadMachine private constructor(
     override val progress: S3TransferProgress
         get() {
             PumpDispatcher.checkCurrent()
+            multipart?.let { return it.progress }
             return S3TransferProgress(transferred, source?.size?.let { maxOf(it, transferred) }, state)
         }
 
     override val deadline: Long?
         get() {
             PumpDispatcher.checkCurrent()
+            multipart?.let { return it.deadline }
             return when (val current = phase) {
                 is Phase.BackingOff -> current.until
                 is Phase.Running -> watchdog?.deadline
@@ -169,10 +178,18 @@ internal class UploadMachine private constructor(
         }
 
     // A stop of the hold run (§5.9) leaves nothing to save: the record already holds what a relaunch needs, and a
-    // PutObject can't go on from a byte, so a killed attempt is sent again whole. The attempt in flight runs on.
+    // PutObject can't go on from a byte, so a killed attempt is sent again whole. The attempt in flight runs on. Handed
+    // to a multipart upload, it is that machine's.
     override fun holdStopped(): List<TransferAction> {
         PumpDispatcher.checkCurrent()
+        multipart?.let { return it.holdStopped() }
         return emptyList()
+    }
+
+    // Handed to a multipart upload, which stops awaiting a part's stopped attempt at its 30 s (T6).
+    override fun awaitsStop(tag: AttemptTag): Boolean {
+        PumpDispatcher.checkCurrent()
+        return multipart?.awaitsStop(tag) ?: true
     }
 
     override fun deepCopy(): TransferMachine {
@@ -188,17 +205,19 @@ internal class UploadMachine private constructor(
             budget.copy(),
             transferred,
             item,
-            stopped.toMutableSet()
+            stopped.toMutableSet(),
+            multipart?.deepCopy() as MultipartUploadMachine?
         )
     }
 
     override fun transition(event: TransferEvent, context: MachineContext): List<TransferAction> {
         PumpDispatcher.checkCurrent()
+        multipart?.let { return it.transition(event, context) }
         if (phase is Phase.Finished) return emptyList()
         return when (event) {
             TransferEvent.Start -> start()
             is TransferEvent.Command -> command(event.command)
-            is TransferEvent.Inspected -> inspected(event.source)
+            is TransferEvent.Inspected -> inspected(event.source, context)
             is TransferEvent.InspectFailed -> inspectFailed(event.error)
             is TransferEvent.Resolved -> resolved(event.key)
             is TransferEvent.ResolveFailed -> resolveFailed(event.error)
@@ -232,15 +251,15 @@ internal class UploadMachine private constructor(
         return listOf(TransferAction.Inspect(upload.local))
     }
 
-    private fun inspected(found: SourceIdentity): List<TransferAction> = when (val current = phase) {
-        is Phase.Inspecting -> checked(found, current.paused)
-        // An attempt after the first sends the file only while it is the one the upload inspected (D47).
-        Phase.Verifying -> if (sameFile(checkNotNull(source), found, upload.local)) {
-            want()
-        } else {
-            finish(failure(UploadSourceErrors.changed()))
+    private fun inspected(found: SourceIdentity, context: MachineContext): List<TransferAction> {
+        val current = phase
+        return when {
+            current is Phase.Inspecting -> checked(found, current.paused, context)
+            // An attempt after the first sends the file only while it is the one the upload inspected (D47).
+            current != Phase.Verifying -> emptyList()
+            sameFile(checkNotNull(source), found, upload.local) -> want()
+            else -> finish(failure(UploadSourceErrors.changed()))
         }
-        else -> emptyList()
     }
 
     private fun inspectFailed(error: AmplifyS3Exception): List<TransferAction> = when (phase) {
@@ -248,13 +267,47 @@ internal class UploadMachine private constructor(
         else -> emptyList()
     }
 
-    // §4.7's order after the file's checks: the headers, then the size, then the path.
-    private fun checked(found: SourceIdentity, paused: Boolean): List<TransferAction> {
+    // §4.7's order after the file's checks: the headers, then the size, then the path, which a multipart upload
+    // resolves after its own size check. A multipart upload's headers also refuse two metadata names equal but for
+    // case, each name checked beside its characters, as Swift's are (c7588e4c4), since its Create would send one.
+    private fun checked(found: SourceIdentity, paused: Boolean, context: MachineContext): List<TransferAction> {
         source = found
-        UploadHeaders.failure(upload.metadata, upload.contentType)?.let { return finish(failure(it)) }
-        if (found.size > upload.multipartUploadThreshold) return finish(failure(notYetImplemented("multipart uploads")))
+        val multipart = found.size > upload.multipartUploadThreshold
+        UploadHeaders.failure(upload.metadata, upload.contentType, upload.sse, refuseCaseDuplicates = multipart)
+            ?.let { return finish(failure(it)) }
+        if (multipart) return routeToMultipart(found, paused, context)
         phase = Phase.Resolving(paused)
         return listOf(TransferAction.ResolveKey(upload.path))
+    }
+
+    // Hands the upload to a multipart upload of the inspected file, from the client's part size, with the identity rule
+    // that checks the file before each part and the Complete (D47), and starts it, paused if the upload was (§5.15).
+    private fun routeToMultipart(
+        found: SourceIdentity,
+        paused: Boolean,
+        context: MachineContext
+    ): List<TransferAction> {
+        val machine = MultipartUploadMachine(
+            MultipartUpload(
+                id = upload.id,
+                kind = TransferKind.UPLOAD_FILE,
+                path = upload.path,
+                scope = upload.scope,
+                accelerate = upload.accelerate,
+                contentType = upload.contentType,
+                metadata = upload.metadata,
+                sse = upload.sse,
+                stallTimeout = upload.stallTimeout,
+                source = PartSource.OfFile(upload.local, found, sameFile),
+                partSize = upload.multipartUploadPartSize
+            ),
+            watchdog
+        )
+        multipart = machine
+        phase = Phase.Multipart
+        val start = machine.transition(TransferEvent.Start, context)
+        if (!paused) return start
+        return start + machine.transition(TransferEvent.Command(TransferCommand.PAUSE), context)
     }
 
     // A path that doesn't resolve fails the upload before its first record.
@@ -420,7 +473,7 @@ internal class UploadMachine private constructor(
             phase = Phase.Paused
             listOf(TransferAction.StopAttempt(current.tag)) + persist(WriteReason.PAUSED)
         }
-        Phase.Idle, Phase.Paused, is Phase.Finished -> emptyList()
+        Phase.Idle, Phase.Paused, is Phase.Finished, Phase.Multipart -> emptyList()
     }
 
     private fun resume(): List<TransferAction> = when (val current = phase) {
@@ -439,7 +492,7 @@ internal class UploadMachine private constructor(
             persist(WriteReason.RESUMED) + check
         }
         Phase.Idle, Phase.Verifying, is Phase.WaitingForSlot, is Phase.Running, is Phase.BackingOff,
-        is Phase.Finished -> emptyList()
+        is Phase.Finished, Phase.Multipart -> emptyList()
     }
 
     // The attempt that wants its slot or runs, which a finish that isn't its own end cancels.
@@ -507,6 +560,8 @@ internal class UploadMachine private constructor(
             // No bytes move: it waits for the file's checks, the key, a slot or its next attempt.
             Phase.Idle, Phase.Verifying, is Phase.WaitingForSlot, is Phase.BackingOff -> S3TransferState.WAITING
             is Phase.Finished -> current.state
+            // Its multipart upload's, which progress reads.
+            Phase.Multipart -> S3TransferState.WAITING
         }
 
     private val status: TransferStatus
@@ -519,7 +574,7 @@ internal class UploadMachine private constructor(
             S3TransferState.CANCELLED -> TransferStatus.CANCELLED
         }
 
-    /** §5.14's upload phases, but reattach's, which is PR 28's. */
+    /** §5.14's upload phases, but reattach's, which is PR 28's, and the hand-off to a multipart upload. */
     sealed interface Phase {
         /** Not started. */
         data object Idle : Phase
@@ -547,6 +602,9 @@ internal class UploadMachine private constructor(
 
         /** Ended in [state], a terminal one. */
         data class Finished(val state: S3TransferState) : Phase
+
+        /** Handed to its multipart upload, which gets every event from then on. */
+        data object Multipart : Phase
     }
 
     companion object {

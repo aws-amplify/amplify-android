@@ -50,6 +50,8 @@ import com.amplifyframework.storage.s3.client.AmplifyS3LocalFileException
 import com.amplifyframework.storage.s3.client.AmplifyS3NotFoundException
 import com.amplifyframework.storage.s3.client.AmplifyS3ServiceException
 import com.amplifyframework.storage.s3.client.AmplifyS3UnknownException
+import com.amplifyframework.storage.s3.client.internal.transport.CompletedWithoutETagException
+import com.amplifyframework.storage.s3.client.internal.transport.TransportErrors
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.DeviceFailures
 import com.amplifyframework.storage.s3.client.support.PeerFailures
@@ -1106,7 +1108,16 @@ class S3ErrorMapperTest {
             )
             val cases = listOf(
                 Triple(S3Call.COMPLETE, embedded("SlowDown"), unfinished("SlowDown")),
-                Triple(S3Call.COMPLETE, embedded("InvalidPart"), unfinished("InvalidPart")),
+                Triple(
+                    S3Call.COMPLETE,
+                    embedded("InvalidPart"),
+                    service(
+                        "A part of the multipart upload isn't one S3 holds. S3 returned HTTP 500 InvalidPart.",
+                        "Start the upload again.",
+                        500,
+                        "InvalidPart"
+                    )
+                ),
                 Triple(
                     S3Call.COMPLETE,
                     embedded("NoSuchUpload"),
@@ -1141,4 +1152,54 @@ class S3ErrorMapperTest {
             // When / Then
             cases.forEach { (call, response, expected) -> fixture.failure(call, response).shouldMatch(expected) }
         }
+
+    @Test
+    fun `a CompleteMultipartUpload's codes say what S3 lacks, and to start the upload again`() =
+        runTest(timeout = 60.seconds) {
+            // Given: S3's answers to a Complete that the multipart upload fails with once neither HeadObject nor
+            // ListParts settles them (§5.7): 404 NoSuchUpload, and 400 InvalidPart, whose message names a part
+            val fixture = Fixture()
+
+            // When
+            val noSuchUpload = fixture.failure(
+                S3Call.COMPLETE,
+                s3Response(404, s3ErrorXml("NoSuchUpload", "The specified multipart upload does not exist."))
+            )
+            val invalidPart = fixture.failure(
+                S3Call.COMPLETE,
+                s3Response(400, s3ErrorXml("InvalidPart", "One or more of the specified parts could not be found."))
+            )
+
+            // Then: not found, and a service error, each with S3's status and code and none of its message
+            noSuchUpload.shouldMatch(
+                notFound(
+                    "The multipart upload no longer exists. S3 returned HTTP 404 NoSuchUpload.",
+                    "Start the upload again.",
+                    404,
+                    "NoSuchUpload"
+                )
+            )
+            invalidPart.shouldMatch(
+                service(
+                    "A part of the multipart upload isn't one S3 holds. S3 returned HTTP 400 InvalidPart.",
+                    "Start the upload again.",
+                    400,
+                    "InvalidPart"
+                )
+            )
+        }
+
+    @Test
+    fun `a Complete's 2xx that names no object is the unreadable-response error`() {
+        // Given: the transport's failure for a CompleteMultipartUpload 2xx without an ETag, or with an empty one, which
+        // Swift reads as an unreadable response (107f92dfc)
+        val unnamed = TransportErrors.completedWithoutETag()
+
+        // When
+        val error = S3ErrorMapper.map(unnamed, S3Action.COMPLETE_MULTIPART)
+
+        // Then: the error of a body the SDK couldn't parse, its cause redacted
+        error.shouldMatch(unknown("S3's response could not be read.", retryLater))
+        (error.cause as RedactedCause).className shouldBe CompletedWithoutETagException::class.java.name
+    }
 }

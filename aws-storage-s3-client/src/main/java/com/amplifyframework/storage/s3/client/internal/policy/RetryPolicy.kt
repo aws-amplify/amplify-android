@@ -33,6 +33,7 @@ import com.amplifyframework.storage.s3.client.internal.errors.S3ResponseDetails
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptInterruption
 import com.amplifyframework.storage.s3.client.internal.machines.AttemptOutcome
 import com.amplifyframework.storage.s3.client.internal.machines.ForeignCancellation
+import com.amplifyframework.storage.s3.client.internal.transport.CompletedWithoutETagException
 import java.io.FileNotFoundException
 import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
@@ -275,8 +276,9 @@ internal class RetryPolicy(private val random: Random) {
                 S3ErrorMapper.isCertificateFailure(error) -> RetryClass.UNKNOWN
                 chain.any { it is IOException } || error.isNetworkHttpError() -> RetryClass.NO_RESPONSE
                 // One the SDK couldn't parse (spike J4): counted, since a malformed body repeats, as Swift's SDK calls
-                // count one, and after the I/O test, so a parser's I/O failure stays one with no response.
-                error.isDeserializationFailure() -> RetryClass.TRANSIENT
+                // count one, and after the I/O test, so a parser's I/O failure stays one with no response. A Complete's
+                // 2xx that names no object is read as one, as Swift reads it (107f92dfc).
+                error.isDeserializationFailure() || error is CompletedWithoutETagException -> RetryClass.TRANSIENT
                 error is HttpClientEngineClosedException -> RetryClass.CONFIGURATION
                 else -> RetryClass.UNKNOWN
             }
@@ -345,8 +347,8 @@ internal enum class RetryClass {
     THROTTLED,
 
     /**
-     * 500, 502, 503 and 504, `InternalError`, `ServiceUnavailable`, `OperationAborted`, a 200 carrying an error, and a
-     * 2xx that couldn't be parsed: 1 + 3 attempts; a Complete's 1 + 9.
+     * 500, 502, 503 and 504, `InternalError`, `ServiceUnavailable`, `OperationAborted`, a 200 carrying an error, a 2xx
+     * that couldn't be parsed, and a Complete's 2xx without an ETag: 1 + 3 attempts; a Complete's 1 + 9.
      */
     TRANSIENT,
 
