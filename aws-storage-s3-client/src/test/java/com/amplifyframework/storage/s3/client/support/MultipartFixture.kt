@@ -239,8 +239,8 @@ internal fun MultipartUploadMachine.answer(
 
 /**
  * Its phase's name: "uploading", "creating paused", "completing cancelled" (while the Complete sent before the cancel
- * runs), "completing after the cancel", "completing backoff cancelled", "confirming backoff paused", "confirming after
- * the cancel" (while a HeadObject sent after it runs), "aborting for the Create" …
+ * runs), "completing backoff", "confirming backoff paused", "confirming after the cancel" (while a HeadObject sent
+ * after it runs), "aborting for the Create" …
  */
 internal val MultipartUploadMachine.phaseName: String
     get() = when (val current = phase) {
@@ -250,13 +250,8 @@ internal val MultipartUploadMachine.phaseName: String
         is Phase.CreatingBackoff -> "creating backoff"
         Phase.Uploading -> "uploading"
         Phase.Paused -> "paused"
-        is Phase.Completing -> when {
-            current.sentAfterCancel -> "completing after the cancel"
-            current.cancelRequested -> "completing cancelled"
-            else -> "completing"
-        }
-        is Phase.CompletingBackoff ->
-            if (current.cancelRequested) "completing backoff cancelled" else "completing backoff"
+        is Phase.Completing -> if (current.cancelRequested) "completing cancelled" else "completing"
+        is Phase.CompletingBackoff -> "completing backoff"
         is Phase.Relisting -> if (current.until == null) "relisting" else "relisting backoff"
         is Phase.Confirming -> if (current.sentAfterCancel) {
             "confirming after the cancel"

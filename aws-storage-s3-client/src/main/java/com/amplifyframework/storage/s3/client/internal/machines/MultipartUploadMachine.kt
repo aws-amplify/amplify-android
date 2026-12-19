@@ -62,8 +62,9 @@ import java.security.MessageDigest
  *   a time, lowest part first; a grant it doesn't want asks for nothing, so the slot lapses back (D45);
  * - each request retries on a budget of its own, as the context's policy decides, and a resume from paused, or of a
  *   paused Create, gives each a full one (D41, D42): a Complete that fails for a reason that may pass is sent again
- *   from the Complete's own count, `NoSuchUpload` is confirmed by HeadObject and `InvalidPart` repaired once through
- *   ListParts (§5.7); any other failure aborts the upload, and so does one ListParts can't repair;
+ *   from the Complete's own count, unless a cancel came while it ran, `NoSuchUpload` is confirmed by HeadObject and
+ *   `InvalidPart` repaired once through ListParts (§5.7); any other failure aborts the upload, and so does one
+ *   ListParts can't repair;
  * - its stall watchdog watches only while a running part has bytes left to send, and a stall ends the upload (§5.19).
  *   Meanwhile it follows the run gate (§5.8, spike S6): held while the gate is closed, armed for a full interval when
  *   it opens again or the network's epoch grows, and a stall after any change cancels the running parts, each backing
@@ -71,10 +72,11 @@ import java.security.MessageDigest
  *   sent again, for the closed gate to hold;
  * - a pause stops the running parts, a stopped part's 2xx still counting, and is a no-op once S3 holds every part
  *   (T6, T7); a cancel, a failure, a stall or cleanup's `Fail` stops them and finishes once each has reported, or after
- *   30 s, aborting the upload (T4, T6); a cancel while the Create is in flight waits for it (T8); one while completing,
- *   the Complete in flight or waiting to be sent again, is saved at once and lets the Complete decide, with at most one
- *   more sent after a failure the policy retries (D41), and a HeadObject sent after a cancel decides at its first
- *   failure; cleanup's `Fail` leaves the Complete to S3 once S3 has taken every part;
+ *   30 s, aborting the upload (T4, T6); a cancel while the Create is in flight waits for it (T8); one while the
+ *   Complete waits to be sent again ends the upload at once, with the abort; one while the Complete is in flight is
+ *   saved at once and lets it decide, as in Swift: its failure, but `NoSuchUpload`, cancels the upload, with none sent
+ *   again, and a HeadObject sent after a cancel decides at its first failure; cleanup's `Fail` leaves the Complete to
+ *   S3 once S3 has taken every part;
  * - it writes its record at the key, the upload ID, each pause and resume, its terminal record once the outcome is
  *   decided and again as it finishes, with what it knows then, such as a late Create's upload ID; each part's ETag as
  *   S3 takes it. A stop of the hold run that kept the process asks for nothing ([holdStopped]): its parts are sent in
@@ -336,17 +338,10 @@ internal class MultipartUploadMachine private constructor(
     private fun cancel(context: MachineContext): List<TransferAction> = when (val current = phase) {
         Phase.Idle, is Phase.Resolving -> finish(Result.Failure(cancelled()))
         is Phase.Creating -> awaitCreate(cancelled())
-        is Phase.CreatingBackoff, Phase.Uploading, Phase.Paused -> end(cancelled(), context)
+        // No Complete is in flight while it waits to be sent again, so the cancel ends the upload, as Swift's does.
+        is Phase.CreatingBackoff, Phase.Uploading, Phase.Paused, is Phase.CompletingBackoff -> end(cancelled(), context)
         // The Complete in flight decides; the cancel is saved at once, so a relaunch meanwhile aborts the upload.
         is Phase.Completing -> if (current.cancelRequested) {
-            emptyList()
-        } else {
-            phase = current.copy(cancelRequested = true)
-            persistTerminal(cancelled())
-        }
-        // The backoff stands in for the SDK's retries of Swift's Complete, which a cancel doesn't stop (D41), and the
-        // Complete that failed may have made the object: the cancel is saved at once, and the next Complete decides.
-        is Phase.CompletingBackoff -> if (current.cancelRequested) {
             emptyList()
         } else {
             phase = current.copy(cancelRequested = true)
@@ -649,12 +644,12 @@ internal class MultipartUploadMachine private constructor(
 
     // The Complete and what decides it
 
-    // Sends the Complete; one sent after a cancel decides it.
-    private fun complete(cancelRequested: Boolean = false): List<TransferAction> {
+    // Sends the Complete, naming every part by its number, in number order.
+    private fun complete(): List<TransferAction> {
         val target = target() ?: return emptyList()
         val id = uploadId ?: return emptyList()
         watchdog?.disarm()
-        phase = Phase.Completing(cancelRequested, sentAfterCancel = cancelRequested)
+        phase = Phase.Completing(cancelRequested = false)
         val request = CompleteRequest(target, id, parts.uploadedParts)
         return withdrawWant() + TransferAction.StartAttempt(nextControl(), AttemptRequest.Complete(request))
     }
@@ -692,18 +687,16 @@ internal class MultipartUploadMachine private constructor(
             }
             else -> Unit
         }
+        // A Complete in flight at a cancel isn't sent again, as in Swift: its failure cancels the upload, uncounted.
+        if (current.cancelRequested) return finish(Result.Failure(cancelled()))
         val decision = context.retry.decide(failure, S3Action.COMPLETE_MULTIPART, countable, completeBudget)
-        // S3 may have made the object of a Complete whose answer was lost, so a cancel while it was in flight lets one
-        // more decide, as the SDK's retries of Swift's would (D41); that one's failure ends the upload.
-        return when {
-            decision is RetryDecision.Fail ->
-                finish(Result.Failure(if (current.cancelRequested) cancelled() else decision.error))
-            current.sentAfterCancel -> finish(Result.Failure(cancelled()))
-            decision is RetryDecision.RetryAfter -> {
-                phase = Phase.CompletingBackoff(context.now.plusSaturating(decision.delay), current.cancelRequested)
+        return when (decision) {
+            RetryDecision.RetryNow -> complete()
+            is RetryDecision.RetryAfter -> {
+                phase = Phase.CompletingBackoff(context.now.plusSaturating(decision.delay))
                 emptyList()
             }
-            else -> complete(current.cancelRequested)
+            is RetryDecision.Fail -> finish(Result.Failure(decision.error))
         }
     }
 
@@ -800,8 +793,8 @@ internal class MultipartUploadMachine private constructor(
         countable: Boolean,
         context: MachineContext
     ): List<TransferAction> {
-        // As the Complete sent after a cancel does, so D43's uncounted failures can't keep a cancelled upload going;
-        // whether S3 made the object isn't known, and S3 has no upload to abort.
+        // As Swift's does at any failure after a cancel, so D43's uncounted failures can't keep a cancelled upload
+        // going; whether S3 made the object isn't known, and S3 has no upload to abort.
         if (current.sentAfterCancel) {
             uploadId = null
             return finish(Result.Failure(cancelled()))
@@ -927,8 +920,7 @@ internal class MultipartUploadMachine private constructor(
             if (parts.isStopping) emptyList() else finish(Result.Failure(ending ?: cancelled()))
         }
         is Phase.CreatingBackoff -> if (context.reached(current.until)) sendCreate() else emptyList()
-        is Phase.CompletingBackoff ->
-            if (context.reached(current.until)) complete(current.cancelRequested) else emptyList()
+        is Phase.CompletingBackoff -> if (context.reached(current.until)) complete() else emptyList()
         is Phase.Relisting -> if (context.reached(current.until)) sendListParts() else emptyList()
         is Phase.Confirming ->
             if (context.reached(current.until)) sendHead(current.cancelRequested, current.paused) else emptyList()
@@ -1070,11 +1062,14 @@ internal class MultipartUploadMachine private constructor(
          */
         data object Paused : Phase
 
-        /** Waiting for the Complete in flight; [cancelRequested] once cancelled, [sentAfterCancel] if sent after it. */
-        data class Completing(val cancelRequested: Boolean, val sentAfterCancel: Boolean) : Phase
+        /**
+         * Waiting for the Complete in flight; [cancelRequested] once cancelled meanwhile, when a failure but
+         * `NoSuchUpload` cancels the upload, with no Complete sent again.
+         */
+        data class Completing(val cancelRequested: Boolean) : Phase
 
-        /** Waiting until [until] to send the Complete again; [cancelRequested] once cancelled: the next one decides. */
-        data class CompletingBackoff(val until: Long, val cancelRequested: Boolean) : Phase
+        /** Waiting until [until] to send the Complete again, which a pause doesn't stop and a cancel ends. */
+        data class CompletingBackoff(val until: Long) : Phase
 
         /** Listing the parts S3 holds after the Complete's InvalidPart; backing off until [until] when set. */
         data class Relisting(val until: Long?) : Phase
