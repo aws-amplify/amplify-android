@@ -20,12 +20,9 @@ import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlin.time.Duration.Companion.seconds
 import org.junit.Test
 
-/**
- * What PR 01's value types do before any API uses them, as Swift's shell tests check. Each stubbed API has its own
- * `shells/<Api>ShellTest.kt`, which that API's PR deletes.
- */
+/** The value types hold what they are given: the constructor or the operation checks it, never the value. */
 @OptIn(ExperimentalAmplifyApi::class)
-class ShellTest {
+class ValueTypesTest {
 
     @Test
     fun `value types build without validating`() {

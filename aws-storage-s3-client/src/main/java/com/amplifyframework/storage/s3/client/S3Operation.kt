@@ -37,7 +37,7 @@ class S3Operation<T : Any> internal constructor(private val handle: TransferHand
      * ahead but always gets the terminal snapshot; collected after the end, just that. Collecting doesn't count as
      * delivery: a finished uploadFile, uploadData or downloadFile result is kept until a `result()` call returns it or
      * `listTransfers` hands it out, once, for 7 days after it finished; the next cleanup of the bucket's store after
-     * that removes it.
+     * that removes it, unless its multipart upload's abort is still owed, which a later launch's cleanup sends first.
      */
     val progress: Flow<S3TransferProgress>
         get() = handle.progress(owner = this)
