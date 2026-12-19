@@ -30,7 +30,6 @@ import com.amplifyframework.storage.s3.client.internal.machines.Placement
 import com.amplifyframework.storage.s3.client.internal.machines.SourceIdentity
 import com.amplifyframework.storage.s3.client.internal.machines.bodyLength
 import com.amplifyframework.storage.s3.client.internal.machines.placement
-import com.amplifyframework.storage.s3.client.internal.notYetImplemented
 import com.amplifyframework.storage.s3.client.internal.registry.ScopeKey
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.DataSink
@@ -41,7 +40,10 @@ import com.amplifyframework.storage.s3.client.internal.transport.ListPartsReques
 import com.amplifyframework.storage.s3.client.internal.transport.ListedPart
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectResponse
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
+import com.amplifyframework.storage.s3.client.internal.transport.StagingFiles
+import com.amplifyframework.storage.s3.client.internal.transport.StagingSource
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
+import com.amplifyframework.storage.s3.client.internal.transport.stageData
 import com.amplifyframework.storage.s3.client.internal.work.HoldAnswer
 import com.amplifyframework.storage.s3.client.internal.work.HoldScheduler
 import java.io.File
@@ -73,9 +75,20 @@ internal sealed interface EffectRequest {
     /** Reads how many bytes [directory]'s volume can take, with [files]. */
     data class FreeSpace(val directory: File, val files: DownloadFiles) : EffectRequest
 
-    /** Stages uploadData's bytes in the scope's staging directory, which [directory] reads off the pump. */
-    class Stage(val data: ByteArray, val directory: () -> File) : EffectRequest {
-        override fun toString(): String = "Stage(${data.size} bytes)"
+    /**
+     * Stages uploadData's [source] as [name] in the scope's staging directory, which [directory] reads off the pump,
+     * the volume's room read by [files]. A cancel stops it before its next step and deletes the file.
+     */
+    class Stage(
+        val source: StagingSource,
+        val name: String,
+        val directory: () -> File,
+        val files: StagingFiles
+    ) : EffectRequest {
+        /** The file it writes. */
+        fun file(): File = File(directory(), name)
+
+        override fun toString(): String = "Stage($source)"
     }
 
     /** One attempt [tag] of [request] through [transport], counting into [counter]. */
@@ -176,7 +189,7 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
         is EffectRequest.Abort -> abort(request)
         is EffectRequest.HoldQuery -> EffectOutcome.HoldQueried(request.holds.query(request.scope))
         is EffectRequest.ProbeWorkManager -> EffectOutcome.WorkManagerProbed(request.holds.probe())
-        // Its refusals are local-file errors, which name no path; so are the three below.
+        // Its refusals are local-file errors, which name no path; so are the four below.
         is EffectRequest.Inspect -> EffectOutcome.Inspected(request.inspector.inspect(request.file))
         is EffectRequest.CheckDestination -> {
             request.files.checkDestination(request.destination)
@@ -184,8 +197,7 @@ internal suspend fun perform(request: EffectRequest): EffectOutcome = try {
         }
         is EffectRequest.FreeSpace -> EffectOutcome.SpaceChecked(request.files.availableBytes(request.directory))
         is EffectRequest.Move -> EffectOutcome.Moved(request.files.move(request.partial, request.destination))
-        // Filled by the PR that first asks for it: uploadData.
-        is EffectRequest.Stage -> EffectOutcome.Failed(notYetImplemented("Staging uploadData's bytes"))
+        is EffectRequest.Stage -> EffectOutcome.Staged(stageData(request.source, request.file(), request.files))
     }
 } catch (e: Throwable) {
     rethrowIfOwnCancellation(e)

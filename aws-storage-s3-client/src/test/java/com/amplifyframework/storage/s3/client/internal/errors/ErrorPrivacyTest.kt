@@ -58,6 +58,7 @@ import com.amplifyframework.storage.s3.client.S3Path
 import com.amplifyframework.storage.s3.client.S3ServerSideEncryption
 import com.amplifyframework.storage.s3.client.S3StallTimeout
 import com.amplifyframework.storage.s3.client.S3SubpathStrategy
+import com.amplifyframework.storage.s3.client.S3UploadDataOptions
 import com.amplifyframework.storage.s3.client.S3UploadFileOptions
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferCommand
@@ -100,10 +101,14 @@ import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.transport.PutOutcome
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
+import com.amplifyframework.storage.s3.client.internal.transport.StagingSource
 import com.amplifyframework.storage.s3.client.internal.transport.TransportErrors
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
+import com.amplifyframework.storage.s3.client.internal.transport.UploadDataErrors
 import com.amplifyframework.storage.s3.client.internal.transport.UploadHeaders
+import com.amplifyframework.storage.s3.client.internal.transport.UploadSourceErrors
 import com.amplifyframework.storage.s3.client.internal.transport.copyBody
+import com.amplifyframework.storage.s3.client.internal.transport.stageData
 import com.amplifyframework.storage.s3.client.support.Answer
 import com.amplifyframework.storage.s3.client.support.CapturingHttpEngine
 import com.amplifyframework.storage.s3.client.support.DeviceFailures
@@ -120,6 +125,7 @@ import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.UP
 import com.amplifyframework.storage.s3.client.support.FileDownloadSubmitted
 import com.amplifyframework.storage.s3.client.support.JvmDownloadFiles
 import com.amplifyframework.storage.s3.client.support.JvmFileInspector
+import com.amplifyframework.storage.s3.client.support.JvmStagingFiles
 import com.amplifyframework.storage.s3.client.support.MultipartFixture
 import com.amplifyframework.storage.s3.client.support.MultipartFixture.PART_SIZE
 import com.amplifyframework.storage.s3.client.support.RecordingLogger
@@ -165,6 +171,7 @@ import io.kotest.matchers.types.shouldBeInstanceOf
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStream
 import java.net.UnknownHostException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
@@ -1530,6 +1537,89 @@ class ErrorPrivacyTest {
         }) {
             UploadMachine.otherAnswer()
         },
+        // uploadData (PR 26): its checks before it returns, its staging and the room it needs, its staged copy's
+        // failures, a stream's, a cancel, and the mapper's text for its requests. Its files are under a directory
+        // whose path names the identity ID.
+        Source("uploadData's key with a dot segment, naming the identity ID", null, cause = Cause.NONE, given = {
+            listOf("private/$identityId/../photo.jpg")
+        }) {
+            uploadDataFailure { client, _ ->
+                client.uploadData(S3Path.fromString("private/$identityId/../photo.jpg"), data)
+            }
+        },
+        Source("uploadData's own stall timeout that isn't valid", null, cause = Cause.NONE, given = { listOf(key) }) {
+            uploadDataFailure { client, _ ->
+                val options = S3UploadDataOptions { progressStallTimeout = S3StallTimeout.Interval((-1).seconds) }
+                client.uploadData(S3Path.fromString(key), data, options)
+            }
+        },
+        Source("uploadData on a device without room for it", null, cause = Cause.NONE, given = {
+            listOf(key, sourceDirectory.path)
+        }) {
+            uploadDataFailure(stagingFiles = JvmStagingFiles { 0 }) { client, _ ->
+                client.uploadData(S3Path.fromIdentityId { "private/$it/photo.jpg" }, data)
+            }
+        },
+        Source("uploadData's staging that fails, the file system's error naming the staged file", "Is a directory") {
+            // A directory in the staged file's place, which can't be opened for writing.
+            val inTheWay: suspend (EffectRequest) -> EffectOutcome = { request ->
+                if (request is EffectRequest.Stage) request.file().mkdirs()
+                perform(request)
+            }
+            uploadDataFailure(runEffect = inTheWay) { client, _ ->
+                client.uploadData(S3Path.fromIdentityId { "private/$it/photo.jpg" }, data)
+            }
+        },
+        Source("a stream that fails as it is staged, its error naming a path", "Broken pipe") {
+            val broken = object : InputStream() {
+                override fun read(): Int = throw IOException("Broken pipe reading $localPath/$key")
+            }
+            shouldThrow<AmplifyS3Exception> {
+                stageData(StagingSource.Stream(broken), File(sourceDirectory, "stream.data"), JvmStagingFiles())
+            }
+        },
+        Source(
+            "a stream on a coordinator that keeps its records in memory",
+            null,
+            holdsSecret = false,
+            cause = Cause.NONE
+        ) {
+            UploadDataErrors.streamNotStaged()
+        },
+        Source("uploadData's staged copy gone before its resume", null, cause = Cause.NONE, given = {
+            listOf(key, sourceDirectory.path)
+        }) {
+            uploadDataFailure(waitsFor(CompletableDeferred(), putSucceeds())) { client, engine ->
+                client.uploadData(S3Path.fromIdentityId { "private/$it/photo.jpg" }, data).also { operation ->
+                    engine.dispatcher.scheduler.advanceUntilIdle()
+                    operation.pause()
+                    engine.dispatcher.scheduler.advanceUntilIdle()
+                    val staging = engine.stagingDirectory(ScopeKey.of("my-app-bucket", "us-east-1"))
+                    staging.listFiles()?.forEach { it.delete() }
+                    operation.resume()
+                }
+            }
+        },
+        Source("uploadData's staged copy that can't be read, the inspector's error naming it", "Permission denied") {
+            UploadDataErrors.ofStagedCopy(
+                UploadSourceErrors.unreadable(IOException("EACCES (Permission denied): $localPath/$identityId.data"))
+            )
+        },
+        Source("uploadData's staged copy gone before its body was read, named by its path", "No such file") {
+            val gone = FileNotFoundException("$localPath/amplify-s3/$identityId.data (No such file or directory)")
+            UploadDataErrors.ofStagedCopy(RetryPolicy.mapped(failed(gone), S3Action.UPLOAD_DATA))
+        },
+        Source("uploadData's request failing as nothing the mapper knows, naming the key", "Odd state for") {
+            RetryPolicy.mapped(failed(IllegalStateException("Odd state for $key")), S3Action.UPLOAD_DATA)
+        },
+        Source("a cancelled uploadData", null, cause = Cause.NONE, given = { listOf(key, sourceDirectory.path) }) {
+            uploadDataFailure(waitsFor(CompletableDeferred(), putSucceeds())) { client, engine ->
+                client.uploadData(S3Path.fromIdentityId { "private/$it/photo.jpg" }, data).also { operation ->
+                    engine.dispatcher.scheduler.advanceUntilIdle()
+                    operation.cancel()
+                }
+            }
+        },
         // The multipart upload machine's errors, for an upload of the private key from a file the app keeps: its own,
         // and the transport's two for a Create or a part answered without its result, which its guards raise too.
         multipartFailure("a file too large for a multipart upload", size = 10_000 * PART_SIZE * 1_024 + 1) {
@@ -1637,6 +1727,31 @@ class ErrorPrivacyTest {
             multipartUploadThreshold = 10
         }
         val operation = start(testClient(options = options, runtime = engine.runtime), scheduler)
+        scheduler.advanceUntilIdle()
+        val error = operation.result().shouldBeFailure().error
+        CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }
+        scheduler.advanceUntilIdle()
+        return error
+    }
+
+    // uploadData's 100 bytes.
+    private val data = ByteArray(100)
+
+    // An uploadData's failure on a client of a test engine of its own, whose files are under the source directory, so
+    // their paths name the identity ID: [start] starts it, advancing the engine's scheduler as it needs; the PutObjects
+    // answer as [answers] say, the volume's room is [stagingFiles]', and effects run as [runEffect] does.
+    private suspend fun uploadDataFailure(
+        vararg answers: Answer,
+        stagingFiles: JvmStagingFiles = JvmStagingFiles(),
+        runEffect: suspend (EffectRequest) -> EffectOutcome = ::perform,
+        start: (client: AmplifyS3Client, engine: EngineHarness) -> S3Operation<S3UploadResult>
+    ): AmplifyS3Exception {
+        val scheduler = TestCoroutineScheduler()
+        val files = Files.createTempDirectory(sourceDirectory.toPath(), identityId).toFile()
+        val engine = EngineHarness(scheduler, runEffect = runEffect, directory = files, stagingFiles = stagingFiles)
+        if (answers.isNotEmpty()) engine.transport.script(PUT, *answers)
+        val options = AmplifyS3ClientOptions { identityIdProvider = IdentityIdProvider { identityId } }
+        val operation = start(testClient(options = options, runtime = engine.runtime), engine)
         scheduler.advanceUntilIdle()
         val error = operation.result().shouldBeFailure().error
         CoroutineScope(engine.dispatcher).launch { engine.runtime.shutdownForTests() }

@@ -28,8 +28,11 @@ internal enum class S3Action(val phrase: String) {
     REMOVE_MANY("remove the objects"),
     COPY("copy the object"),
 
-    /** uploadFile's and uploadData's PutObject and UploadPart requests. */
+    /** uploadFile's PutObject and UploadPart requests. */
     UPLOAD("upload the file"),
+
+    /** uploadData's PutObject and UploadPart requests, whose texts name the data, which the app never had as a file. */
+    UPLOAD_DATA("upload the data"),
 
     /** downloadFile's and downloadData's GetObject requests. */
     DOWNLOAD("download the object"),

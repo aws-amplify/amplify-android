@@ -317,6 +317,7 @@ class S3ErrorMapperTest {
                 S3Action.REMOVE_MANY to deleteDenied,
                 S3Action.COPY to accessDenied,
                 S3Action.UPLOAD to accessDenied,
+                S3Action.UPLOAD_DATA to accessDenied,
                 S3Action.DOWNLOAD to accessDenied,
                 S3Action.CREATE_MULTIPART to accessDenied,
                 S3Action.COMPLETE_MULTIPART to accessDenied,

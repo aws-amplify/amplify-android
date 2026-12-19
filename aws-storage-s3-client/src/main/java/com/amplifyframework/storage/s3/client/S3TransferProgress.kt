@@ -20,8 +20,9 @@ import com.amplifyframework.annotations.ExperimentalAmplifyApi
 @ExperimentalAmplifyApi
 enum class S3TransferState {
     /**
-     * No request of it is being sent: waiting for its turn, a network, the identity ID, a retry or a worker, or between
-     * parts. Credentials are resolved while a request is sent, which is `IN_PROGRESS`.
+     * No request of it is being sent: waiting for its turn, its local file to be checked or staged, a network, the
+     * identity ID, a retry or a worker, or between parts. Credentials are resolved while a request is sent, which is
+     * `IN_PROGRESS`.
      */
     WAITING,
 
@@ -51,7 +52,14 @@ data class S3TransferProgress(
     /** The transfer's state. */
     val state: S3TransferState
 ) {
-    /** `transferredBytes / totalBytes`, clamped to 1; null when the total is unknown or 0. */
+    /**
+     * 1 once the transfer has completed, as an empty one does at 0 of 0 bytes; before that, `transferredBytes /
+     * totalBytes`, clamped to 1, and null while the total is unknown or 0.
+     */
     val fractionCompleted: Double?
-        get() = totalBytes?.takeIf { it > 0 }?.let { minOf(1.0, transferredBytes.toDouble() / it) }
+        get() = if (state == S3TransferState.COMPLETED) {
+            1.0
+        } else {
+            totalBytes?.takeIf { it > 0 }?.let { minOf(1.0, transferredBytes.toDouble() / it) }
+        }
 }

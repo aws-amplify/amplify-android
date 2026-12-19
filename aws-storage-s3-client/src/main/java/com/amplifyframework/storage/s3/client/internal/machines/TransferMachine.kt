@@ -46,9 +46,9 @@ internal interface TransferMachine {
     val deadline: Long?
 
     /**
-     * Whether uploadData's staging still wants its bytes; nothing reads it yet. The uploadData PR reads it on the pump
-     * after each step and cancels the staging effect once it is false; a `Staged` that still comes back, its step
-     * done before the cancel landed, has its file deleted, as one of a transfer that finished first does now.
+     * Whether uploadData's staging still wants its bytes: read on the pump after each step, and once it is false the
+     * coordinator cancels the staging, which stops before its next step and deletes its file; a `Staged` that still
+     * comes back, its last step done before the cancel landed, has its file deleted and reaches no machine.
      */
     val wantsStaging: Boolean
         get() = false

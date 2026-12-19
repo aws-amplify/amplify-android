@@ -110,7 +110,13 @@ class AmplifyS3Client internal constructor(
      * Uploads [data] to [path]: staged into a file the client owns, then uploaded and persisted as [uploadFile] uploads
      * a file; returns at once and never fails at the call. [data] is read after the call returns, while it is staged
      * or, when the client can't use its transfer store, for the whole upload: don't change it until the transfer
-     * finishes. The staged copy is deleted once the result is saved.
+     * finishes. A `fromIdentityId` key resolves first, before anything is written, so an identity ID provider that
+     * fails, or a key it builds that isn't valid, writes nothing. Staging needs room for [data]: if the device reports
+     * less, counting from API 26 the cache the system may clear, as [downloadFile]'s check does, the upload fails with
+     * [AmplifyS3LocalFileException] before writing anything; one that runs out of room while it stages fails with it
+     * too. It is [S3TransferState.WAITING] while its key resolves and it is staged, or [S3TransferState.PAUSED] if
+     * paused meanwhile, and the staging runs on; a pause or a resume then carries over to the upload. The staged copy
+     * is kept while the upload is paused, and deleted once the result is saved.
      */
     @JvmOverloads
     fun uploadData(

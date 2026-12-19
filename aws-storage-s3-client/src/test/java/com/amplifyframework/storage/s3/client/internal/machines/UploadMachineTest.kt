@@ -95,7 +95,6 @@ class UploadMachineTest {
 
     private fun request(
         threshold: Long = 1_000,
-        local: File = this.local,
         contentType: String = "image/jpeg",
         metadata: Map<String, String> = mapOf("camera" to "X100"),
         sse: S3ServerSideEncryption? = null,
@@ -105,7 +104,6 @@ class UploadMachineTest {
     ) = UploadRequest(
         id = id,
         path = S3Path.fromString(KEY),
-        local = local,
         scope = photos,
         accelerate = accelerate,
         contentType = contentType,
@@ -116,12 +114,14 @@ class UploadMachineTest {
         multipartUploadPartSize = partSize
     )
 
-    // A machine whose file is the same while its identity is equal, unless a test passes its own rule.
+    // A machine of the app's file [local], which is the same while its identity is equal, unless a test passes its
+    // own rule.
     private fun machine(
         request: UploadRequest = request(),
         watchdog: StallWatchdog? = null,
-        sameFile: (SourceIdentity, SourceIdentity, File) -> Boolean = { stored, now, _ -> stored == now }
-    ) = UploadMachine(request, watchdog, sameFile)
+        sameFile: (SourceIdentity, SourceIdentity, File) -> Boolean = { stored, now, _ -> stored == now },
+        local: File = this.local
+    ) = UploadMachine(request, UploadSource.AppFile(local), watchdog, sameFile)
 
     // A machine whose first attempt runs, started at [now], of a file of [size] bytes.
     private fun runningMachine(
@@ -623,7 +623,7 @@ class UploadMachineTest {
     @Test
     fun `a relative local file fails as the upload starts, inspecting nothing`() = pumpTest {
         // Given: a machine for a file with a relative path
-        val machine = machine(request(local = File("photos/photo.jpg")))
+        val machine = machine(local = File("photos/photo.jpg"))
 
         // When
         val actions = machine.transition(TransferEvent.Start, context)
@@ -1813,11 +1813,10 @@ class UploadMachineTest {
 
     @Test
     fun `a request's text names no file, path, key or metadata`() {
-        // Given: a request whose file and path name an identity ID, with a caption in its metadata
+        // Given: a request whose path names an identity ID, with a caption in its metadata
         val upload = UploadRequest(
             id = id,
             path = S3Path.fromString("private/us-east-1:abcd/photo.jpg"),
-            local = File("/data/user/0/com.example/files/us-east-1:abcd/photo.jpg"),
             scope = photos,
             accelerate = false,
             contentType = "image/jpeg",
