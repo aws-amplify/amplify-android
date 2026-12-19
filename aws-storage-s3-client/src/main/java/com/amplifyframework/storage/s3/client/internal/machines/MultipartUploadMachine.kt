@@ -91,8 +91,9 @@ import java.security.MessageDigest
  *   S3 takes it. A stop of the hold run that kept the process asks for nothing ([holdStopped]): its parts are sent in
  *   place, so there is nothing to checkpoint, and the record already holds the upload ID (§5.9);
  * - rebuilt from its record and parts ([rebuilt]), once bound it checks its parts against S3's with ListParts before
- *   any part starts, sent again until S3 answers or refuses it; S3's ETags win (§5.17 step 4, Swift's 871acc3b3). One
- *   saved paused with no upload ID wants no context until a resume ([wantsContext]).
+ *   any part starts, sent again until S3 answers or refuses it; S3's ETags win (§5.17 step 4, Swift's 871acc3b3), and
+ *   once the check is through, every part S3 holds completes it without inspecting its file, as in Swift. One saved
+ *   paused with no upload ID wants no context until a resume ([wantsContext]).
  */
 internal class MultipartUploadMachine private constructor(
     // Swapped once at its finish for its array's release.
@@ -1124,9 +1125,9 @@ internal class MultipartUploadMachine private constructor(
         }
     }
 
-    // Every part S3 holds completes it, the file checked unless cleanup failed it (d5befa530); else it ends or goes on.
+    // Every part S3 holds completes it without the file, as Swift's does; else it ends or goes on.
     private fun reconciled(paused: Boolean, context: MachineContext): List<TransferAction> {
-        if (parts.allUploaded) return if (ending == null) checkBeforeComplete() else complete()
+        if (parts.allUploaded) return complete()
         ending?.let { return end(it, context) }
         if (paused) {
             phase = Phase.Paused

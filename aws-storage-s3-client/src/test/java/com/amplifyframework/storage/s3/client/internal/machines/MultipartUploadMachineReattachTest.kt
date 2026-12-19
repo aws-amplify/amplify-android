@@ -89,8 +89,8 @@ import org.junit.Test
  * The multipart upload machine rebuilt from what an earlier process saved (§5.17 step 4): Swift's
  * MultipartUploadMachineReattachTests ported by name where they port, a link read as the bind and without adopted
  * tasks, since no Android request outlives its process (D50). The upload is the fixture's of a 15 MiB file in three
- * 5 MiB parts, as upload `mpu-1`, its file checked by the engine's identity rule before each part and the Complete
- * (D47); retries draw at one half, so a transient wait is half of its bound and the check's every 10 to 20 s is 15 s.
+ * 5 MiB parts, as upload `mpu-1`, its file checked by the engine's identity rule before each part and a Complete after
+ * one (D47); retries draw at one half, so a transient wait is half of its bound and the check's every 10 to 20 s is 15 s.
  */
 class MultipartUploadMachineReattachTest {
     private val size = 3 * PART_SIZE
@@ -498,17 +498,16 @@ class MultipartUploadMachineReattachTest {
     }
 
     /**
-     * A paused upload is still checked: it completes if S3 has every part, its file checked first, and if S3 no
-     * longer has the upload HeadObject decides, paused or not (Swift's
-     * testAPausedUploadIsStillCheckedAndCanCompleteOrFail).
+     * A paused upload is still checked: it completes if S3 has every part, and if S3 no longer has the upload
+     * HeadObject decides, paused or not (Swift's testAPausedUploadIsStillCheckedAndCanCompleteOrFail).
      *
      * - Given: an upload saved paused with every part stored, and one saved paused with part 1 stored
      * - When:
-     *    - each is bound; S3 lists the first's three parts, whose file is then found unchanged; it answers the
-     *      second's ListParts with NoSuchUpload, then fails its HeadObject with a 404
+     *    - each is bound; S3 lists the first's three parts, and answers the second's ListParts with NoSuchUpload, then
+     *      fails its HeadObject with a 404
      * - Then:
-     *    - the first inspects its file, then completes, naming its three parts, with no resume; the second confirms
-     *      while paused, then fails with not found, S3's NoSuchUpload
+     *    - the first completes, naming its three parts, with no resume; the second confirms while paused, then fails
+     *      with not found, S3's NoSuchUpload
      */
     @Test
     fun `a paused upload is still checked, and completes or fails`() = machineTest {
@@ -520,14 +519,12 @@ class MultipartUploadMachineReattachTest {
 
         // When
         val checked = complete.answer(listed(*etags(1, 2, 3)))
-        val completing = complete.give(TransferEvent.Inspected(identity))
         val confirming = gone.answer(noSuchUpload)
         val confirmingPhase = gone.phaseName
         val ended = gone.answer(failed(404))
 
         // Then
-        describe(checked) shouldBe listOf("inspect")
-        describe(completing) shouldBe listOf("complete 1,2,3")
+        describe(checked) shouldBe listOf("complete 1,2,3")
         describe(confirming) shouldBe listOf("head object")
         confirmingPhase shouldBe "confirming paused"
         describe(ended) shouldBe listOf("persist failed TERMINAL", "finish not_found")
@@ -695,11 +692,10 @@ class MultipartUploadMachineReattachTest {
      * - Given: two bound uploads with every part stored
      * - When:
      *    - one's ListParts times out six times, two past its 1 + 3, each followed by Due at its deadline, and S3 then
-     *      lists every part and the file is found unchanged; the other's gets S3's 403
+     *      lists every part; the other's gets S3's 403
      * - Then:
      *    - the first asks for nothing but ListParts again, at each deadline, after 0.25, 0.5 and 1 s, then 15 s each,
-     *      waiting throughout, and for the Complete only once S3 answers and its file is checked; the second inspects
-     *      its file at once, and then asks for the Complete
+     *      waiting throughout, and for the Complete only once S3 answers; the second asks for the Complete at once
      */
     @Test
     fun `a ListParts that keeps failing for a reason that may pass keeps the upload waiting`() = machineTest {
@@ -723,16 +719,12 @@ class MultipartUploadMachineReattachTest {
             wait
         }
         val checked = machine.answer(listed(*etags(1, 2, 3)), at = now / 1e9)
-        val completing = machine.give(TransferEvent.Inspected(identity), at = now / 1e9)
         val skipped = refused.answer(accessDenied)
-        val refusedCompleting = refused.give(TransferEvent.Inspected(identity))
 
         // Then
         waits shouldBe listOf(0.25, 0.5, 1.0, 15.0, 15.0, 15.0).map(::nanos)
-        describe(checked) shouldBe listOf("inspect")
-        describe(completing) shouldBe listOf("complete 1,2,3")
-        describe(skipped) shouldBe listOf("inspect")
-        describe(refusedCompleting) shouldBe listOf("complete 1,2,3")
+        describe(checked) shouldBe listOf("complete 1,2,3")
+        describe(skipped) shouldBe listOf("complete 1,2,3")
     }
 
     /**
@@ -1159,7 +1151,7 @@ class MultipartUploadMachineReattachTest {
      * testFailEndsARebuiltUploadAsACancelWould).
      *
      * - Given: an upload waiting for its bind with `mpu-1`, one with no upload ID, one checking its parts, one creating
-     *   its upload, one waiting for HeadObject, and one completing
+     *   its upload, one waiting for HeadObject, and one completing as soon as S3 listed its every part
      * - When:
      *    - each is given Fail with a missing file; then S3 lists no part for the checking one, and the Create,
      *      HeadObject and the Complete come back
@@ -1180,7 +1172,6 @@ class MultipartUploadMachineReattachTest {
         val completing = rebuilt(*Array(3) { part(it + 1, "\"etag-${it + 1}\"") }).apply {
             give(bound)
             answer(listed(*etags(1, 2, 3)))
-            give(TransferEvent.Inspected(identity))
         }
         val completingPhase = completing.phaseName
 
@@ -1206,8 +1197,8 @@ class MultipartUploadMachineReattachTest {
      * Complete is in flight: S3 has every part, so the Complete decides (Swift's
      * testFailLeavesAnUploadWhoseCompleteWaitsToBeSentAgain).
      *
-     * - Given: a rebuilt upload with every part stored, whose ListParts listed them and whose file was found
-     *   unchanged, and whose Complete then got no response, so it waits to send it again
+     * - Given: a rebuilt upload with every part stored, whose ListParts listed them, and whose Complete then got no
+     *   response, so it waits to send it again
      * - When:
      *    - it is given Fail with a missing file, then Due at the backoff's end, and the Complete succeeds
      * - Then:
@@ -1220,7 +1211,6 @@ class MultipartUploadMachineReattachTest {
         val machine = rebuilt(*Array(3) { part(it + 1, "\"etag-${it + 1}\"") }).apply {
             give(bound)
             answer(listed(*etags(1, 2, 3)))
-            give(TransferEvent.Inspected(identity))
             answer(AttemptOutcome.Failed(SocketTimeoutException("no response")))
         }
         val retryAt = checkNotNull(onPump { machine.deadline }) / 1e9
@@ -1355,42 +1345,45 @@ class MultipartUploadMachineReattachTest {
 
     /**
      * A rebuilt upload checks its file, by the engine inspector's identity rule, before each part S3 lacks and before
-     * the Complete, as an upload this launch started does: no inspection survives its process, so the first part asks
-     * again (PR 25's notes). A changed or missing file ends the upload with its abort.
+     * a Complete after one, as an upload this launch started does: no inspection survives its process, so the first
+     * part asks again (PR 25's notes). A changed or missing file ends the upload with its abort. One whose every part
+     * S3 holds once its check is through completes without its file, as Swift's does.
      *
-     * - Given: four bound uploads: two with part 1 stored, whose check finds it, and two with every part stored,
-     *   whose check finds them all
+     * - Given: four bound uploads: two with part 1 stored, whose check finds it, one with parts 1 and 2 stored, whose
+     *   check finds both, and one with every part stored, whose check finds them all
      * - When:
-     *    - the first's file is found with another modification time, the second's is missing, the third's has another
-     *      size, and the fourth's is unchanged
+     *    - the first's file is found with another modification time and the second's is missing; the third's is found
+     *      unchanged, part 3 is sent and taken, and its file is then found with another size
      * - Then:
-     *    - each check asks to inspect the file; the first three save themselves failed and finish with `localFile`
-     *      and the abort of `mpu-1`, each with its file's error; the fourth sends the Complete
+     *    - each but the last check asks to inspect the file, and so does part 3's end; the first three save themselves
+     *      failed and finish with `localFile` and the abort of `mpu-1`, each with its file's error; the last sends the
+     *      Complete with no inspection
      */
     @Test
-    fun `a rebuilt upload checks its file before each part and before the Complete`() = machineTest {
+    fun `a rebuilt upload checks its file before each part and before a Complete after one`() = machineTest {
         // Given
         val beforePart = { rebuilt(part(1, "\"etag-1\"")).apply { give(bound) } }
-        val beforeComplete = { rebuilt(*Array(3) { part(it + 1, "\"etag-${it + 1}\"") }).apply { give(bound) } }
         val changed = beforePart()
         val gone = beforePart()
-        val grown = beforeComplete()
-        val same = beforeComplete()
+        val grown = rebuilt(part(1, "\"etag-1\""), part(2, "\"etag-2\"")).apply { give(bound) }
+        val held = rebuilt(*Array(3) { part(it + 1, "\"etag-${it + 1}\"") }).apply { give(bound) }
         val checks = listOf(
             changed.answer(listed(*etags(1))),
             gone.answer(listed(*etags(1))),
-            grown.answer(listed(*etags(1, 2, 3))),
-            same.answer(listed(*etags(1, 2, 3)))
+            grown.answer(listed(*etags(1, 2)))
         )
 
         // When
         val changedEnd = changed.give(TransferEvent.Inspected(identity.copy(mtimeNs = identity.mtimeNs + 1)))
         val goneEnd = gone.give(TransferEvent.InspectFailed(UploadSourceErrors.missing()))
+        grown.give(TransferEvent.Inspected(identity), TransferEvent.SlotGranted(tag(3)))
+        val sent = grown.give(ended(tag(3), AttemptOutcome.UploadPart("\"etag-3\"")))
         val grownEnd = grown.give(TransferEvent.Inspected(identity.copy(size = size + 1)))
-        val sameEnd = same.give(TransferEvent.Inspected(identity))
+        val heldEnd = held.answer(listed(*etags(1, 2, 3)))
 
         // Then
-        checks.map(::describe) shouldBe List(4) { listOf("inspect") }
+        checks.map(::describe) shouldBe List(3) { listOf("inspect") }
+        describe(sent) shouldBe listOf("persist part 3", "inspect")
         listOf(changedEnd to "changed", goneEnd to "is missing", grownEnd to "changed").forEach { (actions, text) ->
             describe(actions) shouldBe listOf("persist failed TERMINAL", "abort mpu-1", "finish local_file")
             checkNotNull(finishedError(actions)?.message) shouldBe when (text) {
@@ -1398,7 +1391,7 @@ class MultipartUploadMachineReattachTest {
                 else -> UploadSourceErrors.missing().message
             }
         }
-        describe(sameEnd) shouldBe listOf("complete 1,2,3")
+        describe(heldEnd) shouldBe listOf("complete 1,2,3")
     }
 
     /**
