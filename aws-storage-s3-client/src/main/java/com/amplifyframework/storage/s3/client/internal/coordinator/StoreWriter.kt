@@ -20,6 +20,8 @@ import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.registry.Hash16
 import com.amplifyframework.storage.s3.client.internal.store.PartRecord
 import com.amplifyframework.storage.s3.client.internal.store.StoreMode
+import com.amplifyframework.storage.s3.client.internal.store.StoredTransfer
+import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.store.TransferStore
 import com.amplifyframework.storage.s3.client.internal.store.TransferStoreFailure
@@ -52,7 +54,9 @@ internal class StoreWriter(
     private val hash16: Hash16,
     private val logger: Logger,
     private val acknowledge: (StoreToken) -> Unit,
-    private val loaded: (epoch: Int, result: LoadResult) -> Unit
+    private val loaded: (epoch: Int, result: LoadResult) -> Unit,
+    // The scope's staging directory, which reads the app's directory: read here, off the pump, by a load that needs it.
+    private val stagingDirectory: () -> File = { error("This store's scope stages nothing.") }
 ) {
     /** One write of one transfer. */
     sealed interface Write {
@@ -210,12 +214,27 @@ internal class StoreWriter(
             StoreMode.Persistent -> {
                 // A halt while the open ran stops the load here: no store call follows the one under way.
                 currentCoroutineContext().ensureActive()
-                LoadResult.Records(store.load())
+                val transfers = store.load()
+                LoadResult.Records(transfers, stagingDirectoryFor(transfers))
             }
             is StoreMode.MemoryOnly -> LoadResult.MemoryOnly(mode.reason)
         }
     } catch (e: Throwable) {
         if (e is CancellationException && !currentCoroutineContext().isActive) throw e
         LoadResult.Unreadable(e as? AmplifyS3TransferException ?: TransferStoreFailure.read(e))
+    }
+
+    // Read only for an unfinished uploadData's staged copy; one that can't be read loads the records with none.
+    private fun stagingDirectoryFor(transfers: List<StoredTransfer>): File? {
+        val named = transfers.any { (record) ->
+            record.kind == TransferKind.UPLOAD_DATA && !record.isTerminal && record.stagedName != null
+        }
+        if (!named) return null
+        return try {
+            stagingDirectory()
+        } catch (e: Exception) {
+            logger.debug { "The writer of store $hash16 could not read its staging directory, on ${e.javaClass.name}." }
+            null
+        }
     }
 }

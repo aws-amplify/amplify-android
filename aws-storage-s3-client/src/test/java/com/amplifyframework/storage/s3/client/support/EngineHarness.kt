@@ -60,6 +60,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.DownloadSink
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
 import com.amplifyframework.storage.s3.client.internal.transport.GetRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
+import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.internal.transport.PutRequest
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
 import com.amplifyframework.storage.s3.client.internal.transport.UploadBody
@@ -115,7 +116,8 @@ internal fun testContext(identityIdProvider: IdentityIdProvider? = null) = Servi
  * coordinators get the GC's own release queues instead of manual ones. Its file downloads' local files are checked and
  * renamed by [files], the JVM's, with their fake free space. Each scope's files, its staging directory among them, are
  * in [directory], a test's own, and the room staging finds is [stagingFiles]'; an engine without [directory] stages
- * nothing that succeeds. Nothing runs until the test advances the scheduler.
+ * nothing that succeeds. A file download reattach rebuilds writes its partial through [partialFiles]' sink. Nothing
+ * runs until the test advances the scheduler.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class EngineHarness(
@@ -137,7 +139,8 @@ internal class EngineHarness(
     val files: JvmDownloadFiles = JvmDownloadFiles(),
     val directory: File? = null,
     val stagingFiles: JvmStagingFiles = JvmStagingFiles(),
-    private val transports: EngineHarness.(ServiceContext) -> TransferTransport = { transport }
+    private val transports: EngineHarness.(ServiceContext) -> TransferTransport = { transport },
+    partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) }
 ) {
     val dispatcher = StandardTestDispatcher(scheduler)
     val transport = FakeTransport()
@@ -149,12 +152,18 @@ internal class EngineHarness(
     /** The release queues the runtime gave its coordinators, one each, oldest first. */
     val releaseQueues = CopyOnWriteArrayList<ManualReleaseQueue>()
 
+    /** The client context each request's transport was made for, oldest first: one per attempt and abort. */
+    val transportContexts = CopyOnWriteArrayList<ServiceContext>()
+
     /** The fake WorkManager the engine keeps its hold through; null for an engine that keeps none. */
     val holds: FakeHoldScheduler? =
         if (holds) FakeHoldScheduler(work, CoroutineScope(SupervisorJob() + dispatcher)) { runtime } else null
 
     // Real WorkManager's scheduler, if a test passes one, counting the enqueues made off the pump (G6).
     private val realHolds: PumpCheckedScheduler? = workManager?.let(::PumpCheckedScheduler)
+
+    // The calls that located a scope's files on a pump, which reads the app's directory (EngineEnvironment.locations).
+    private val locatedOnPump = AtomicInteger()
 
     val environment = EngineEnvironment(
         dispatchers = EngineDispatchers(io = dispatcher, default = dispatcher, wake = dispatcher),
@@ -165,10 +174,17 @@ internal class EngineHarness(
         holds = realHolds ?: this.holds,
         logger = logger,
         stores = { scope, lane -> stores(scope, lane) },
-        locations = { scope -> location(scope) },
-        transports = { context -> transports(context) },
+        locations = { scope ->
+            if (PumpDispatcher.isCurrent) locatedOnPump.incrementAndGet()
+            location(scope)
+        },
+        transports = { context ->
+            transportContexts += context
+            transports(context)
+        },
         inspector = inspector,
         downloadFiles = files,
+        partialFiles = partialFiles,
         stagingFiles = stagingFiles,
         releaseQueues = {
             if (gcReleases) GcReleaseQueue() else ManualReleaseQueue(timedReleases).also { releaseQueues += it }
@@ -243,8 +259,8 @@ internal class EngineHarness(
 
     /**
      * What every engine test checks once its runtime has stopped: no machine call ran off its pump (§7 rule 4), no
-     * transport call was unscripted, and every hold enqueue, to the fake WorkManager or a real one, was made on the
-     * pump (G6).
+     * transport call was unscripted, every hold enqueue, to the fake WorkManager or a real one, was made on the pump
+     * (G6), and no pump located a scope's files, since that reads the app's directory.
      */
     fun checkEnd() {
         withClue("machine calls off the pump") { log.offPumpCount shouldBe 0 }
@@ -253,6 +269,7 @@ internal class EngineHarness(
             holds?.enqueues.orEmpty().filterNot { it.onPump }.shouldBeEmpty()
             (realHolds?.offPump?.get() ?: 0) shouldBe 0
         }
+        withClue("scope files located on the pump") { locatedOnPump.get() shouldBe 0 }
     }
 
     /**
@@ -280,9 +297,10 @@ internal class EngineHarness(
 /**
  * Runs [body] with an engine on runTest's scheduler, its effects run as [runEffect] does, its sources inspected by
  * [inspector], its coordinators hearing [monitors] if a test passes them, its releases the GC's with [gcReleases], its
- * file downloads' local files on [files], its scopes' files in [directory] with the room [stagingFiles] gives, bounded
- * at [timeout] (D67), then stops the engine's runtime and checks what every engine test must
- * ([EngineHarness.checkEnd]); a body that fails kills the runtime instead ([EngineHarness.running]).
+ * file downloads' local files on [files], its scopes' files in [directory] with the room [stagingFiles] gives, its
+ * rebuilt file downloads' partials through [partialFiles]' sinks, bounded at [timeout] (D67), then stops the engine's
+ * runtime and checks what every engine test must ([EngineHarness.checkEnd]); a body that fails kills the runtime instead
+ * ([EngineHarness.running]).
  */
 internal fun engineTest(
     store: RecordingTransferStore = RecordingTransferStore(),
@@ -299,6 +317,7 @@ internal fun engineTest(
     files: JvmDownloadFiles = JvmDownloadFiles(),
     directory: File? = null,
     stagingFiles: JvmStagingFiles = JvmStagingFiles(),
+    partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) },
     body: suspend TestScope.(EngineHarness) -> Unit
 ): TestResult = runTest(timeout = timeout) {
     val engine = EngineHarness(
@@ -315,7 +334,8 @@ internal fun engineTest(
         gcReleases = gcReleases,
         files = files,
         directory = directory,
-        stagingFiles = stagingFiles
+        stagingFiles = stagingFiles,
+        partialFiles = partialFiles
     )
     engine.running { body(it) }
 }

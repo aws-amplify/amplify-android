@@ -36,6 +36,7 @@ import com.amplifyframework.storage.s3.client.internal.transport.AndroidFileInsp
 import com.amplifyframework.storage.s3.client.internal.transport.AndroidStagingFiles
 import com.amplifyframework.storage.s3.client.internal.transport.DownloadFiles
 import com.amplifyframework.storage.s3.client.internal.transport.FileInspector
+import com.amplifyframework.storage.s3.client.internal.transport.PartialFileSink
 import com.amplifyframework.storage.s3.client.internal.transport.StagingFiles
 import com.amplifyframework.storage.s3.client.internal.transport.TransferTransport
 import com.amplifyframework.storage.s3.client.internal.work.HoldScheduler
@@ -74,7 +75,8 @@ internal class EngineEnvironment(
     val stores: (scope: ScopeKey, writerLane: CoroutineDispatcher) -> TransferStore,
     /**
      * Where a scope's files go, its staging directory included. A call reads the app's directory, which creates it, so
-     * only effects make one. The default, for test engines that stage and sweep nothing, has no files.
+     * only work off the pump makes one: the staging effect, and the store's load for an unfinished uploadData's copy.
+     * The default, for test engines that stage and sweep nothing, has no files.
      */
     val locations: (ScopeKey) -> TransferStoreLocation = { error("This engine keeps no files.") },
     /** The transport a client context's transfers send through: the context's own, over its transfer clients. */
@@ -86,6 +88,8 @@ internal class EngineEnvironment(
      * test passes its own, and the app's StorageManager in production.
      */
     val downloadFiles: DownloadFiles = AndroidDownloadFiles(),
+    /** The sink of a file download's partial file that reattach rebuilds: a test seam, so a test can refuse its open. */
+    val partialFiles: (File) -> PartialFileSink = { PartialFileSink(it) },
     /**
      * Makes uploadData's staging directory and reads the room its staging needs, in its effect, the room by the rule
      * [downloadFiles]' free space follows: `Os.mkdir` and `StatFs` unless a test passes its own, and in production the

@@ -29,6 +29,7 @@ import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.store.MemoryOnlyReason
 import com.amplifyframework.storage.s3.client.internal.store.StoreMode
+import com.amplifyframework.storage.s3.client.internal.store.StoredError
 import com.amplifyframework.storage.s3.client.internal.store.TransferStatus
 import com.amplifyframework.storage.s3.client.internal.transport.AbortRequest
 import com.amplifyframework.storage.s3.client.internal.transport.ObjectTarget
@@ -53,7 +54,6 @@ import io.kotest.assertions.withClue
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.collections.shouldBeEmpty
-import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.io.IOException
@@ -674,7 +674,7 @@ class TransferCoordinatorWritesTest {
             advanceUntilIdle()
 
             // Then: the second need asked again, and its load came through
-            outOfReach shouldBe Reattach.OutOfReach
+            outOfReach.shouldBeInstanceOf<Reattach.OutOfReach>()
             engine.store.log.count { it == "open" } shouldBe 2
             engine.coordinator.snapshot().reattach shouldBe Reattach.Done(epoch = 2, loaded = emptyList())
         }
@@ -713,10 +713,12 @@ class TransferCoordinatorWritesTest {
         engine.submit(engine.machine(persists = true), persisted = true)
         advanceUntilIdle()
 
-        // Then: one load, which found the earlier transfer; the reattach PR rebuilds it
+        // Then: one load, which found the earlier transfer; its record names no file to upload, so no machine goes on
+        // from it, and reattach saved it failed at its next revision (§5.17)
         engine.store.log.count { it == "load" } shouldBe 1
         engine.coordinator.snapshot().reattach shouldBe Reattach.Done(epoch = 1, loaded = listOf(earlier.id))
-        engine.store.stored.first().record.revision shouldBe 3
-        engine.store.stored.first().record.lastError.shouldBeNull()
+        engine.store.stored.first().record.revision shouldBe 4
+        engine.store.stored.first().record.status shouldBe TransferStatus.FAILED
+        engine.store.stored.first().record.lastError shouldBe StoredError.of(ReattachErrors.cannotResume(earlier))
     }
 }

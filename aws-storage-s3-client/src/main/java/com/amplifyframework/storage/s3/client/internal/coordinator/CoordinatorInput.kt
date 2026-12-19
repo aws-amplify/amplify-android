@@ -29,17 +29,21 @@ import com.amplifyframework.storage.s3.client.internal.store.TransferKind
 import com.amplifyframework.storage.s3.client.internal.store.TransferRecord
 import com.amplifyframework.storage.s3.client.internal.transport.ProgressCounter
 import com.amplifyframework.storage.s3.client.internal.work.HoldRun
+import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 
 /**
  * Everything that reaches a coordinator: its pump applies each in inbox order, one at a time. A hold query's answer is
- * its effect's outcome; `listTransfers`' inputs come with that API.
+ * its effect's outcome; `listTransfers`' hand-out inputs come with that API.
  */
 internal sealed interface CoordinatorInput {
     /** A transfer API's new transfer. */
     data class Submit(val request: TransferRequest) : CoordinatorInput
 
-    /** A client registered for the scope while the coordinator runs: a context for transfers no client submitted. */
+    /**
+     * A client registered for the scope while the coordinator runs, or one that lists (PR 29): a context for transfers
+     * no client submitted.
+     */
     data class Bind(val context: ServiceContext) : CoordinatorInput
 
     /** A client was built for the scope: load the store, so transfers of an earlier launch resume (D50). */
@@ -47,6 +51,12 @@ internal sealed interface CoordinatorInput {
 
     /** The store's records as load [epoch] read them, through the writer, in order with its writes. */
     data class Loaded(val epoch: Int, val result: LoadResult) : CoordinatorInput
+
+    /**
+     * A list's need for the store (§5.17): binds [context], loads the store unless it is loaded, and completes [done]
+     * with how far reattach came once the load's records are applied, off the pump.
+     */
+    data class AwaitReattach(val context: ServiceContext, val done: CompletableDeferred<Reattach?>) : CoordinatorInput
 
     /** An operation's pause, resume or cancel, in the order the app called them. */
     data class Command(val id: TransferId, val command: TransferCommand) : CoordinatorInput
@@ -132,8 +142,8 @@ internal data class StoreToken(val transfer: TransferId, val write: Long)
 
 /** What a load read. */
 internal sealed interface LoadResult {
-    /** The store holds its file: these are its unsettled records, oldest first. */
-    data class Records(val transfers: List<StoredTransfer>) : LoadResult
+    /** The store holds its file: these are its unsettled records, oldest first, and the staging directory they need. */
+    data class Records(val transfers: List<StoredTransfer>, val stagingDirectory: File? = null) : LoadResult
 
     /** The store keeps its records in memory for its life, so it has nothing of earlier launches. */
     data class MemoryOnly(val reason: MemoryOnlyReason) : LoadResult

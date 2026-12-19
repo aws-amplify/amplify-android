@@ -23,6 +23,7 @@ import com.amplifyframework.storage.s3.client.S3TransferProgress
 import com.amplifyframework.storage.s3.client.S3TransferState
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.OperationRef
+import com.amplifyframework.storage.s3.client.internal.TransferCommand
 import com.amplifyframework.storage.s3.client.internal.TransferHandle
 import com.amplifyframework.storage.s3.client.internal.TransferId
 import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
@@ -42,14 +43,18 @@ import java.io.File
  * A transfer its coordinator drives: confined to the pump. It holds the handle strongly until the transfer is
  * delivered and forgotten, the operation weakly, and the submitting client's context strongly, with one of its users
  * until its delivery (T3), so the transfer keeps its credentials and SDK clients after that client is closed (§5.16).
+ * One rebuilt from the store has no handle until listTransfers makes one (PR 29), and no context until a client's binds
+ * it, which it then keeps, with one of its users until its delivery (§5.10).
  */
 internal class TransferEntry(
     val id: TransferId,
     /** The kind its records are written as; null for one that is never persisted. */
     val kind: TransferKind?,
     val machine: TransferMachine,
-    val handle: HandleRef<*>,
-    val context: ServiceContext,
+    /** Its handle; null for one rebuilt from the store, whose result waits for listTransfers. */
+    val handle: HandleRef<*>?,
+    /** The context of the client it runs with; null for one rebuilt from the store until a client's binds it. */
+    var context: ServiceContext?,
     /** Its place in the order the coordinator took its transfers in, from 1. */
     val sequence: Long,
     /** When it was submitted, in wall-clock milliseconds: every record it writes carries it. */
@@ -89,10 +94,20 @@ internal class TransferEntry(
     var deliveredToHandle = false
 
     /**
-     * Whether it still holds the user of [context] its submit took: given back once, at its delivery (T3), as Swift's
-     * coordinator lets go of a transfer's context there, delivered to a handle or kept for listTransfers (§5.16).
+     * Whether it still holds the user of [context] its submit took, or, rebuilt from the store, its bind took: given
+     * back once, at its delivery (T3), as Swift's coordinator lets go of a transfer's context there, delivered to a
+     * handle or kept for listTransfers (§5.16). False for a rebuilt one until it is bound.
      */
-    var holdsUser = true
+    var holdsUser = context != null
+
+    /** Whether it finished with no handle, as one rebuilt from the store may, its result kept for listTransfers. */
+    var resultKept = false
+
+    /**
+     * The commands it holds while rebuilt and waiting for a client's context: a resume while it shows paused, and each
+     * pause or resume after, in order; heard once bound.
+     */
+    val heldCommands = mutableListOf<TransferCommand>()
 
     /** Whether its machine threw: it is failed, and given nothing again. */
     var broken = false
