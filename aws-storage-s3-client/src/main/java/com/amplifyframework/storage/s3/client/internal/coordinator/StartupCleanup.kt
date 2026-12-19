@@ -201,14 +201,14 @@ internal class StartupCleanup(private val host: Host) {
     }
 
     /**
-     * Starts the prepared run, if one waits and [context] gives a client's context, which its aborts are sent with;
-     * only the queued aborts hold it, each until it is sent, past the run while the gate is closed or the cap is full,
-     * and then a user of it until its last try is answered.
+     * Starts the prepared run, if one waits, with [context], a client's context its caller holds a user of meanwhile,
+     * which its aborts are sent with: only the queued aborts hold it, each with a user of its own from its queueing,
+     * past the run while the gate is closed or the cap is full, until its last try is answered, so it is sent though
+     * its client closed or was collected meanwhile, as in Swift.
      * A result kept for a list that a list has handed out since is delivered, and one stale now leaves the list.
      */
-    fun startIfDue(context: () -> ServiceContext?) {
+    fun startIfDue(context: ServiceContext) {
         val due = phase as? Phase.Due ?: return
-        val client = context() ?: return
         val work = due.work
         val now = host.wallNow()
         val removals = ArrayList<TransferId>()
@@ -228,7 +228,7 @@ internal class StartupCleanup(private val host: Host) {
             val stale = !delivered && isStale(record, now)
             if (stale && kept != null) host.dropKept(id)
             if (record.owesAbort) {
-                queueAbort(Waiting(record, removes = delivered || stale, kept = kept != null && !stale), client)
+                queueAbort(Waiting(record, removes = delivered || stale, kept = kept != null && !stale), context)
                 aborts += 1
             } else if (stale) {
                 removals += id
@@ -249,24 +249,35 @@ internal class StartupCleanup(private val host: Host) {
     }
 
     /**
-     * The next queued abort to send, taken off the queue; null for none. One whose records an abort of a transfer's
-     * own settled meanwhile is dropped, and so is one whose upload such an abort has in flight (T4): its records wait
-     * for that abort's answer.
+     * The next queued abort to send, taken off the queue with the user of its context it holds, which the caller then
+     * keeps until its last try is answered; null for none. One whose records an abort of a transfer's own settled
+     * meanwhile is dropped, its user given back, and so is one whose upload such an abort has in flight (T4): its
+     * records wait for that abort's answer.
      */
     fun nextAbort(inFlight: Set<String>): QueuedAbort? {
         while (true) {
             val next = queued.removeFirstOrNull() ?: return null
             val uploadId = next.request.uploadId
             if (uploadId in waiting && uploadId !in inFlight) return next
+            next.context.release()
         }
     }
 
     /** Whether records of the cleanup's wait for the abort of [uploadId], queued or in flight. */
     fun waitsFor(uploadId: String): Boolean = uploadId in waiting
 
-    /** Forgets the abort of [uploadId] the coordinator took but couldn't send: its records wait for a later run. */
+    /**
+     * Forgets the abort of [uploadId] the coordinator took but couldn't make a run of, having given back its user: its
+     * records wait for a later run.
+     */
     fun dropAbort(uploadId: String) {
         waiting.remove(uploadId)
+    }
+
+    /** Gives back the user each queued abort holds, as its coordinator stops for good: none is sent. */
+    fun releaseQueued() {
+        queued.forEach { it.context.release() }
+        queued.clear()
     }
 
     /**
@@ -406,11 +417,13 @@ internal class StartupCleanup(private val host: Host) {
         return failed
     }
 
-    // Queues the abort of [record]'s upload unless an earlier record has (T4); the record waits for it either way.
+    // Queues the abort of [record]'s upload unless an earlier record has (T4), with a user of [context] of its own; the
+    // record waits for it either way.
     private fun queueAbort(record: Waiting, context: ServiceContext) {
         val uploadId = record.record.uploadId ?: return
         val records = waiting[uploadId]
         if (records == null) {
+            context.retain()
             waiting[uploadId] = mutableListOf(record)
             val target = ObjectTarget(host.scope, record.record.key, record.record.accelerate)
             queued.addLast(QueuedAbort(AbortRequest(target, uploadId), context))
@@ -491,7 +504,7 @@ internal class StartupCleanup(private val host: Host) {
     }
 }
 
-/** An abort of the cleanup's waiting for the gate or the cap, with the context it is sent with. */
+/** An abort of the cleanup's waiting for the gate or the cap, with the context it is sent with and a user of it. */
 internal class QueuedAbort(val request: AbortRequest, val context: ServiceContext) {
     override fun toString(): String = "QueuedAbort(${request.uploadId})"
 }

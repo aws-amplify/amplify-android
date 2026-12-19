@@ -175,8 +175,8 @@ import kotlinx.coroutines.selects.select
  *   earlier launches left, and again every 24 h of process life while the store has records ([StartupCleanup]). A
  *   hold run with no client leaves that to a later bind, and holds for none of it. At most
  *   [StartupCleanup.ABORT_LIMIT] aborts are in flight, a transfer's own and the cleanup's alike; each of the
- *   cleanup's holds a user of its context from its launch until its last try is answered, and one whose client closed
- *   or was collected before its launch is dropped, its records left for a later run.
+ *   cleanup's holds a user of its context from its queueing until its last try is answered, so one whose client
+ *   closed or was collected before its launch is still sent with it, as in Swift.
  * - Its state is the pump's alone: nothing but the inbox reaches it. Its logs name the scope by `hash16` and transfers
  *   by ID, never a key or a path.
  */
@@ -484,8 +484,9 @@ internal class TransferCoordinator(
     }
 
     /**
-     * Stops for good: no more inputs, effects cancelled, queued writes and pending deletes done, the store closed, and
-     * every hold run let go to retry, attached or with its attach still queued.
+     * Stops for good: no more inputs, effects cancelled, queued writes and pending deletes done, the store closed,
+     * every hold run let go to retry, attached or with its attach still queued, and the users of the cleanup's queued
+     * aborts given back.
      */
     suspend fun shutdown() {
         inbox.close()
@@ -493,6 +494,7 @@ internal class TransferCoordinator(
         // The pump has ended, so its state is this coroutine's to read.
         hold.abandon()
         attaching.forEach { it.outcome.complete(HoldOutcome.RETRY) }
+        cleanup.releaseQueued()
         writer.close()
     }
 
@@ -508,9 +510,14 @@ internal class TransferCoordinator(
         writer.halt()
     }
 
-    /** Once [halt]ed: returns when the pump, the effects and the writer have ended and the store let go of its file. */
+    /**
+     * Once [halt]ed: returns when the pump, the effects and the writer have ended and the store let go of its file, the
+     * cleanup's queued aborts having given back their users.
+     */
     suspend fun awaitHalt() {
         pumpScope.coroutineContext.job.join()
+        // The pump has ended, so its state is this coroutine's to read.
+        cleanup.releaseQueued()
         writer.awaitHalt()
     }
 
@@ -1026,7 +1033,7 @@ internal class TransferCoordinator(
                 slotHolds[effect] = entry
             }
             gate.isOpen -> launchAttempt(entry, tag, request)
-            // The one more Complete, or a HeadObject, a cancelled upload sends ends at once, unsent (§5.13).
+            // A HeadObject a cancelled upload sends ends at once, unsent (§5.13).
             entry.cancelRequested -> launchUnsent(entry, tag, request)
             else -> {
                 entry.parked[tag] = request
@@ -1631,27 +1638,20 @@ internal class TransferCoordinator(
         }
     }
 
-    // The cleanup's next abort, a run like a transfer's own on its own budget, holding a user of its context that
-    // acquireForBind takes now: one whose client closed or was collected since it was queued is dropped, and its
-    // records wait for a later run (§5.16).
+    // The cleanup's next abort, a run like a transfer's own on its own budget, holding the user of its context it took
+    // as it was queued: one whose client closed or was collected since is sent with it, as in Swift (§5.16).
     private fun cleanupAbort(): AbortRun? {
-        while (true) {
-            val next = cleanup.nextAbort(aborts.keys + abortsAwaitingContext.keys) ?: return null
-            val uploadId = next.request.uploadId
-            if (!next.context.acquireForBind()) {
-                cleanup.dropAbort(uploadId)
-                continue
-            }
-            val run = try {
-                AbortRun(EffectRequest.Abort(next.request, environment.transports(next.context)), next.context, gate)
-            } catch (e: Throwable) {
-                next.context.release()
-                cleanup.dropAbort(uploadId)
-                throw e
-            }
-            aborts[uploadId] = run
-            return run
+        val next = cleanup.nextAbort(aborts.keys + abortsAwaitingContext.keys) ?: return null
+        val uploadId = next.request.uploadId
+        val run = try {
+            AbortRun(EffectRequest.Abort(next.request, environment.transports(next.context)), next.context, gate)
+        } catch (e: Throwable) {
+            next.context.release()
+            cleanup.dropAbort(uploadId)
+            throw e
         }
+        aborts[uploadId] = run
+        return run
     }
 
     // Sent under the gate it then keeps for its countability (G2), with a user of its own, which effectEnded gives
@@ -1770,9 +1770,16 @@ internal class TransferCoordinator(
         if (result is LoadResult.Records) startCleanupIfDue()
     }
 
-    // The cleanup starts once a client's context is available: bound here first, then registered (§5.10).
+    // The cleanup starts once a client's context is available: bound here first, then registered (§5.10). The start
+    // holds a user of it, so each abort it queues takes one of its own though the client closes meanwhile.
     private fun startCleanupIfDue() {
-        if (cleanup.isDue) cleanup.startIfDue { availableContexts().firstOrNull() }
+        if (!cleanup.isDue) return
+        val context = takeUser(ArrayDeque(availableContexts())) ?: return
+        try {
+            cleanup.startIfDue(context)
+        } finally {
+            context.release()
+        }
     }
 
     // The cleanup's next run, 24 h from now unless one is due already; never for a test engine without an interval.

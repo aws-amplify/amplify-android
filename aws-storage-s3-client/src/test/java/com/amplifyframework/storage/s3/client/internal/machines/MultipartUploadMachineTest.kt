@@ -797,101 +797,51 @@ class MultipartUploadMachineTest {
 
     @Test
     fun `a pause or cancel while the Complete waits to be sent again`() = machineTest {
-        // Given: an upload of two parts with S3's ETags whose Complete's connection reset at 0 s, as when S3 made the
-        // object but its answer was lost, so it waits until 0.375 s
-        val waiting = machine(parts = 2)
-        waiting.create()
-        waiting.uploadEveryPart(hexETags = true)
+        // Given: an upload of two parts whose Complete's connection reset at 0 s, so it waits until 0.375 s, and one
+        // whose Complete is in flight
+        val inFlight = machine(parts = 2)
+        inFlight.create()
+        inFlight.uploadEveryPart()
+        val waiting = inFlight.deepCopy() as MultipartUploadMachine
         waiting.answer(noResponse)
         val paused = waiting.deepCopy() as MultipartUploadMachine
         val cancelled = waiting.deepCopy() as MultipartUploadMachine
 
-        // When: afresh, it is paused at 0.1 s and resumed at 0.2 s, then due at 0.375 s; or cancelled at 0.1 s, then
-        // due at 0.375 s, when the Complete it sends finds no upload and HeadObject finds the object, or, afresh, the
-        // Complete fails again
+        // When: the first, afresh, is paused at 0.1 s and resumed at 0.2 s, then due at 0.375 s; or cancelled at 0.1 s,
+        // then due at 0.375 s; the second is cancelled, and its Complete's connection then resets the same way, or,
+        // afresh, the coordinator cuts it short, the network blocked for 2 s
         val pausedActions = paused.give(pause, at = 0.1)
         val pausedState = paused.progress.state
         val resumedActions = paused.give(resume, at = 0.2)
         val resumedPhase = paused.phaseName
+        val resumedDeadline = paused.deadline
         val sent = paused.give(TransferEvent.Due, at = 0.375)
         val cancelActions = cancelled.give(cancel, at = 0.1)
-        val cancelledPhase = cancelled.phaseName
-        val cancelledState = cancelled.progress.state
-        val resent = cancelled.give(TransferEvent.Due, at = 0.375)
-        val resentPhase = cancelled.phaseName
-        val outcomes = listOf<(MultipartUploadMachine) -> List<TransferAction>>(
-            {
-                it.answer(failed(404, "NoSuchUpload"), at = 0.375)
-                it.answer(AttemptOutcome.Headed(madeBy(parts = 2)), at = 0.375)
-            },
-            { it.answer(noResponse, at = 0.375) }
-        ).map { answer -> describe(answer(cancelled.deepCopy() as MultipartUploadMachine)) }
+        val late = cancelled.give(TransferEvent.Due, at = 0.375)
+        inFlight.give(cancel)
+        val cut = inFlight.deepCopy() as MultipartUploadMachine
+        val reset = inFlight.answer(noResponse)
+        val cutShort = cut.answer(AttemptOutcome.Failed(AttemptInterruption.blocked()), countable = false)
 
         // Then: the pause and the resume ask for nothing (T7), and the upload keeps waiting until 0.375 s, when the
-        // Complete is sent again; the cancel writes the cancelled record at once, with mpu-1, whose abort it owes, and
-        // the upload keeps waiting, where Swift's ends at once: the backoff stands in for the SDK's retries of Swift's
-        // Complete, which a cancel doesn't stop (D41); at 0.375 s one more Complete decides: its NoSuchUpload leaves
-        // it to HeadObject, whose object completes the upload, and its failure ends it cancelled and aborted
+        // Complete is sent again; the cancel ends the upload at once, as Swift's does, since no Complete is in flight:
+        // it writes the cancelled record with mpu-1, aborts it and finishes cancelled, and the later Due asks for
+        // nothing; the second's reset, and its cut, cancel and abort it too, with no Complete sent again and nothing
+        // counted in the Complete's budget
         describe(pausedActions).shouldBeEmpty()
         pausedState shouldBe S3TransferState.WAITING
         describe(resumedActions).shouldBeEmpty()
         resumedPhase shouldBe "completing backoff"
+        resumedDeadline shouldBe nanos(0.375)
         describe(sent) shouldBe listOf("complete 1,2")
-        describe(cancelActions) shouldBe listOf("persist cancelled TERMINAL")
-        val record = records(cancelActions).single()
-        record.uploadId shouldBe UPLOAD_ID
-        record.owesAbort.shouldBeTrue()
-        cancelledPhase shouldBe "completing backoff cancelled"
-        cancelledState shouldBe S3TransferState.WAITING
-        describe(resent) shouldBe listOf("complete 1,2")
-        resentPhase shouldBe "completing after the cancel"
-        outcomes shouldBe listOf(
-            listOf("persist completed TERMINAL", "finish completed"),
-            listOf("persist cancelled TERMINAL", "abort mpu-1", "finish cancelled")
-        )
-    }
-
-    @Test
-    fun `a cancel while the Complete runs lets one more decide if it fails as the policy retries`() = machineTest {
-        // Given: an upload of two parts with S3's ETags, completing, cancelled while its Complete is in flight
-        val machine = machine(parts = 2)
-        machine.create()
-        machine.uploadEveryPart(hexETags = true)
-        val saved = machine.give(cancel)
-
-        // When: the Complete's connection resets, as when S3 made the object but its answer was lost; another cancel
-        // comes during the backoff, which then ends; then, afresh, the next Complete finds no upload and HeadObject
-        // finds the object, or it fails again
-        val reset = machine.answer(noResponse)
-        val waitingPhase = machine.phaseName
-        val wait = machine.deadline
-        val again = machine.give(cancel, at = 0.1)
-        val sent = machine.give(TransferEvent.Due, at = 0.375)
-        val sentPhase = machine.phaseName
-        val outcomes = listOf<(MultipartUploadMachine) -> List<TransferAction>>(
-            {
-                it.answer(failed(404, "NoSuchUpload"), at = 0.375)
-                it.answer(AttemptOutcome.Headed(madeBy(parts = 2)), at = 0.375)
-            },
-            { it.answer(noResponse, at = 0.375) }
-        ).map { answer -> describe(answer(machine.deepCopy() as MultipartUploadMachine)) }
-
-        // Then: the cancel is saved at once; the reset asks for nothing and waits 0.375 s on the Complete's own count,
-        // the cancel kept, and the later cancel asks for nothing: Swift's Complete is one SDK call whose own retries a
-        // cancel doesn't stop, which D41 makes this one more Complete; it decides: S3's NoSuchUpload leaves it to
-        // HeadObject, whose object completes the upload; a second failure ends it cancelled and aborted, with no more
-        // retries
-        describe(saved) shouldBe listOf("persist cancelled TERMINAL")
-        describe(reset).shouldBeEmpty()
-        waitingPhase shouldBe "completing backoff cancelled"
-        wait shouldBe nanos(0.375)
-        describe(again).shouldBeEmpty()
-        describe(sent) shouldBe listOf("complete 1,2")
-        sentPhase shouldBe "completing after the cancel"
-        outcomes shouldBe listOf(
-            listOf("persist completed TERMINAL", "finish completed"),
-            listOf("persist cancelled TERMINAL", "abort mpu-1", "finish cancelled")
-        )
+        describe(cancelActions) shouldBe listOf("persist cancelled TERMINAL", "abort mpu-1", "finish cancelled")
+        records(cancelActions).single().uploadId shouldBe UPLOAD_ID
+        describe(late).shouldBeEmpty()
+        cancelled.progress.state shouldBe S3TransferState.CANCELLED
+        listOf(reset, cutShort).forEach { actions ->
+            describe(actions) shouldBe listOf("persist cancelled TERMINAL", "abort mpu-1", "finish cancelled")
+        }
+        listOf(inFlight, cut).forEach { it.view.controlBudgets[1] shouldBe RetryBudget() }
     }
 
     // Pause and resume
@@ -2061,8 +2011,8 @@ class MultipartUploadMachineTest {
 
         // Then: the HeadObject sent after the cancel ends the upload cancelled at its failure, as Swift's does, with no
         // upload ID and no abort, since S3 has no such upload; the one in flight at the cancel waits 0.375 s,
-        // uncounted, and the one its backoff's end sends decides the same way, as one more Complete after a cancel
-        // does: an uncounted failure never spends a budget, so it can't keep a cancelled upload going
+        // uncounted, and the one its backoff's end sends decides the same way: an uncounted failure never spends a
+        // budget, so it can't keep a cancelled upload going
         listOf(ended, endedLater).forEach { actions ->
             describe(actions) shouldBe listOf("persist cancelled TERMINAL", "finish cancelled")
             records(actions).single().uploadId.shouldBeNull()
