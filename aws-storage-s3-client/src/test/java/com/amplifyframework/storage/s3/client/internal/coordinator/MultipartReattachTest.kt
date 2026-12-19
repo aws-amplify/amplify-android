@@ -396,6 +396,37 @@ class MultipartReattachTest {
         engine.transport.operations() shouldBe listOf(LIST_PARTS, COMPLETE)
     }
 
+    /**
+     * A listed paused multipart upload whose parts S3 all has completes though its file is gone, as listTransfers'
+     * KDoc says: the Complete needs no file, and Swift's reads none then.
+     *
+     * - Given: an upload saved paused with its three parts stored, whose file is gone and whose S3 lists all three
+     * - When:
+     *    - a client lists the transfers
+     * - Then:
+     *    - ListParts, then the Complete, and nothing else is sent; the listed operation's result is the Complete's
+     *      object
+     */
+    @Test
+    fun `a listed paused multipart upload whose parts S3 all has completes though its file is gone`() =
+        engineTest { engine ->
+            // Given
+            val local = video()
+            engine.store.seed(savedMultipartUpload(local, status = TransferStatus.PAUSED))
+            engine.store.seedParts(*(1..3).map { savedPart(it, "\"etag-$it\"", size = sizeOf(it)) }.toTypedArray())
+            engine.transport.script(LIST_PARTS, everyPart())
+            engine.transport.script(COMPLETE, completed())
+            check(local.delete())
+
+            // When
+            val listed = engine.list().shouldBeSuccess().data
+            advanceUntilIdle()
+
+            // Then
+            engine.transport.operations() shouldBe listOf(LIST_PARTS, COMPLETE)
+            listed.single().upload().result().shouldBeSuccess().data.item.eTag shouldBe "\"etag-mpu\""
+        }
+
     // MARK: An upload S3 no longer has
 
     /**
