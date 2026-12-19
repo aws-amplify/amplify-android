@@ -62,7 +62,7 @@ import java.io.IOException
 import org.junit.Test
 
 /**
- * The multipart upload machine's whole state × event table (§5.14): 29 fixtures, at least one in each phase it can
+ * The multipart upload machine's whole state × event table (§5.14): 27 fixtures, at least one in each phase it can
  * reach, built from the events a real upload would have had, by every kind of event in PR 17's vocabulary, gate 0c's
  * `GateChanged` among them, with the engine's retry policy at a jitter of one half and a 60 s stall watchdog. Each has
  * the deadline its phase sets; each cell is given to a fresh fixture and checked for its next phase and actions, and a
@@ -232,21 +232,7 @@ class MultipartUploadMachineTableTest {
         "paused" to { uploading().apply { give(pauseEvent) } },
         "completing" to ::completing,
         "completing cancelled" to { completing().apply { give(cancelEvent) } },
-        "completing after the cancel" to {
-            completing().apply {
-                give(cancelEvent)
-                answer(failed(500, "InternalError"))
-                give(TransferEvent.Due, at = 0.375)
-            }
-        },
         "completing backoff" to { completing().apply { answer(failed(500, "InternalError")) } },
-        // Cancelled while the Complete was in flight, which then failed as the policy retries
-        "completing backoff cancelled" to {
-            completing().apply {
-                give(cancelEvent)
-                answer(failed(500, "InternalError"))
-            }
-        },
         "relisting" to ::relisting,
         "relisting backoff" to { relisting().apply { answer(failed(500, "InternalError")) } },
         "confirming" to ::confirming,
@@ -301,7 +287,6 @@ class MultipartUploadMachineTableTest {
         "uploading" to 0.25,
         "paused" to 30.0,
         "completing backoff" to 0.375,
-        "completing backoff cancelled" to 0.375,
         "relisting backoff" to 0.25,
         "confirming backoff" to 0.25,
         "confirming backoff paused" to 0.25,
@@ -447,21 +432,9 @@ class MultipartUploadMachineTableTest {
             "control interrupted" to cell("completing backoff"),
             "control answered as a Get" to cell("failed", "persist failed TERMINAL", "abort mpu-1", "finish unknown")
         ),
-        // The Complete in flight at the cancel decides, but a failure the policy retries may have made the object:
-        // one more Complete decides then
+        // The Complete in flight at the cancel decides, as in Swift: its failure, but NoSuchUpload, cancels the upload,
+        // with none sent again and nothing counted
         "completing cancelled" to mapOf(
-            "created another" to stays("abort mpu-2"),
-            "completed" to cell("completed", "persist completed TERMINAL", "finish completed"),
-            "control failed 500" to cell("completing backoff cancelled"),
-            "control failed ExpiredToken" to cell("completing after the cancel", "complete 1,2,3,4,5,6,7,8"),
-            "control cut short" to cell("completing after the cancel", "complete 1,2,3,4,5,6,7,8"),
-            "control failed 403" to cancelledWithAbort,
-            "control failed NoSuchUpload" to cell("confirming after the cancel", "head object"),
-            "control failed InvalidPart" to cancelledWithAbort,
-            "control interrupted" to cell("completing backoff cancelled"),
-            "control answered as a Get" to cell("failed", "persist failed TERMINAL", "abort mpu-1", "finish unknown")
-        ),
-        "completing after the cancel" to mapOf(
             "created another" to stays("abort mpu-2"),
             "completed" to cell("completed", "persist completed TERMINAL", "finish completed"),
             "control failed 500" to cancelledWithAbort,
@@ -473,16 +446,12 @@ class MultipartUploadMachineTableTest {
             "control interrupted" to cancelledWithAbort,
             "control answered as a Get" to cell("failed", "persist failed TERMINAL", "abort mpu-1", "finish unknown")
         ),
-        // The Complete that failed may have made the object, so a cancel lets the next decide (D41), and cleanup's Fail
-        // leaves it to S3, which has every part
+        // No Complete is in flight, so a cancel ends the upload at once, as Swift's does; cleanup's Fail leaves the
+        // Complete to S3, which has every part
         "completing backoff" to mapOf(
-            "cancel" to cell("completing backoff cancelled", "persist cancelled TERMINAL"),
+            "cancel" to cancelledWithAbort,
             "created another" to stays("abort mpu-2"),
             "due at 30 s" to cell("completing", "complete 1,2,3,4,5,6,7,8")
-        ),
-        "completing backoff cancelled" to mapOf(
-            "created another" to stays("abort mpu-2"),
-            "due at 30 s" to cell("completing after the cancel", "complete 1,2,3,4,5,6,7,8")
         ),
         "relisting" to mapOf(
             "cancel" to cell(
@@ -664,9 +633,7 @@ class MultipartUploadMachineTableTest {
     fun `the phases that complete answer every event as the table says`() = assertTable(
         "completing",
         "completing cancelled",
-        "completing after the cancel",
         "completing backoff",
-        "completing backoff cancelled",
         "relisting",
         "relisting backoff",
         "confirming",
