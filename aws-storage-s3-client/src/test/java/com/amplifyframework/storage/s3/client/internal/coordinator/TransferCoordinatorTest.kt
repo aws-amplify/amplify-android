@@ -704,7 +704,7 @@ class TransferCoordinatorTest {
         }
 
     @Test
-    fun `a delivered transfer with no record is forgotten, one not persisted at once, a persisted one once taken`() =
+    fun `a delivered transfer with no record is forgotten at once, persisted or not, as no list can show it`() =
         engineTest { engine ->
             // Given: a transfer that isn't persisted, which completes, and a persisted one whose key never resolves
             engine.transport.script(PUT, putSucceeds())
@@ -721,10 +721,10 @@ class TransferCoordinatorTest {
             unresolved.operation.result().shouldBeFailure()
             advanceUntilIdle()
 
-            // Then: the one not persisted was forgotten once delivered, its result never taken; the persisted one once
-            // its result was taken, with nothing written for it
+            // Then: both were forgotten once delivered, before any result() call, as Swift's closeRecord forgets a
+            // transfer with no record; nothing was written for the persisted one, whose handle still had its failure
             memory.handle.state shouldBe COMPLETED
-            beforeTaken shouldBe listOf(unresolved.id)
+            beforeTaken.shouldBeEmpty()
             engine.coordinator.snapshot().transfers.shouldBeEmpty()
             engine.store.log shouldBe listOf("open", "load")
         }

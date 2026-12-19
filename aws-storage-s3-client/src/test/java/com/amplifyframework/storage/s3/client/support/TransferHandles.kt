@@ -97,8 +97,16 @@ internal class ManualReleaseQueue(private val timed: Boolean = false) : ReleaseQ
     /** How many of the next polls throw. */
     val failingPolls = AtomicInteger()
 
-    override fun track(id: TransferId, operation: S3Operation<*>): OperationRef = Ref(id, operation).also {
-        tracked[id] = it
+    /** What the next track throws, as a bug would, then null again; a test seam for listTransfers' defect path. */
+    @Volatile
+    var trackFailure: (() -> Throwable)? = null
+
+    override fun track(id: TransferId, operation: S3Operation<*>): OperationRef {
+        trackFailure?.let { failure ->
+            trackFailure = null
+            throw failure()
+        }
+        return Ref(id, operation).also { tracked[id] = it }
     }
 
     override fun poll(): List<TransferId> {

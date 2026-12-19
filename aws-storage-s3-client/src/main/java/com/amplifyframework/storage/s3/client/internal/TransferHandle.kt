@@ -51,7 +51,7 @@ internal class TransferHandle<T : Any>(
     // Guarded by lock: true from the first finish on.
     private var finished = false
 
-    // Guarded by lock: true once a result() call has told the control.
+    // Guarded by lock: true once a result() call has told the control, or a listing's hand-out marked it.
     private var taken = false
 
     // Written with the latch, before the final snapshot, so a caller that sees the terminal state reads it.
@@ -82,7 +82,10 @@ internal class TransferHandle<T : Any>(
     val state: S3TransferState
         get() = snapshot.state
 
-    /** Whether a result() call has told the control; set before its notice goes, so the notice can be told apart. */
+    /**
+     * Whether its result is delivered (D35): a result() call told the control, set before its notice goes, so the
+     * notice can be told apart, or a listing's hand-out marked it ([markTaken]).
+     */
     val isTaken: Boolean
         get() = lock.withLock { taken }
 
@@ -126,9 +129,19 @@ internal class TransferHandle<T : Any>(
     }
 
     /**
+     * Marks a finished handle's result delivered, as `listTransfers` does once a call has returned it (D35); a later
+     * result() returns it without telling the control. Returns false if a result() call took it first.
+     */
+    fun markTaken(): Boolean = lock.withLock {
+        if (taken) return false
+        taken = true
+        true
+    }
+
+    /**
      * The result: a latched one at once, even to a cancelled caller; otherwise it waits, and a cancelled waiter gets
      * `CancellationException` while the transfer goes on. The control learns of it under the lock before any call
-     * returns it, once (D35).
+     * returns it, once, unless a listing marked it taken first (D35).
      */
     suspend fun result(): Result<T, AmplifyS3Exception> {
         val result = stored ?: outcome.await()
