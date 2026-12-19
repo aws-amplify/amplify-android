@@ -15,15 +15,20 @@
 package com.amplifyframework.storage.s3.client.internal.coordinator
 
 import android.app.ActivityManager.RunningAppProcessInfo
+import aws.sdk.kotlin.services.s3.S3Client
 import com.amplifyframework.foundation.logging.LogLevel
 import com.amplifyframework.foundation.result.Result
 import com.amplifyframework.storage.s3.client.AmplifyS3CancelledException
+import com.amplifyframework.storage.s3.client.AmplifyS3ClientOptions
 import com.amplifyframework.storage.s3.client.AmplifyS3TransferException
 import com.amplifyframework.storage.s3.client.S3Item
 import com.amplifyframework.storage.s3.client.S3Operation
 import com.amplifyframework.storage.s3.client.S3Transfer
 import com.amplifyframework.storage.s3.client.S3UploadResult
 import com.amplifyframework.storage.s3.client.internal.TransferId
+import com.amplifyframework.storage.s3.client.internal.client.ClientSettings
+import com.amplifyframework.storage.s3.client.internal.client.SdkClientCache
+import com.amplifyframework.storage.s3.client.internal.client.ServiceContext
 import com.amplifyframework.storage.s3.client.internal.machines.TransferAction
 import com.amplifyframework.storage.s3.client.internal.machines.TransferEvent
 import com.amplifyframework.storage.s3.client.internal.machines.TransferValue
@@ -40,6 +45,7 @@ import com.amplifyframework.storage.s3.client.support.EPOCH_MS
 import com.amplifyframework.storage.s3.client.support.EngineHarness
 import com.amplifyframework.storage.s3.client.support.FakeTransport.Operation.ABORT
 import com.amplifyframework.storage.s3.client.support.Importance
+import com.amplifyframework.storage.s3.client.support.RecordingLogger
 import com.amplifyframework.storage.s3.client.support.RecordingTransferStore
 import com.amplifyframework.storage.s3.client.support.ScriptedMachine
 import com.amplifyframework.storage.s3.client.support.abortsSent
@@ -51,6 +57,7 @@ import com.amplifyframework.storage.s3.client.support.record
 import com.amplifyframework.storage.s3.client.support.returning
 import com.amplifyframework.storage.s3.client.support.s3Failure
 import com.amplifyframework.storage.s3.client.support.startCleanup
+import com.amplifyframework.storage.s3.client.support.testConfiguration
 import com.amplifyframework.storage.s3.client.support.testPlatformMonitors
 import com.amplifyframework.storage.s3.client.support.throwing
 import com.amplifyframework.storage.s3.client.support.waitsFor
@@ -62,11 +69,14 @@ import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.mockk.mockk
+import io.mockk.verify
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -482,11 +492,13 @@ class StartupCleanupAbortTest {
             held.complete(Unit)
             advanceUntilIdle()
 
-            // Then: no second abort was sent (T4), and the record went by that abort's answer
+            // Then: no second abort was sent (T4), and the record went by that abort's answer; the skipped abort gave
+            // back the user it took as it was queued
             waiting.waitingAborts shouldBe setOf("mpu-1")
             waiting.queuedAborts.shouldBeEmpty()
             engine.transport.abortsSent shouldBe listOf("mpu-1")
             engine.store.writes shouldBe listOf("delete-all record")
+            engine.context.userCount shouldBe 0
         }
 
     @Test
@@ -514,11 +526,13 @@ class StartupCleanupAbortTest {
         held.forEach { it.complete(Unit) }
         advanceUntilIdle()
 
-        // Then: that answer settled the record, so the cleanup's queued abort of mpu-1 was dropped, never sent (T4)
+        // Then: that answer settled the record, so the cleanup's queued abort of mpu-1 was dropped, never sent (T4),
+        // giving back the user it took as it was queued
         queued shouldBe listOf("mpu-1")
         engine.transport.abortsSent.count { it == "mpu-1" } shouldBe 1
         engine.store.writes shouldBe listOf("delete-all record")
         engine.coordinator.snapshot().cleanup.queuedAborts.shouldBeEmpty()
+        engine.context.userCount shouldBe 0
     }
 
     @Test
@@ -662,38 +676,163 @@ class StartupCleanupAbortTest {
     }
 
     /**
-     * A cleanup abort queued behind a closed gate whose client closed meanwhile is never sent with it: its record keeps
-     * its upload ID for a later run.
+     * A cleanup abort queued behind a closed gate whose client closed meanwhile is still sent with that client's
+     * context, as Swift's queued abort is: its user, taken as it was queued, keeps the context's SDK clients open.
      *
-     * - Given: a hidden process with no hold run, and a record still to be aborted
+     * - Given: a hidden process with no hold run, and a delivered record still to be aborted
      * - When:
      *    - the cleanup starts, its client closes, then the process becomes visible
      * - Then:
-     *    - nothing was sent, the cleanup holds no abort, and the record still names its upload
+     *    - the queued abort held a user; the abort was sent with the closed client's context, and the record went
      */
     @Test
-    fun `a cleanup abort queued for a client that closed meanwhile is dropped`() = engineTest(
+    fun `a cleanup abort queued for a client that closed meanwhile is sent with that client's context`() = engineTest(
         gate = { RunGate(GrantState(visible = false, holdAttached = false, epoch = 0), usable) }
     ) { engine ->
-        // Given: a hidden process with no hold run, and a record still to be aborted
+        // Given: a hidden process with no hold run, and a delivered record still to be aborted
         engine.store.seed(earlierRecord("record", status = FAILED, delivered = true, uploadId = "mpu-1"))
+        engine.transport.script(ABORT, returning(Unit))
 
         // When: the cleanup starts, its client closes, then the process becomes visible
         engine.startCleanup()
         advanceUntilIdle()
-        engine.context.close()
+        engine.context.close() shouldBe true
+        val whileQueued = engine.context.userCount
         engine.coordinator.grant(GrantState(visible = true, holdAttached = false, epoch = 0))
         advanceUntilIdle()
 
-        // Then: nothing was sent; the record waits for a later run
-        engine.transport.calls.shouldBeEmpty()
+        // Then: the queued abort held a user; it was sent with that context, and its record went
+        whileQueued shouldBe 1
+        engine.transport.abortsSent shouldBe listOf("mpu-1")
+        engine.transportContexts.single() shouldBe engine.context
         engine.coordinator.snapshot().cleanup.run {
             queuedAborts.shouldBeEmpty()
             waitingAborts.shouldBeEmpty()
         }
-        engine.store.record("record").shouldNotBeNull().uploadId shouldBe "mpu-1"
+        engine.store.writes shouldBe listOf("delete-all record")
         engine.context.userCount shouldBe 0
     }
+
+    /**
+     * A closed client's SDK clients close only once the cleanup abort queued with its context has been sent and
+     * answered (§5.16).
+     *
+     * - Given: a hidden process with no hold run, a delivered record still to be aborted, whose abort S3 holds, and a
+     *   client context whose root copy a mock counts the closes of
+     * - When:
+     *    - the cleanup starts with that context, its client closes, the process becomes visible, then S3 answers
+     * - Then:
+     *    - nothing is closed while the abort is queued or in flight; the root copy closes once after its answer
+     */
+    @Test
+    fun `a closed client's SDK clients close only once its queued cleanup abort has ended`() = engineTest(
+        gate = { RunGate(GrantState(visible = false, holdAttached = false, epoch = 0), usable) }
+    ) { engine ->
+        // Given: a hidden process, a record still to be aborted, whose abort S3 holds, and a counted context
+        engine.store.seed(earlierRecord("record", status = FAILED, delivered = true, uploadId = "mpu-1"))
+        val answer = CompletableDeferred<Unit>()
+        engine.transport.script(ABORT, waitsFor(answer, returning(Unit)))
+        val root = mockk<S3Client>(relaxed = true)
+        val context = countedContext(root, engine)
+
+        // When: the cleanup starts with that context, and its client closes
+        engine.startCleanup(context)
+        advanceUntilIdle()
+        context.close() shouldBe true
+        advanceUntilIdle()
+
+        // Then: the queued abort's user keeps the SDK clients open
+        context.userCount shouldBe 1
+        verify(exactly = 0) { root.close() }
+
+        // When: the process becomes visible, so the abort is sent and held
+        engine.coordinator.grant(GrantState(visible = true, holdAttached = false, epoch = 0))
+        advanceUntilIdle()
+
+        // Then: its run's and its try's users keep them open
+        engine.transport.abortsSent shouldBe listOf("mpu-1")
+        context.userCount shouldBe 2
+        verify(exactly = 0) { root.close() }
+
+        // When: S3 answers
+        answer.complete(Unit)
+        advanceUntilIdle()
+
+        // Then: the last users went back, so the root copy closed once
+        context.userCount shouldBe 0
+        verify(exactly = 1) { root.close() }
+        engine.store.record("record").shouldBeNull()
+    }
+
+    /**
+     * A cleanup abort still queued as its coordinator shuts down gives back its user, so a closed client's SDK clients
+     * close.
+     *
+     * - Given: a hidden process, a delivered record still to be aborted, and a counted client context, closed once the
+     *   cleanup queued the abort
+     * - When:
+     *    - the runtime shuts down
+     * - Then:
+     *    - nothing was sent, no user holds the context, and the root copy closed once
+     */
+    @Test
+    fun `a queued cleanup abort gives its user back as its coordinator shuts down`() = runTest(timeout = 10.seconds) {
+        stopsWithQueuedAbort { it.runtime.shutdownForTests() }
+    }
+
+    /**
+     * A cleanup abort still queued as its coordinator is killed gives back its user, as at a shutdown.
+     *
+     * - Given: as at a shutdown
+     * - When:
+     *    - the runtime is killed, as a process death would
+     * - Then:
+     *    - nothing was sent, no user holds the context, and the root copy closed once
+     */
+    @Test
+    fun `a queued cleanup abort gives its user back as its coordinator is killed`() = runTest(timeout = 10.seconds) {
+        stopsWithQueuedAbort { it.runtime.killForTests() }
+    }
+
+    // Queues a cleanup abort behind a closed gate with a counted context, closes it, stops the runtime with [stop], and
+    // checks that the queued abort's user went back.
+    private suspend fun TestScope.stopsWithQueuedAbort(stop: suspend (EngineHarness) -> Unit) {
+        // Given: a hidden process, a record still to be aborted, and a counted context, closed once the abort queued
+        val engine = EngineHarness(
+            testScheduler,
+            gate = { RunGate(GrantState(visible = false, holdAttached = false, epoch = 0), usable) }
+        )
+        engine.store.seed(earlierRecord("record", status = FAILED, delivered = true, uploadId = "mpu-1"))
+        val root = mockk<S3Client>(relaxed = true)
+        val context = countedContext(root, engine)
+        engine.startCleanup(context)
+        advanceUntilIdle()
+        context.close() shouldBe true
+        advanceUntilIdle()
+        val queued = engine.coordinator.snapshot().cleanup.queuedAborts
+        val whileQueued = context.userCount
+
+        // When
+        stop(engine)
+        advanceUntilIdle()
+
+        // Then: nothing was sent, and the queued abort's user went back, the last, so the root copy closed once
+        queued shouldBe listOf("mpu-1")
+        whileQueued shouldBe 1
+        engine.transport.calls.shouldBeEmpty()
+        context.userCount shouldBe 0
+        verify(exactly = 1) { root.close() }
+        engine.checkEnd()
+    }
+
+    // A client context whose root copy [root] counts the closes of, closing on [engine]'s lane.
+    private fun countedContext(root: S3Client, engine: EngineHarness) = ServiceContext(
+        settings = ClientSettings.validate(testConfiguration, AmplifyS3ClientOptions.defaults()),
+        identityIdProvider = null,
+        clients = SdkClientCache(root, testConfiguration.region),
+        closeOn = engine.dispatcher,
+        logger = RecordingLogger()
+    )
 
     @Test
     fun `a completed multipart upload is not aborted, though its record keeps its upload ID`() = engineTest { engine ->
