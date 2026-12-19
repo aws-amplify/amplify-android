@@ -588,7 +588,7 @@ What happens to the transfers in the store:
   checkpoint with `If-Match` (a download whose hidden file is missing, or holds no pinned bytes, from the first), and a
   multipart upload after a ListParts, whose parts win over the saved ones. A paused transfer stays paused until
   `resume()`, except a multipart upload that S3 gave an upload ID: it is checked with ListParts once the store is read,
-  paused or not. One that S3 has every part of completes, its file checked first as below, and one that S3 no longer has
+  paused or not. One that S3 has every part of completes without its file, as below, and one that S3 no longer has
   completes or fails with `AmplifyS3NotFoundException`, as a HeadObject decides.
 - **They take the credentials of one client of their bucket in the process:** the first that started a transfer or
   listed transfers in the bucket, or was created after the process first read the bucket's store, else the first created
@@ -610,9 +610,7 @@ What happens to the transfers in the store:
   that one stays paused, since a file on an SD card or a USB drive that isn't mounted may come back, and `resume()`
   fails it only if the file is still missing then. An `uploadData` upload's staged copy is checked when the upload next
   sends: once the store is read if it isn't paused, at `resume()` if it is. A multipart upload that S3 has every part of
-  has its file checked once more before its CompleteMultipartUpload, unless cleanup's check above failed it first, in
-  which case S3's parts complete it without the file. A file, or staged copy, that this check finds changed or missing,
-  a paused upload's included, fails the upload, and its multipart upload is aborted.
+  still completes, paused or not, without its file or staged copy: a changed or missing one doesn't fail it.
 - A transfer that isn't paused, has no multipart upload ID, and was last saved more than 7 days before, fails with
   `AmplifyS3TransferException` ("The upload had not run for more than 7 days, so it was stopped.", or the download's)
   instead of starting again. A paused transfer, a download putting its file in place, and a multipart upload that S3
@@ -623,12 +621,13 @@ What happens to the transfers in the store:
   abort is left to cleanup.
 - **Cleanup** runs once the store is read and a client is available, and again, from a new read of the store, after
   every 24 hours the process has been awake while the store has records: on a device that mostly sleeps, that can be
-  days by the clock. It sends the aborts that earlier processes owed, at most 4 at a time with the transfers' own: one
-  that S3 answers with `NoSuchUpload` is done, and one refused with access denied, or still failing 7 days after its
-  upload was last saved, is given up, its parts left to the bucket's lifecycle rule. It deletes the results that no
-  call had listed 7 days after they finished, the hidden files of downloads that failed or were cancelled, and whatever
-  the staging directory holds that no unfinished transfer needs, and it checks the files of the `uploadFile` uploads it
-  read, as above. A store kept in memory only is never cleaned up.
+  days by the clock. It sends the aborts that earlier processes owed with that client's credentials, which its
+  `close()` doesn't stop, at most 4 at a time with the transfers' own: one that S3 answers with `NoSuchUpload` is done,
+  and one refused with access denied, or still failing 7 days after its upload was last saved, is given up, its parts
+  left to the bucket's lifecycle rule. It deletes the results that no call had listed 7 days after they finished, the
+  hidden files of downloads that failed or were cancelled, and whatever the staging directory holds that no unfinished
+  transfer needs, and it checks the files of the `uploadFile` uploads it read, as above. A store kept in memory only is
+  never cleaned up.
 
 If the store can't be opened, `listTransfers` fails, new transfers run in memory only, and a later need opens the store
 again: the first after the device's first unlock, for a direct-boot app that tried before it (but see the direct-boot
@@ -880,13 +879,15 @@ What still runs once that returns:
   an upload that ran in memory only. Under access rules that give each identity only its own paths, as
   `media/{entity_id}/` does, another identity's credentials, or a guest's, are refused, so let the abort finish before
   another identity signs in; else the [lifecycle rule](#the-lifecycle-rule) removes what is left.
+- An earlier process's abort that cleanup had queued with the client, sent with its credentials when its turn comes.
+  One that fails stays owed, as above.
 - A request API call that had started when `close()` was called, which runs to its end. One made at about the same time
   either does the same or fails with the closed error.
 
 Close clients you are done with: until the garbage collector collects it, an unclosed client's credentials can still
 resume saved transfers. One that it collects without `close()` counts as closed from then on: no saved transfer takes
-its credentials, but the transfers it started keep them, as a closed client's do, and its SDK clients close only after
-those transfers end, or never if none outlives it.
+its credentials, but the transfers it started, and the aborts cleanup queued with it, keep them, as a closed client's
+do, and its SDK clients close only after those end, or never if none outlives it.
 
 ## Files the client keeps
 
@@ -1096,7 +1097,7 @@ A process with no transfer's background run attached, cached in the background, 
 - **Nothing checks a single PUT's file as its body is read:** a file that grew is sent at its first check's size, and
   the upload completes with that size; one that shrank fails the attempt, and the next one fails the upload with
   `AmplifyS3LocalFileException`. A multipart upload checks the file again before its CompleteMultipartUpload, and a file
-  that changed before then fails it.
+  that changed before then fails it, but one read back from the store that S3 has every part of completes without it.
 - **Changed files on shared storage** (`/storage/emulated`, such as Download/) are found by size and modification time,
   plus the inode from Android 11. An edit that keeps the size and restores the modification time isn't found; from
   Android 11 neither is deleting a file and creating it again with the same size and time, and below Android 11 neither
@@ -1137,7 +1138,8 @@ A process with no transfer's background run attached, cached in the background, 
   download.
 - **No foreground transfers:** the client starts no foreground service and no user-initiated job, so a long single PUT
   or part can't finish in the background (see [In the background](#in-the-background)).
-- **`close()` doesn't wait** for a cancelled multipart upload's abort, or for a request in flight.
+- **`close()` doesn't wait** for a cancelled multipart upload's abort, an abort cleanup queued with the client, or a
+  request in flight.
 - **A cancel with no network,** or while the app is hidden with no background run, waits for a CompleteMultipartUpload
   or HeadObject that was already waiting for the network: `result()` returns once it is sent and answered, and the
   upload may still complete (see [Signing a user out](#signing-a-user-out)).

@@ -107,10 +107,8 @@ class AmplifyS3Client internal constructor(
      * equal but for case fail a multipart upload with [AmplifyS3ValidationException] before any request. After a
      * restart, one that isn't paused, has no multipart upload S3 began, and hadn't run for more than 7 days fails with
      * [AmplifyS3TransferException]. One whose [local] changed fails with [AmplifyS3LocalFileException], as does one
-     * whose [local] is gone, unless it is paused: that one is checked again at its resume. One whose multipart upload
-     * S3 has every part of checks [local] once more before its CompleteMultipartUpload, paused or not, where a changed
-     * or missing file fails it and aborts its multipart upload, unless the restart's check failed it first: S3's parts
-     * then complete it without the file.
+     * whose [local] is gone, unless it is paused: that one is checked again at its resume. Neither applies to one whose
+     * multipart upload S3 already has every part of, paused or not: S3's answers then decide it without the file.
      */
     @JvmOverloads
     fun uploadFile(
@@ -292,14 +290,14 @@ class AmplifyS3Client internal constructor(
      * Detaches the client: every API then fails with [AmplifyS3ConfigurationException] before any other check, while
      * the calls and transfers it started run on with its providers, and a call made as it closes does either; its own
      * SDK clients close once they are done, and [s3Client] stays open. A failed or cancelled multipart upload still
-     * sends its AbortMultipartUpload after close(), retries included, signed with this client's credentials, and
-     * close() doesn't wait for it. From then on, as once the GC collects an unclosed client, no saved transfer takes
-     * its credentials, but one that took them before keeps them. Any client of the bucket, whenever it was created,
-     * lists the transfers it left and can resume them, with the credentials [listTransfers] describes: at sign-out,
-     * cancel a user's transfers and await each one's `result()` before closing its client. Idempotent, thread-safe,
-     * returns at once. Close clients you are done with: until the GC collects it, an unclosed client's credentials can
-     * still resume saved transfers, and its SDK clients close only after the transfers that outlive it, or never if
-     * none does.
+     * sends its AbortMultipartUpload after close(), retries included, signed with this client's credentials, as does
+     * an abort the store's cleanup queued with this client, and close() doesn't wait for either. From then on, as once
+     * the GC collects an unclosed client, no saved transfer takes its credentials, but one that took them before keeps
+     * them. Any client of the bucket, whenever it was created, lists the transfers it left and can resume them, with
+     * the credentials [listTransfers] describes: at sign-out, cancel a user's transfers and await each one's `result()`
+     * before closing its client. Idempotent, thread-safe, returns at once. Close clients you are done with: until the
+     * GC collects it, an unclosed client's credentials can still resume saved transfers, and its SDK clients close only
+     * after the transfers and aborts that outlive it, or never if none does.
      */
     fun close() = closeShell()
 }
