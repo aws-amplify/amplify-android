@@ -1160,6 +1160,58 @@ class MultipartReattachTest {
     }
 
     /**
+     * A multipart upload whose parts S3 all has completes as it is checked, though its file changed or is gone since it
+     * started, as does a multipart uploadData whose staged copy is gone: the Complete needs no file, and Swift's reads
+     * none then.
+     *
+     * - Given: three uploads saved in progress with their three parts stored, whose S3 lists them all: one whose file
+     *   was written to since, one whose file is gone, and a multipart uploadData whose staged copy is gone
+     * - When:
+     *    - a client registers and the bucket warms up
+     * - Then:
+     *    - each completes with the Complete's ETag, after its ListParts and a Complete naming the three parts; no part
+     *      was sent and nothing aborted
+     */
+    @Test
+    fun `a multipart upload whose parts S3 all has completes though its file changed or is gone`() =
+        engineTest(directory = folder.newFolder()) { engine ->
+            // Given
+            val changed = video("changed.mov")
+            val gone = video("gone.mov")
+            val directory = engine.stagingDirectory().apply { mkdirs() }
+            val copy = sparseFile(directory, TransferId("upload-3").stagedFileName(), FILE_SIZE)
+            engine.store.seed(
+                savedMultipartUpload(changed, key = "public/a.mov", created = 1),
+                savedMultipartUpload(gone, id = "upload-2", uploadId = "mpu-2", key = "public/b.mov", created = 2),
+                savedUploadData(copy, id = "upload-3", created = 3)
+                    .copy(key = "public/c.mov", uploadId = "mpu-3", partSize = PART)
+            )
+            val uploads = listOf("upload-1", "upload-2", "upload-3")
+            engine.store.seedParts(
+                *uploads.flatMap { upload ->
+                    (1..3).map { savedPart(it, "\"etag-$it\"", size = sizeOf(it), id = upload) }
+                }.toTypedArray()
+            )
+            Files.setLastModifiedTime(changed.toPath(), FileTime.fromMillis(1_800_000_000_000))
+            check(gone.delete() && copy.delete())
+            engine.transport.script(LIST_PARTS, *Array(3) { everyPart() })
+            engine.transport.script(COMPLETE, *Array(3) { completed() })
+            engine.register(engine.context)
+
+            // When
+            engine.coordinator.warmStart()
+            advanceUntilIdle()
+
+            // Then
+            uploads.map { engine.kept(TransferId(it)).item().eTag } shouldBe List(3) { "\"etag-mpu\"" }
+            engine.transport.callsOf(LIST_PARTS).size shouldBe 3
+            engine.transport.callsOf(COMPLETE).map { call -> call.complete.parts.map { it.number } } shouldBe
+                List(3) { listOf(1, 2, 3) }
+            engine.transport.callsOf(UPLOAD_PART).shouldBeEmpty()
+            engine.transport.abortedUploads.shouldBeEmpty()
+        }
+
+    /**
      * A multipart uploadData is rebuilt of its staged copy, which it checks before the part S3 lacks with the identity
      * rule its live route passes: one changed since fails with the copy's texts and is aborted, as an app's file does,
      * and the copy, the upload's own file, goes once its record is saved (PR 26's settled item 17).

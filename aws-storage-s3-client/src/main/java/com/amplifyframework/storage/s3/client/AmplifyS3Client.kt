@@ -119,7 +119,8 @@ class AmplifyS3Client internal constructor(
      * too. It is [S3TransferState.WAITING] while its key resolves and it is staged, or [S3TransferState.PAUSED] if
      * paused meanwhile, and the staging runs on; a pause or a resume then carries over to the upload. The staged copy
      * is kept while the upload is paused, and deleted once the result is saved; one that goes missing, changes or can't
-     * be read during the upload, after the app restarts included, fails it with [AmplifyS3LocalFileException].
+     * be read during the upload, after the app restarts included, fails it with [AmplifyS3LocalFileException], unless
+     * S3 already has every part of its multipart upload after a restart.
      */
     @JvmOverloads
     fun uploadData(
